@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,8 +56,11 @@ pub struct RouterConfig {
     /// Harness-configured quota caps per provider (moved out of hardcoded ledger constants).
     #[serde(default = "default_quota_caps")]
     pub quotas: HashMap<String, QuotaCapConfig>,
+    /// Providers whose caps came from `[quotas.<provider>]` in providers.toml
+    /// (per-provider origin — a file that lists only some providers must not
+    /// relabel the others' compiled defaults as file-sourced).
     #[serde(skip)]
-    pub quotas_from_file: bool,
+    pub quotas_from_file: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,9 +291,23 @@ pub fn load_router_config(custom_path: Option<&Path>) -> Result<RouterConfig> {
 
     let content = std::fs::read_to_string(&path)
         .with_context(|| format!("Failed to read provider config from {:?}", path))?;
-    let mut config: RouterConfig = toml::from_str(&content)
-        .with_context(|| format!("Failed to parse TOML in {:?}", path))?;
-    config.quotas_from_file = content.contains("[quotas");
+    let mut config: RouterConfig =
+        toml::from_str(&content).with_context(|| format!("Failed to parse TOML in {:?}", path))?;
+    // Per-provider origin: which providers have a `[quotas.<provider>]`
+    // section in this file. Providers the file does not mention keep the
+    // compiled defaults (serde would otherwise drop them entirely when
+    // `[quotas]` is present but partial — the field default only applies
+    // when the whole table is absent).
+    let file_quota_providers: HashSet<String> = toml::from_str::<toml::Value>(&content)
+        .ok()
+        .and_then(|v| v.get("quotas").cloned())
+        .and_then(|q| q.as_table().cloned())
+        .map(|t| t.keys().map(|k| k.to_lowercase()).collect())
+        .unwrap_or_default();
+    config.quotas_from_file = file_quota_providers;
+    for (prov, cap) in default_quota_caps() {
+        config.quotas.entry(prov).or_insert(cap);
+    }
 
     Ok(config)
 }
@@ -300,7 +317,7 @@ pub fn generate_sample_config() -> RouterConfig {
     RouterConfig {
         routing: RoutingConfig::default(),
         quotas: default_quota_caps(),
-        quotas_from_file: false,
+        quotas_from_file: HashSet::new(),
         local_classifier: Some(LocalClassifierConfig {
             enabled: true,
             base_url: default_ollama_url(),

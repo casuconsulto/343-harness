@@ -1,4 +1,4 @@
-use super::{CompletionResponse, ProviderAdapter, ToolDefinition};
+use super::{CompletionResponse, ProviderAdapter, RateLimitSnapshot, ToolDefinition};
 use crate::config::PoolEntry;
 use crate::error::ProviderError;
 use agy_session::models::{CanonicalMessage, CanonicalSession, Role, ToolCall};
@@ -151,6 +151,7 @@ impl ProviderAdapter for GeminiAdapter {
             }
         }
 
+        let rate_limit = extract_gemini_rate_limits(&headers);
         let res_json: Value = res.json().await.map_err(|e| ProviderError::Other(e.to_string()))?;
 
         let served_model = res_json
@@ -207,7 +208,101 @@ impl ProviderAdapter for GeminiAdapter {
             input_tokens,
             output_tokens,
             served_model,
-            rate_limit: None,
+            rate_limit,
         })
+    }
+}
+
+/// What Gemini actually reports about rate limits on a `generateContent`
+/// response — which is almost nothing.
+///
+/// Google documents no rate-limit-remaining headers for the Gemini API, and
+/// a successful response's `usageMetadata` carries only per-call token
+/// counts (no limit, remaining, or reset field). The only quota signal on
+/// the wire is `retry-after` (seconds), and that normally appears only on
+/// 429s, which this adapter returns as an error before a snapshot could be
+/// recorded. So: parse `retry-after` when present, parse `x-ratelimit-*`
+/// defensively in case a proxy supplies them, and return `None` — the
+/// normal case — when nothing is present. Never invent remaining counts.
+/// Consequence for `/quota`: gemini's `provider_reported` is usually absent,
+/// and that absence is honest, not a missing wire-up.
+fn extract_gemini_rate_limits(headers: &reqwest::header::HeaderMap) -> Option<RateLimitSnapshot> {
+    let parse_u64 = |name: &str| -> Option<u64> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+    let parse_str = |name: &str| -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    let has_x_ratelimit = parse_u64("x-ratelimit-remaining-requests").is_some()
+        || parse_u64("x-ratelimit-limit-requests").is_some()
+        || parse_u64("x-ratelimit-remaining-tokens").is_some()
+        || parse_u64("x-ratelimit-limit-tokens").is_some();
+    let retry_after = parse_str("retry-after");
+
+    if !has_x_ratelimit && retry_after.is_none() {
+        return None;
+    }
+
+    Some(RateLimitSnapshot {
+        remaining_requests: parse_u64("x-ratelimit-remaining-requests"),
+        limit_requests: parse_u64("x-ratelimit-limit-requests"),
+        remaining_tokens: parse_u64("x-ratelimit-remaining-tokens"),
+        limit_tokens: parse_u64("x-ratelimit-limit-tokens"),
+        reset_requests: retry_after.or_else(|| parse_str("x-ratelimit-reset-requests")),
+        reset_tokens: parse_str("x-ratelimit-reset-tokens"),
+        mechanism: if has_x_ratelimit {
+            "response_headers:x-ratelimit".to_string()
+        } else {
+            "response_headers:retry-after".to_string()
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (k, v) in pairs {
+            let name = reqwest::header::HeaderName::from_bytes(k.as_bytes()).unwrap();
+            map.insert(name, HeaderValue::from_str(v).unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn test_gemini_rate_limits_empty_is_none() {
+        // The normal Gemini success response carries no rate-limit headers.
+        assert!(extract_gemini_rate_limits(&headers(&[])).is_none());
+    }
+
+    #[test]
+    fn test_gemini_rate_limits_retry_after() {
+        let snap = extract_gemini_rate_limits(&headers(&[("retry-after", "120")])).unwrap();
+        assert_eq!(snap.reset_requests.as_deref(), Some("120"));
+        assert_eq!(snap.mechanism, "response_headers:retry-after");
+        assert!(snap.remaining_requests.is_none());
+    }
+
+    #[test]
+    fn test_gemini_rate_limits_x_ratelimit_if_present() {
+        let snap = extract_gemini_rate_limits(&headers(&[
+            ("x-ratelimit-remaining-requests", "42"),
+            ("x-ratelimit-limit-requests", "100"),
+        ]))
+        .unwrap();
+        assert_eq!(snap.remaining_requests, Some(42));
+        assert_eq!(snap.limit_requests, Some(100));
+        assert_eq!(snap.mechanism, "response_headers:x-ratelimit");
     }
 }

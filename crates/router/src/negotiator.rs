@@ -280,7 +280,16 @@ impl ModelNegotiator {
             };
         }
         if let Some(cached) = self.cache.get(entry_name) {
-            if let Some(found) = cached.models.iter().find(|m| m.id == model_id) {
+            // Exact match first, then the `~`-canonicalised id: a provider
+            // may echo `~x` where `/v1/models` advertised `x` (or vice
+            // versa), and that must not silently drop advertised pricing
+            // to the table fallback. See `ledger::canonical_model_id`.
+            let canonical = crate::ledger::canonical_model_id(model_id);
+            if let Some(found) = cached
+                .models
+                .iter()
+                .find(|m| m.id == model_id || m.id == canonical)
+            {
                 return ModelPricing {
                     input_cost_per_m: found.input_cost_per_m,
                     output_cost_per_m: found.output_cost_per_m,

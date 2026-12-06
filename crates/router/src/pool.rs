@@ -7,16 +7,18 @@ use crate::compactor::compact_session_if_needed;
 use crate::config::{PoolEntry, RouterConfig};
 use crate::error::ErrorAction;
 use crate::health::{load_router_state, save_router_state, RouterState};
-use crate::ledger::{estimate_tokens, Ledger};
+use crate::ledger::{estimate_tokens, Ledger, ProviderReportedQuota};
 use crate::negotiator::{ModelNegotiator, ModelPricing, NegotiatedModel, OllamaLiveness};
 use crate::ollama::OllamaRouter;
 use agy_session::models::{CanonicalMessage, CanonicalSession, PlanState, ProviderEvent, SessionSource};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use reqwest::Client;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 /// Result of a stateless HTTP chat completion request routed through the pool.
@@ -37,6 +39,8 @@ pub struct PoolRouter {
     pub ledger: Ledger,
     pub negotiator: ModelNegotiator,
     pub last_rate_limits: HashMap<String, RateLimitSnapshot>,
+    /// Cached OpenRouter `GET /api/v1/key` result (60s TTL), for `/quota`.
+    openrouter_key_cache: Option<(Instant, ProviderReportedQuota)>,
     client: Client,
     openai_adapter: Arc<OpenAIAdapter>,
     anthropic_adapter: Arc<AnthropicAdapter>,
@@ -50,7 +54,7 @@ impl PoolRouter {
     pub fn new(config: RouterConfig) -> Self {
         let state = load_router_state(None);
         let ledger = Ledger::load(None);
-        ledger.seed_quotas_from_config(&config.quotas, config.quotas_from_file);
+        ledger.seed_quotas_from_config(&config.quotas, &config.quotas_from_file);
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(8))
             .timeout(std::time::Duration::from_secs(120))
@@ -65,6 +69,7 @@ impl PoolRouter {
             ledger,
             negotiator: ModelNegotiator::new(),
             last_rate_limits: HashMap::new(),
+            openrouter_key_cache: None,
             client,
             openai_adapter: Arc::new(OpenAIAdapter),
             anthropic_adapter: Arc::new(AnthropicAdapter),
@@ -91,6 +96,59 @@ impl PoolRouter {
     pub async fn list_models(&mut self) -> Vec<NegotiatedModel> {
         let pool = self.config.pool.clone();
         self.negotiator.list_all_models(&self.client, &pool).await
+    }
+
+    /// Provider-reported quota snapshots from the last successful adapter
+    /// response per pool entry, keyed by lowercase entry name, for `/quota`.
+    /// This is the map `handle_quota` is supposed to pass to
+    /// `quota_statuses_with_reported` — the empty-map call site was the
+    /// partial-build gap: the snapshots were collected in `last_rate_limits`
+    /// and never surfaced.
+    pub fn reported_quotas(&self) -> HashMap<String, ProviderReportedQuota> {
+        self.last_rate_limits
+            .iter()
+            .map(|(entry, snap)| (entry.to_lowercase(), ProviderReportedQuota::from(snap)))
+            .collect()
+    }
+
+    /// Fetch OpenRouter's key endpoint (`GET /api/v1/key`) for the real
+    /// free-model daily counter, cached 60s. Returns `None` when there is
+    /// no openrouter entry, no key, or the fetch fails — `/quota` then
+    /// simply omits it. Never blocks `/quota` long: 4s timeout, and the
+    /// cached value is served while a refresh is not due.
+    pub async fn refresh_openrouter_key_quota(&mut self) -> Option<ProviderReportedQuota> {
+        if let Some((at, cached)) = &self.openrouter_key_cache {
+            if at.elapsed() < Duration::from_secs(60) {
+                return Some(cached.clone());
+            }
+        }
+        let entry = self
+            .config
+            .pool
+            .iter()
+            .find(|e| e.name == "openrouter")
+            .or_else(|| {
+                self.config
+                    .pool
+                    .iter()
+                    .find(|e| e.base_url.contains("openrouter.ai"))
+            })?;
+        let (key, _) = entry.resolved_keys().into_iter().next()?;
+        let resp = self
+            .client
+            .get("https://openrouter.ai/api/v1/key")
+            .bearer_auth(key)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let json: Value = resp.json().await.ok()?;
+        let quota = parse_openrouter_key_quota(&json)?;
+        self.openrouter_key_cache = Some((Instant::now(), quota.clone()));
+        Some(quota)
     }
 
     /// Return `(provider_name, is_configured)` pairs for quota status reporting.
@@ -570,5 +628,77 @@ impl PoolRouter {
             self.ledger
                 .trigger_cooldown(&candidate.name, cd, "All keys exhausted or failed");
         }
+    }
+}
+
+/// Parse `GET https://openrouter.ai/api/v1/key` into a reported quota.
+///
+/// The field that matters is `data.free_model_daily_requests`
+/// (`{limit, remaining, used}` for the current UTC day): 50/day while the
+/// account has bought under $10 of credits in total, 1000/day after.
+/// `data.limit_remaining` is the key's optional USD credit-cap remainder.
+/// Shape verified against OpenRouter's published key-endpoint docs; the
+/// deprecated `data.rate_limit` object is ignored.
+pub fn parse_openrouter_key_quota(json: &Value) -> Option<ProviderReportedQuota> {
+    let data = json.get("data")?;
+    let free = data.get("free_model_daily_requests");
+    let limit = free.and_then(|f| f.get("limit")).and_then(|v| v.as_u64());
+    let remaining = free
+        .and_then(|f| f.get("remaining"))
+        .and_then(|v| v.as_u64());
+    let used = free.and_then(|f| f.get("used")).and_then(|v| v.as_u64());
+    let budget_remaining = data.get("limit_remaining").and_then(|v| v.as_f64());
+    if limit.is_none() && remaining.is_none() && used.is_none() && budget_remaining.is_none() {
+        return None;
+    }
+    Some(ProviderReportedQuota {
+        mechanism: "openrouter:/api/v1/key".to_string(),
+        remaining_requests: remaining,
+        limit_requests: limit,
+        remaining_tokens: None,
+        limit_tokens: None,
+        reset_requests: None,
+        reset_tokens: None,
+        free_daily_limit: limit,
+        free_daily_used: used,
+        free_daily_remaining: remaining,
+        budget_remaining_usd: budget_remaining,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_openrouter_key_quota() {
+        // Canned shape from OpenRouter's key-endpoint docs.
+        let json: Value = serde_json::json!({
+            "data": {
+                "label": "sk-or-v1-au7...890",
+                "limit": 100,
+                "limit_remaining": 74.5,
+                "limit_reset": "monthly",
+                "is_free_tier": false,
+                "usage_daily": 25.5,
+                "free_model_daily_requests": { "limit": 50, "remaining": 38, "used": 12 }
+            }
+        });
+        let q = parse_openrouter_key_quota(&json).unwrap();
+        assert_eq!(q.mechanism, "openrouter:/api/v1/key");
+        assert_eq!(q.free_daily_limit, Some(50));
+        assert_eq!(q.free_daily_remaining, Some(38));
+        assert_eq!(q.free_daily_used, Some(12));
+        assert_eq!(q.limit_requests, Some(50));
+        assert_eq!(q.remaining_requests, Some(38));
+        assert_eq!(q.budget_remaining_usd, Some(74.5));
+
+        assert!(parse_openrouter_key_quota(&serde_json::json!({})).is_none());
+        assert!(parse_openrouter_key_quota(&serde_json::json!({"data": {}})).is_none());
+        // No free-model counter but a credit cap still yields a quota.
+        let q = parse_openrouter_key_quota(&serde_json::json!({"data": {"limit_remaining": 10.0}}))
+            .unwrap();
+        assert_eq!(q.free_daily_limit, None);
+        assert_eq!(q.budget_remaining_usd, Some(10.0));
     }
 }

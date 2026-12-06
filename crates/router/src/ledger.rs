@@ -4,10 +4,28 @@ use anyhow::{Context, Result};
 use chrono::{Datelike, TimeZone, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, info};
+
+/// Canonical form of a model id for aggregation keys: strip leading `~`s.
+///
+/// The `~` prefix is never added by the harness — no code in the negotiator
+/// or any adapter produces it, and it appears nowhere in this repo's history.
+/// The only place it is known to exist is the gigglebitch builder, which
+/// strips it defensively (`builder.py`, `pick_free_models` /
+/// `pick_models_by_cost`, `.lstrip("~")`) before calling the harness, on the
+/// observation that some ids advertised by `/v1/models` carry a leading `~`.
+/// It therefore can only arrive verbatim from a provider's `/models` listing
+/// (most likely OpenRouter) or from a caller passing it through, and it
+/// carries no accounting meaning: `~x` and `x` are the same model.
+/// The ledger stores ids verbatim (see `record_full`); only the aggregation
+/// keys canonicalise, so `~x -> y` and `x -> y` do not split into two entries
+/// and a `~x` requested / `x` served pair is not counted as a substitution.
+pub fn canonical_model_id(id: &str) -> &str {
+    id.trim_start_matches('~')
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsagePeriod {
@@ -35,6 +53,18 @@ impl UsagePeriod {
             UsagePeriod::Monthly => "monthly",
             UsagePeriod::Daily => "daily",
         }
+    }
+}
+
+/// Keep the most recent `last_used` timestamp. RFC3339 strings in a fixed
+/// `+00:00` offset sort chronologically, so a plain string comparison is
+/// the max. (The scan has no ORDER BY, so blindly overwriting would report
+/// the last row scanned, not the newest call.)
+fn newer_last_used(current: &Option<String>, candidate: &Option<String>) -> Option<String> {
+    match (current, candidate) {
+        (None, c) => c.clone(),
+        (Some(cur), Some(cand)) if cand > cur => Some(cand.clone()),
+        (Some(cur), _) => Some(cur.clone()),
     }
 }
 
@@ -234,7 +264,11 @@ pub struct QuotaStatus {
     pub pct_requests: Option<f64>,
     pub monthly_tokens: u64,
     pub monthly_token_quota: u64,
-    /// Origin of the cap shown: `"harness_config"`, `"harness_default"`, `"provider_reported:..."`, or `"none (local)"`.
+    /// Origin of the *enforced* cap shown: `"harness_config (providers.toml)"`,
+    /// `"harness_default (config.rs::default_quota_caps)"`,
+    /// `"runtime (POST /quota/action set_quota)"`, `"harness_config:unlimited"`,
+    /// or `"none (local)"`. Provider-reported numbers are not caps and live
+    /// in `provider_reported` with their own mechanism instead.
     pub cap_source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_reported: Option<ProviderReportedQuota>,
@@ -246,7 +280,15 @@ pub struct QuotaStatus {
 pub struct Ledger {
     conn: Arc<Mutex<Connection>>,
     pub db_path: PathBuf,
-    quotas_from_file: Arc<Mutex<bool>>,
+    /// Providers whose caps came from `[quotas.<provider>]` in providers.toml
+    /// (per-provider — a file listing only some providers must not relabel
+    /// the others' compiled defaults as file-sourced).
+    quotas_from_file: Arc<Mutex<HashSet<String>>>,
+    /// Providers whose caps were changed at runtime via `POST /quota/action`
+    /// `set_quota` (not from `providers.toml`, not from the compiled defaults).
+    /// In-memory only: a restart re-seeds from config, so a stale label cannot
+    /// outlive the process that set it.
+    runtime_quota_overrides: Arc<Mutex<HashSet<String>>>,
 }
 
 pub fn default_ledger_path(workspace: Option<&Path>) -> PathBuf {
@@ -394,9 +436,10 @@ impl Ledger {
         let ledger = Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path: target,
-            quotas_from_file: Arc::new(Mutex::new(false)),
+            quotas_from_file: Arc::new(Mutex::new(HashSet::new())),
+            runtime_quota_overrides: Arc::new(Mutex::new(HashSet::new())),
         };
-        ledger.seed_quotas_from_config(&default_quota_caps(), false);
+        ledger.seed_quotas_from_config(&default_quota_caps(), &HashSet::new());
         Ok(ledger)
     }
 
@@ -412,9 +455,10 @@ impl Ledger {
                 let l = Self {
                     conn: Arc::new(Mutex::new(conn)),
                     db_path: PathBuf::from(":memory:"),
-                    quotas_from_file: Arc::new(Mutex::new(false)),
+                    quotas_from_file: Arc::new(Mutex::new(HashSet::new())),
+                    runtime_quota_overrides: Arc::new(Mutex::new(HashSet::new())),
                 };
-                l.seed_quotas_from_config(&default_quota_caps(), false);
+                l.seed_quotas_from_config(&default_quota_caps(), &HashSet::new());
                 l
             }
         }
@@ -426,18 +470,27 @@ impl Ledger {
     }
 
     /// Seeds or updates quota caps from `RouterConfig.quotas` (single source of truth in `config.rs`).
+    /// `from_config_file` names the providers whose caps came from
+    /// `[quotas.<provider>]` in providers.toml; those upsert into `ai_quotas`,
+    /// the rest are `INSERT OR IGNORE` so an existing live row is never
+    /// clobbered by a compiled default.
     pub fn seed_quotas_from_config(
         &self,
         quotas: &HashMap<String, QuotaCapConfig>,
-        from_config_file: bool,
+        from_config_file: &HashSet<String>,
     ) {
         if let Ok(mut flag) = self.quotas_from_file.lock() {
-            *flag = from_config_file;
+            *flag = from_config_file.clone();
         }
         if let Ok(conn) = self.conn.lock() {
             for (prov, cap) in quotas {
                 let prov_lc = prov.to_lowercase();
-                if from_config_file {
+                if from_config_file.contains(&prov_lc) {
+                    // A file value is now the authority for this provider:
+                    // it supersedes any earlier runtime set_quota.
+                    if let Ok(mut overrides) = self.runtime_quota_overrides.lock() {
+                        overrides.remove(&prov_lc);
+                    }
                     let _ = conn.execute(
                         "INSERT INTO ai_quotas (provider, daily_tokens, daily_requests, monthly_tokens, paused, cooldown_until)
                          VALUES (?1, ?2, ?3, ?4, 0, 0)
@@ -698,7 +751,13 @@ impl Ledger {
              ON CONFLICT(provider) DO UPDATE SET {col} = excluded.{col}"
         );
         if let Ok(conn) = self.conn.lock() {
-            conn.execute(&sql, params![prov, limit as i64]).is_ok()
+            let ok = conn.execute(&sql, params![prov, limit as i64]).is_ok();
+            if ok {
+                if let Ok(mut overrides) = self.runtime_quota_overrides.lock() {
+                    overrides.insert(prov);
+                }
+            }
+            ok
         } else {
             false
         }
@@ -838,12 +897,16 @@ impl Ledger {
         let now = Utc::now().timestamp();
         let day_start = start_of_utc_day();
         let month_start = start_of_utc_month();
-        let from_file = self.quotas_from_file.lock().map(|g| *g).unwrap_or(false);
 
         providers
             .iter()
             .map(|(prov_name, ready)| {
                 let prov = prov_name.to_lowercase();
+                let from_file = self
+                    .quotas_from_file
+                    .lock()
+                    .map(|g| g.contains(&prov))
+                    .unwrap_or(false);
                 let q_row: Option<(i64, i64, i64, i64, i64)> = conn
                     .query_row(
                         "SELECT daily_tokens, daily_requests, monthly_tokens, paused, cooldown_until FROM ai_quotas WHERE provider = ?1",
@@ -892,18 +955,22 @@ impl Ledger {
                 let in_rotation = !is_paused && !cooling_down && !exhausted && *ready;
 
                 let prov_reported = reported.get(&prov).or_else(|| reported.get(prov_name)).cloned();
+                // `cap_source` names the origin of the *enforced* cap only.
+                // Provider-reported numbers (rate-limit headers, OpenRouter
+                // /api/v1/key) are not enforced by the harness — they ride
+                // alongside in `provider_reported` with their own mechanism —
+                // so they must not be folded into this string. The old
+                // `provider_reported:<mech>+harness_config` form conflated
+                // the two and is dropped.
+                let runtime_overrides = self
+                    .runtime_quota_overrides
+                    .lock()
+                    .map(|g| g.contains(&prov))
+                    .unwrap_or(false);
                 let cap_source = if prov == "ollama" || prov.starts_with("local-ollama") {
                     "none (local)".to_string()
-                } else if let Some(ref rep) = prov_reported {
-                    if tok_q > 0 || req_q > 0 || month_q > 0 {
-                        format!(
-                            "provider_reported:{}+{}",
-                            rep.mechanism,
-                            if from_file { "harness_config" } else { "harness_default" }
-                        )
-                    } else {
-                        format!("provider_reported:{}", rep.mechanism)
-                    }
+                } else if runtime_overrides {
+                    "runtime (POST /quota/action set_quota)".to_string()
                 } else if !has_db_row || (tok_q == 0 && req_q == 0 && month_q == 0) {
                     "harness_config:unlimited".to_string()
                 } else if from_file {
@@ -1047,19 +1114,25 @@ impl Ledger {
                 key_sum.completion_tokens += c_tok;
                 key_sum.total_tokens += t_tok;
                 key_sum.estimated_cost_usd += cost;
-                key_sum.last_used = ts_rfc.clone();
+                key_sum.last_used = newer_last_used(&key_sum.last_used, &ts_rfc);
 
                 // 2. by_model ("<requested> -> <served>")
-                let req_label = requested_model_opt
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("auto")
-                    .to_string();
-                let srv_label = served_model_opt
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("unknown")
-                    .to_string();
+                // Labels are canonicalised (leading `~` stripped) so the
+                // same model never splits a pair; the DB keeps ids verbatim.
+                let req_label = canonical_model_id(
+                    requested_model_opt
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("auto"),
+                )
+                .to_string();
+                let srv_label = canonical_model_id(
+                    served_model_opt
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("unknown"),
+                )
+                .to_string();
                 let pair_key = format!("{} -> {}", req_label, srv_label);
                 let is_sub = requested_model_opt.is_some()
                     && served_model_opt.is_some()
@@ -1092,7 +1165,7 @@ impl Ledger {
                 if pair.pricing_source != pricing_source {
                     pair.pricing_source = "mixed".to_string();
                 }
-                pair.last_used = ts_rfc.clone();
+                pair.last_used = newer_last_used(&pair.last_used, &ts_rfc);
 
                 // 3. by_caller (keyed by user)
                 let caller = stats.by_caller.entry(user).or_default();
@@ -1109,7 +1182,7 @@ impl Ledger {
                 caller.completion_tokens += c_tok;
                 caller.total_tokens += t_tok;
                 caller.estimated_cost_usd += cost;
-                caller.last_used = ts_rfc;
+                caller.last_used = newer_last_used(&caller.last_used, &ts_rfc);
 
                 let cli = caller.clients.entry(client).or_default();
                 cli.total_calls += 1;
@@ -1329,5 +1402,311 @@ mod tests {
 
         assert!(UsagePeriod::parse(Some("bogus")).is_err());
         assert_eq!(UsagePeriod::parse(None).unwrap(), UsagePeriod::AllTime);
+    }
+
+    #[test]
+    fn test_tilde_prefix_canonicalised_in_pair_key() {
+        // `~x` requested / `x` served is the same model, not a substitution,
+        // and must not split the pair from a plain `x -> x` row.
+        let ledger = Ledger::open(Some(Path::new(":memory:"))).unwrap();
+        ledger.record_full(
+            "http",
+            "anonymous",
+            "openrouter",
+            "model-a",
+            Some("~model-a"),
+            Some("model-a"),
+            "k1",
+            100,
+            50,
+            Some(0.0001),
+            "advertised",
+            "success",
+            "http_chat",
+        );
+        ledger.record_full(
+            "http",
+            "anonymous",
+            "openrouter",
+            "model-b",
+            Some("model-a"),
+            Some("model-b"),
+            "k1",
+            100,
+            50,
+            Some(0.0002),
+            "advertised",
+            "success",
+            "http_chat",
+        );
+
+        let stats = ledger.compute_stats_for_period(UsagePeriod::AllTime);
+        assert!(
+            !stats.by_model.keys().any(|k| k.starts_with('~')),
+            "no pair key may carry a leading ~: {:?}",
+            stats.by_model.keys().collect::<Vec<_>>()
+        );
+        let same = stats.by_model.get("model-a -> model-a").unwrap();
+        assert_eq!(same.substitutions, 0);
+        assert_eq!(same.total_calls, 1);
+        let sub = stats.by_model.get("model-a -> model-b").unwrap();
+        assert_eq!(sub.substitutions, 1);
+        // The DB itself keeps ids verbatim; only the key canonicalises.
+        let stored_req: String = ledger
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT requested_model FROM ai_usage_ledger WHERE served_model = 'model-a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_req, "~model-a");
+    }
+
+    #[test]
+    fn test_period_scoping_excludes_old_rows_from_by_views() {
+        let ledger = Ledger::open(Some(Path::new(":memory:"))).unwrap();
+        // One row last month, one row today, inserted directly so the
+        // timestamp is controlled (record_full always stamps now).
+        let now = Utc::now().timestamp();
+        let last_month = start_of_utc_month() - 86_400;
+        {
+            let conn = ledger.conn.lock().unwrap();
+            // Deliberately insert the old row *after* the new one: the scan
+            // has no ORDER BY, so `last_used` must be the max timestamp,
+            // not the last row scanned.
+            for (ts, model) in [(now, "new-model"), (last_month, "old-model")] {
+                conn.execute(
+                    "INSERT INTO ai_usage_ledger
+                     (timestamp, client, user, provider, key_alias, model, requested_model, served_model,
+                      prompt_tokens, completion_tokens, total_tokens, cost_usd, pricing_source, status, turn_type)
+                     VALUES (?1, 'http', 'anonymous', 'groq', 'k1', ?2, ?2, ?2, 100, 50, 150, 0.001, 'table', 'success', 'http_chat')",
+                    params![ts, model],
+                )
+                .unwrap();
+            }
+        }
+
+        let daily = ledger.compute_stats_for_period(UsagePeriod::Daily);
+        assert_eq!(daily.total_calls, 2, "totals stay all-time by design");
+        assert_eq!(daily.by_provider.len(), 1);
+        assert_eq!(daily.by_provider["groq"].total_calls, 1);
+        assert!(daily.by_model.contains_key("new-model -> new-model"));
+        assert!(!daily.by_model.contains_key("old-model -> old-model"));
+
+        let monthly = ledger.compute_stats_for_period(UsagePeriod::Monthly);
+        assert_eq!(monthly.by_provider["groq"].total_calls, 1);
+        assert!(!monthly.by_model.contains_key("old-model -> old-model"));
+
+        let all = ledger.compute_stats_for_period(UsagePeriod::AllTime);
+        assert_eq!(all.by_provider["groq"].total_calls, 2);
+        assert_eq!(all.by_model.len(), 2);
+        // last_used is the newest call even though the old row was scanned last.
+        let now_rfc = Utc.timestamp_opt(now, 0).single().map(|d| d.to_rfc3339());
+        assert_eq!(all.by_caller["anonymous"].last_used, now_rfc);
+        assert_eq!(all.by_model["new-model -> new-model"].last_used, now_rfc);
+        // Scoped views reconcile with the totals they scope.
+        let sum_daily: f64 = daily.by_model.values().map(|v| v.estimated_cost_usd).sum();
+        assert!((sum_daily - 0.001).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_migration_on_file_copy_preserves_totals() {
+        // Build a legacy-schema ledger file (no new columns), snapshot its
+        // totals with raw SQL, then open it through Ledger::open (which
+        // migrates + backfills) and assert nothing moved.
+        let dir = std::env::temp_dir().join("harness-accounting-migration-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("legacy.sqlite3");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(dir.join("legacy.sqlite3-wal"));
+        let _ = std::fs::remove_file(dir.join("legacy.sqlite3-shm"));
+
+        let now = Utc::now().timestamp();
+        let (calls_before, tokens_before, cost_before) = {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ai_usage_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp INTEGER NOT NULL,
+                    client TEXT NOT NULL DEFAULT 'cli',
+                    user TEXT NOT NULL DEFAULT 'local',
+                    provider TEXT NOT NULL,
+                    key_alias TEXT NOT NULL DEFAULT 'default',
+                    model TEXT NOT NULL,
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    status TEXT NOT NULL DEFAULT 'success',
+                    turn_type TEXT NOT NULL DEFAULT 'agent_step'
+                );
+                CREATE TABLE ai_quotas (
+                    provider TEXT PRIMARY KEY,
+                    daily_tokens INTEGER NOT NULL DEFAULT 0,
+                    daily_requests INTEGER NOT NULL DEFAULT 0,
+                    monthly_tokens INTEGER NOT NULL DEFAULT 0,
+                    paused INTEGER NOT NULL DEFAULT 0,
+                    cooldown_until INTEGER NOT NULL DEFAULT 0
+                );",
+            )
+            .unwrap();
+            for (i, (model, toks, cost)) in [
+                ("liquid/lfm-3-1.7b:free", 150i64, 0.0f64),
+                ("openai/gpt-oss-20b", 5720, 0.0006107),
+                ("gemini-2.5-flash", 300, 0.0002),
+            ]
+            .iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO ai_usage_ledger
+                     (timestamp, provider, model, prompt_tokens, completion_tokens, total_tokens, cost_usd)
+                     VALUES (?1, 'openrouter', ?2, 100, ?3, ?3, ?4)",
+                    params![now - (i as i64) * 60, model, toks - 100, cost],
+                )
+                .unwrap();
+            }
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0.0)
+                 FROM ai_usage_ledger",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, f64>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+
+        let ledger = Ledger::open(Some(&path)).unwrap();
+        let stats = ledger.compute_stats();
+        assert_eq!(stats.total_calls as i64, calls_before);
+        assert_eq!(stats.total_tokens as i64, tokens_before);
+        assert!((stats.total_estimated_cost_usd - cost_before).abs() < 1e-12);
+
+        // Backfill: requested = model, served NULL, pricing unknown.
+        let rows: Vec<(String, Option<String>, String)> = ledger
+            .conn
+            .lock()
+            .unwrap()
+            .prepare(
+                "SELECT requested_model, served_model, pricing_source FROM ai_usage_ledger ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?))
+            })
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(rows.len(), 3);
+        for (model, (req, srv, psrc)) in [
+            "liquid/lfm-3-1.7b:free",
+            "openai/gpt-oss-20b",
+            "gemini-2.5-flash",
+        ]
+        .iter()
+        .zip(rows.iter())
+        {
+            assert_eq!(req.as_str(), *model);
+            assert_eq!(srv, &None);
+            assert_eq!(psrc, "unknown");
+        }
+
+        // Re-opening is a no-op: the migration must be idempotent.
+        drop(ledger);
+        let ledger2 = Ledger::open(Some(&path)).unwrap();
+        assert_eq!(ledger2.compute_stats().total_calls as i64, calls_before);
+        drop(ledger2);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(dir.join("legacy.sqlite3-wal"));
+        let _ = std::fs::remove_file(dir.join("legacy.sqlite3-shm"));
+    }
+
+    #[test]
+    fn test_quota_cap_source_labels_origin() {
+        let ledger = Ledger::open(Some(Path::new(":memory:"))).unwrap();
+        // Defaults are seeded on open: groq has caps from
+        // config.rs::default_quota_caps.
+        let statuses = ledger.quota_statuses(&[("groq".to_string(), true)]);
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(
+            statuses[0].cap_source,
+            "harness_default (config.rs::default_quota_caps)"
+        );
+        assert_eq!(statuses[0].request_quota, 14_400);
+        assert!(statuses[0].provider_reported.is_none());
+
+        // A runtime set_quota relabels the cap as runtime-set.
+        ledger.set_quota("groq", "daily_requests", 5);
+        let statuses = ledger.quota_statuses(&[("groq".to_string(), true)]);
+        assert_eq!(
+            statuses[0].cap_source,
+            "runtime (POST /quota/action set_quota)"
+        );
+        assert_eq!(statuses[0].request_quota, 5);
+
+        // Local ollama has no cap at all.
+        let statuses = ledger.quota_statuses(&[("ollama".to_string(), true)]);
+        assert_eq!(statuses[0].cap_source, "none (local)");
+
+        // A provider-reported snapshot rides alongside, never as the cap.
+        let mut reported = HashMap::new();
+        reported.insert(
+            "groq".to_string(),
+            ProviderReportedQuota {
+                mechanism: "response_headers:x-ratelimit".to_string(),
+                remaining_requests: Some(100),
+                limit_requests: Some(14_400),
+                remaining_tokens: None,
+                limit_tokens: None,
+                reset_requests: None,
+                reset_tokens: None,
+                free_daily_limit: None,
+                free_daily_used: None,
+                free_daily_remaining: None,
+                budget_remaining_usd: None,
+            },
+        );
+        let statuses =
+            ledger.quota_statuses_with_reported(&[("groq".to_string(), true)], &reported);
+        assert_eq!(
+            statuses[0].cap_source,
+            "runtime (POST /quota/action set_quota)"
+        );
+        assert_eq!(
+            statuses[0].provider_reported.as_ref().unwrap().mechanism,
+            "response_headers:x-ratelimit"
+        );
+
+        // Per-provider origin: a file that lists only groq must not
+        // relabel openrouter's compiled default as file-sourced.
+        let mut caps = HashMap::new();
+        caps.insert(
+            "groq".to_string(),
+            QuotaCapConfig {
+                daily_tokens: 100,
+                daily_requests: 10,
+                monthly_tokens: 0,
+            },
+        );
+        let mut from_file = HashSet::new();
+        from_file.insert("groq".to_string());
+        ledger.seed_quotas_from_config(&caps, &from_file);
+        let statuses =
+            ledger.quota_statuses(&[("groq".to_string(), true), ("openrouter".to_string(), true)]);
+        assert_eq!(statuses[0].cap_source, "harness_config (providers.toml)");
+        assert_eq!(statuses[0].request_quota, 10);
+        assert_eq!(
+            statuses[1].cap_source,
+            "harness_default (config.rs::default_quota_caps)"
+        );
+        assert_eq!(statuses[1].request_quota, 200);
     }
 }
