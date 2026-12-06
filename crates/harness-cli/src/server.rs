@@ -16,6 +16,7 @@ use axum::{
 };
 use chrono::Utc;
 use router::adapters::ToolDefinition;
+use router::ledger::UsagePeriod;
 use router::pool::PoolRouter;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -71,6 +72,10 @@ struct ChatCompletionRequest {
     tools: Option<Vec<Value>>,
     #[serde(default)]
     stream: Option<bool>,
+    /// OpenAI `user` body field: fallback identity when the
+    /// `x-harness-user` header is absent (see `resolve_caller_identity`).
+    #[serde(default)]
+    user: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -210,6 +215,42 @@ fn extract_content_string(val: &Value) -> String {
     }
 }
 
+const MAX_IDENTITY_CHARS: usize = 128;
+
+/// Trim, truncate to 128 chars, empty-after-trim falls back to `default`.
+/// A too-long identity must never fail an inference call.
+fn normalize_identity(raw: Option<&str>, default: &str) -> String {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return default.to_string();
+    }
+    trimmed.chars().take(MAX_IDENTITY_CHARS).collect()
+}
+
+/// Caller identity, resolved in exactly one place (`handle_chat_completions`).
+/// Precedence: `x-harness-user` header > body `user` > `"anonymous"`;
+/// `x-harness-client` header > `"http"`. Identity is attribution, not
+/// authentication — anyone who can reach the harness can claim any value;
+/// per-caller quotas would need auth first and are explicitly out of scope.
+fn resolve_caller_identity(headers: &HeaderMap, body_user: Option<&str>) -> (String, String) {
+    let client = normalize_identity(
+        headers
+            .get("x-harness-client")
+            .and_then(|v| v.to_str().ok()),
+        "http",
+    );
+    let header_user = headers
+        .get("x-harness-user")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let user = match header_user {
+        Some(h) => normalize_identity(Some(h), "anonymous"),
+        None => normalize_identity(body_user, "anonymous"),
+    };
+    (client, user)
+}
+
 fn convert_tools(raw_tools: Option<Vec<Value>>) -> Vec<ToolDefinition> {
     let Some(arr) = raw_tools else {
         return Vec::new();
@@ -244,7 +285,10 @@ async fn handle_health(State(state): State<AppState>) -> Response {
     let mut r = state.router.lock().await;
     let ollama = r.ollama_liveness().await;
     let readiness = r.provider_readiness();
-    let quotas = r.ledger.quota_statuses(&readiness);
+    let reported = r.reported_quotas();
+    let quotas = r
+        .ledger
+        .quota_statuses_with_reported(&readiness, &reported);
 
     let providers: Vec<Value> = r
         .config
@@ -321,13 +365,25 @@ async fn handle_usage(
     }
 
     let r = state.router.lock().await;
-    let period = q.period.as_deref().unwrap_or("daily");
+    let period = match UsagePeriod::parse(q.period.as_deref()) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": msg,
+                    "accepted_values": ["daily", "monthly", "all-time"],
+                })),
+            )
+                .into_response();
+        }
+    };
     let daily = r.ledger.daily_summary(q.provider.as_deref());
     let monthly = r.ledger.monthly_summary();
-    let stats = r.ledger.compute_stats();
+    let stats = r.ledger.compute_stats_for_period(period);
 
     Json(json!({
-        "period": period,
+        "period": period.as_str(),
         "totals": {
             "total_calls": stats.total_calls,
             "calls_today": stats.calls_today,
@@ -337,8 +393,11 @@ async fn handle_usage(
             "cost_today_usd": stats.cost_today,
         },
         "by_provider": stats.by_provider,
+        "by_model": stats.by_model,
+        "by_caller": stats.by_caller,
         "daily": daily,
         "monthly": monthly,
+        "notes": "error rows carry 0 tokens; daily covers today only; by_* views are scoped by ?period= (daily, monthly, all-time; default all-time).",
     }))
     .into_response()
 }
@@ -348,9 +407,19 @@ async fn handle_quota(State(state): State<AppState>, headers: HeaderMap) -> Resp
         return resp;
     }
 
-    let r = state.router.lock().await;
+    let mut r = state.router.lock().await;
     let readiness = r.provider_readiness();
-    let statuses = r.ledger.quota_statuses(&readiness);
+    // The partial build collected rate-limit snapshots in
+    // `last_rate_limits` but /quota called `quota_statuses()` (empty map),
+    // so nothing provider-reported ever surfaced. Wire the real map through,
+    // plus the OpenRouter key-endpoint counter (60s cache, best-effort).
+    let mut reported = r.reported_quotas();
+    if let Some(or_quota) = r.refresh_openrouter_key_quota().await {
+        reported.insert("openrouter".to_string(), or_quota);
+    }
+    let statuses = r
+        .ledger
+        .quota_statuses_with_reported(&readiness, &reported);
 
     Json(json!({
         "quotas": statuses,
@@ -751,16 +820,9 @@ async fn handle_chat_completions(
         return resp;
     }
 
-    let client_name = headers
-        .get("x-harness-client")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("http")
-        .to_string();
-    let user_name = headers
-        .get("x-harness-user")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("anonymous")
-        .to_string();
+    // Caller identity, resolved in exactly one place (see
+    // `resolve_caller_identity`): header > body `user` > "anonymous".
+    let (client_name, user_name) = resolve_caller_identity(&headers, req.user.as_deref());
 
     let mut system_parts = Vec::new();
     let mut canonical_msgs = Vec::new();
@@ -845,6 +907,16 @@ async fn handle_chat_completions(
 
     match result {
         Ok(routed) => {
+            // Behaviour change (brief §7 step 3): the response `model`
+            // echoes the *served* model, not the requested one — that is
+            // what an OpenAI-compatible client expects `model` to mean,
+            // and it is how a caller sees a substitution without reading
+            // /usage. Falls back to the requested id when the provider
+            // did not echo one.
+            let response_model = routed
+                .served_model
+                .clone()
+                .unwrap_or_else(|| routed.model.clone());
             let completion_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
             let created = Utc::now().timestamp();
             let total_tokens = routed.prompt_tokens + routed.completion_tokens;
@@ -890,7 +962,7 @@ async fn handle_chat_completions(
                     "id": completion_id,
                     "object": "chat.completion.chunk",
                     "created": created,
-                    "model": routed.model,
+                    "model": response_model,
                     "choices": [{
                         "index": 0,
                         "delta": delta,
@@ -901,7 +973,7 @@ async fn handle_chat_completions(
                     "id": completion_id,
                     "object": "chat.completion.chunk",
                     "created": created,
-                    "model": routed.model,
+                    "model": response_model,
                     "choices": [{
                         "index": 0,
                         "delta": {},
@@ -918,7 +990,12 @@ async fn handle_chat_completions(
                 let mut resp = (StatusCode::OK, sse_body).into_response();
                 resp.headers_mut()
                     .insert("content-type", HeaderValue::from_static("text/event-stream"));
-                attach_harness_headers(&mut resp, &routed.provider_entry, &routed.model, &routed.key_alias);
+                attach_harness_headers(
+                    &mut resp,
+                    &routed.provider_entry,
+                    &response_model,
+                    &routed.key_alias,
+                );
                 return resp;
             }
 
@@ -934,7 +1011,7 @@ async fn handle_chat_completions(
                 "id": completion_id,
                 "object": "chat.completion",
                 "created": created,
-                "model": routed.model,
+                "model": response_model,
                 "choices": [{
                     "index": 0,
                     "message": msg_obj,
@@ -948,7 +1025,12 @@ async fn handle_chat_completions(
             });
 
             let mut resp = Json(body).into_response();
-            attach_harness_headers(&mut resp, &routed.provider_entry, &routed.model, &routed.key_alias);
+            attach_harness_headers(
+                &mut resp,
+                &routed.provider_entry,
+                &response_model,
+                &routed.key_alias,
+            );
             resp
         }
         Err(e) => {
@@ -1027,4 +1109,91 @@ pub async fn run_server(
 
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::header::{HeaderMap, HeaderName, HeaderValue};
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (k, v) in pairs {
+            let name = HeaderName::from_bytes(k.as_bytes()).unwrap();
+            map.insert(name, HeaderValue::from_str(v).unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn test_normalize_identity_hygiene() {
+        assert_eq!(normalize_identity(None, "anonymous"), "anonymous");
+        assert_eq!(normalize_identity(Some(""), "anonymous"), "anonymous");
+        assert_eq!(normalize_identity(Some("   "), "anonymous"), "anonymous");
+        assert_eq!(normalize_identity(Some("  alice  "), "anonymous"), "alice");
+        // 200 chars truncate to 128, and the call still succeeds (no error).
+        let long = "x".repeat(200);
+        assert_eq!(normalize_identity(Some(&long), "anonymous").len(), 128);
+        // Multi-byte chars truncate by char, not by byte (no panic, no split).
+        let wide = "é".repeat(200);
+        assert_eq!(
+            normalize_identity(Some(&wide), "anonymous").chars().count(),
+            128
+        );
+    }
+
+    #[test]
+    fn test_resolve_caller_identity_precedence() {
+        // Header wins over body.
+        let (client, user) = resolve_caller_identity(
+            &headers(&[
+                ("x-harness-client", "gigglebitch-builder"),
+                ("x-harness-user", "discord:123"),
+            ]),
+            Some("body-user"),
+        );
+        assert_eq!(client, "gigglebitch-builder");
+        assert_eq!(user, "discord:123");
+
+        // Body-only records the body user.
+        let (client, user) = resolve_caller_identity(&headers(&[]), Some("body-user"));
+        assert_eq!(client, "http");
+        assert_eq!(user, "body-user");
+
+        // Neither records anonymous.
+        let (_, user) = resolve_caller_identity(&headers(&[]), None);
+        assert_eq!(user, "anonymous");
+
+        // A whitespace-only header falls through to the body, not to a
+        // blank user.
+        let (_, user) =
+            resolve_caller_identity(&headers(&[("x-harness-user", "   ")]), Some("body-user"));
+        assert_eq!(user, "body-user");
+
+        // Client hygiene: trimmed, truncated, defaulted.
+        let (client, _) =
+            resolve_caller_identity(&headers(&[("x-harness-client", "  cli  ")]), None);
+        assert_eq!(client, "cli");
+    }
+
+    #[test]
+    fn test_usage_period_parse() {
+        assert_eq!(UsagePeriod::parse(None).unwrap(), UsagePeriod::AllTime);
+        assert_eq!(UsagePeriod::parse(Some("")).unwrap(), UsagePeriod::AllTime);
+        assert_eq!(
+            UsagePeriod::parse(Some("daily")).unwrap(),
+            UsagePeriod::Daily
+        );
+        assert_eq!(
+            UsagePeriod::parse(Some("Monthly")).unwrap(),
+            UsagePeriod::Monthly
+        );
+        assert_eq!(
+            UsagePeriod::parse(Some("ALL-TIME")).unwrap(),
+            UsagePeriod::AllTime
+        );
+        let err = UsagePeriod::parse(Some("bogus")).unwrap_err();
+        assert!(err.contains("bogus"), "error names the bad value: {err}");
+        assert!(err.contains("daily"), "error lists accepted values: {err}");
+    }
 }
