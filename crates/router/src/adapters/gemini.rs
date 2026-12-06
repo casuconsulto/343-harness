@@ -153,6 +153,12 @@ impl ProviderAdapter for GeminiAdapter {
 
         let res_json: Value = res.json().await.map_err(|e| ProviderError::Other(e.to_string()))?;
 
+        let served_model = res_json
+            .get("modelVersion")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+
         let candidate = res_json
             .get("candidates")
             .and_then(|c| c.as_array())
@@ -200,6 +206,8 @@ impl ProviderAdapter for GeminiAdapter {
             tool_calls,
             input_tokens,
             output_tokens,
+            served_model,
+            rate_limit: None,
         })
     }
 }

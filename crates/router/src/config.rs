@@ -4,6 +4,48 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaCapConfig {
+    /// Daily token cap for this provider (0 = unlimited).
+    #[serde(default)]
+    pub daily_tokens: u64,
+    /// Daily request cap for this provider (0 = unlimited).
+    #[serde(default)]
+    pub daily_requests: u64,
+    /// Monthly token cap for this provider (0 = unlimited).
+    #[serde(default)]
+    pub monthly_tokens: u64,
+}
+
+/// Default harness-configured safety rails per provider (editable in `providers.toml` under `[quotas.<provider>]`).
+/// Note: these are harness-side rails, not provider-reported limits (see `/quota` `cap_source`).
+pub fn default_quota_caps() -> HashMap<String, QuotaCapConfig> {
+    let entries: &[(&str, u64, u64, u64)] = &[
+        ("groq", 500_000, 14_400, 0),
+        ("openrouter", 0, 200, 0),
+        ("gemini", 1_000_000, 1_500, 0),
+        ("cerebras", 1_000_000, 14_400, 0),
+        ("mistral", 150_000, 1_000, 0),
+        ("nvidia", 100_000, 500, 0),
+        ("cohere", 100_000, 1_000, 0),
+        ("cloudflare", 100_000, 1_000, 0),
+        ("ollama", 0, 0, 0),
+    ];
+    entries
+        .iter()
+        .map(|&(p, dt, dr, mt)| {
+            (
+                p.to_string(),
+                QuotaCapConfig {
+                    daily_tokens: dt,
+                    daily_requests: dr,
+                    monthly_tokens: mt,
+                },
+            )
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterConfig {
     #[serde(default)]
     pub routing: RoutingConfig,
@@ -11,6 +53,11 @@ pub struct RouterConfig {
     pub pool: Vec<PoolEntry>,
     #[serde(default)]
     pub local_classifier: Option<LocalClassifierConfig>,
+    /// Harness-configured quota caps per provider (moved out of hardcoded ledger constants).
+    #[serde(default = "default_quota_caps")]
+    pub quotas: HashMap<String, QuotaCapConfig>,
+    #[serde(skip)]
+    pub quotas_from_file: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,8 +288,9 @@ pub fn load_router_config(custom_path: Option<&Path>) -> Result<RouterConfig> {
 
     let content = std::fs::read_to_string(&path)
         .with_context(|| format!("Failed to read provider config from {:?}", path))?;
-    let config: RouterConfig = toml::from_str(&content)
+    let mut config: RouterConfig = toml::from_str(&content)
         .with_context(|| format!("Failed to parse TOML in {:?}", path))?;
+    config.quotas_from_file = content.contains("[quotas");
 
     Ok(config)
 }
@@ -251,6 +299,8 @@ pub fn load_router_config(custom_path: Option<&Path>) -> Result<RouterConfig> {
 pub fn generate_sample_config() -> RouterConfig {
     RouterConfig {
         routing: RoutingConfig::default(),
+        quotas: default_quota_caps(),
+        quotas_from_file: false,
         local_classifier: Some(LocalClassifierConfig {
             enabled: true,
             base_url: default_ollama_url(),

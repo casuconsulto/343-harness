@@ -6,6 +6,28 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
+/// Pricing metadata resolved by the negotiator for a model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelPricing {
+    pub input_cost_per_m: Option<f64>,
+    pub output_cost_per_m: Option<f64>,
+    pub pricing_source: String, // "advertised" | "table" | "local_free" | "unknown"
+}
+
+impl ModelPricing {
+    pub fn compute_cost(&self, prompt_tokens: u64, completion_tokens: u64) -> Option<f64> {
+        if self.pricing_source == "local_free" {
+            return Some(0.0);
+        }
+        if self.input_cost_per_m.is_none() && self.output_cost_per_m.is_none() {
+            return None;
+        }
+        let in_m = self.input_cost_per_m.unwrap_or(0.0);
+        let out_m = self.output_cost_per_m.unwrap_or(0.0);
+        Some((prompt_tokens as f64 / 1_000_000.0) * in_m + (completion_tokens as f64 / 1_000_000.0) * out_m)
+    }
+}
+
 /// A single model discovered live from a provider endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NegotiatedModel {
@@ -189,17 +211,18 @@ impl ModelNegotiator {
         models
     }
 
-    /// Negotiates the cheapest capable model for `entry`.
-    /// If `entry.model` is explicitly non-empty and not `"auto"`, returns it directly.
-    pub async fn resolve_model_for_entry(
+    /// Negotiates the cheapest capable model for `entry` and carries its pricing through.
+    /// If `entry.model` is explicitly non-empty and not `"auto"`, returns it with its cached or table pricing.
+    pub async fn resolve_model_with_pricing(
         &mut self,
         client: &Client,
         entry: &PoolEntry,
         requires_tools: bool,
-    ) -> Option<String> {
+    ) -> Option<(String, ModelPricing)> {
         let configured = entry.model.trim();
         if !configured.is_empty() && !configured.eq_ignore_ascii_case("auto") {
-            return Some(configured.to_string());
+            let pricing = self.pricing_for_cached_model(&entry.name, &entry.protocol, configured);
+            return Some((configured.to_string(), pricing));
         }
 
         let mut models = self.models_for_entry(client, entry).await;
@@ -222,16 +245,68 @@ impl ModelNegotiator {
                 .then_with(|| b.context_length.unwrap_or(0).cmp(&a.context_length.unwrap_or(0)))
         });
 
-        let chosen = models.first().map(|m| m.id.clone());
-        if let Some(ref id) = chosen {
+        models.first().map(|m| {
             debug!(
-                "[negotiator] Selected model '{}' for entry '{}' (out of {} candidates)",
-                id,
+                "[negotiator] Selected model '{}' for entry '{}' (out of {} candidates, pricing_source={})",
+                m.id,
                 entry.name,
-                models.len()
+                models.len(),
+                m.pricing_source
             );
+            (
+                m.id.clone(),
+                ModelPricing {
+                    input_cost_per_m: m.input_cost_per_m,
+                    output_cost_per_m: m.output_cost_per_m,
+                    pricing_source: m.pricing_source.clone(),
+                },
+            )
+        })
+    }
+
+    /// Look up pricing for `model_id` in the already-populated in-memory cache (no network call),
+    /// falling back to the provider pricing table.
+    pub fn pricing_for_cached_model(
+        &self,
+        entry_name: &str,
+        protocol: &str,
+        model_id: &str,
+    ) -> ModelPricing {
+        if protocol == "ollama" {
+            return ModelPricing {
+                input_cost_per_m: Some(0.0),
+                output_cost_per_m: Some(0.0),
+                pricing_source: "local_free".to_string(),
+            };
         }
-        chosen
+        if let Some(cached) = self.cache.get(entry_name) {
+            if let Some(found) = cached.models.iter().find(|m| m.id == model_id) {
+                return ModelPricing {
+                    input_cost_per_m: found.input_cost_per_m,
+                    output_cost_per_m: found.output_cost_per_m,
+                    pricing_source: found.pricing_source.clone(),
+                };
+            }
+        }
+        let (in_c, out_c, src) = pricing_for_provider_model(protocol, model_id);
+        ModelPricing {
+            input_cost_per_m: in_c,
+            output_cost_per_m: out_c,
+            pricing_source: src.to_string(),
+        }
+    }
+
+    /// Negotiates the cheapest capable model for `entry`.
+    /// If `entry.model` is explicitly non-empty and not `"auto"`, returns it directly.
+    pub async fn resolve_model_for_entry(
+        &mut self,
+        client: &Client,
+        entry: &PoolEntry,
+        requires_tools: bool,
+    ) -> Option<String> {
+        self.resolve_model_with_pricing(client, entry, requires_tools)
+            .await
+            .map(|(m, _)| m)
     }
 
     /// Aggregates live negotiated models across all configured pool entries for `GET /v1/models`

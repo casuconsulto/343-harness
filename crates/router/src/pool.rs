@@ -2,19 +2,19 @@ use crate::adapters::anthropic::AnthropicAdapter;
 use crate::adapters::gemini::GeminiAdapter;
 use crate::adapters::ollama::OllamaAdapter;
 use crate::adapters::openai::OpenAIAdapter;
-use crate::adapters::{CompletionResponse, ProviderAdapter, ToolDefinition};
+use crate::adapters::{CompletionResponse, ProviderAdapter, RateLimitSnapshot, ToolDefinition};
 use crate::compactor::compact_session_if_needed;
 use crate::config::{PoolEntry, RouterConfig};
 use crate::error::ErrorAction;
 use crate::health::{load_router_state, save_router_state, RouterState};
 use crate::ledger::{estimate_tokens, Ledger};
-use crate::negotiator::{ModelNegotiator, NegotiatedModel, OllamaLiveness};
+use crate::negotiator::{ModelNegotiator, ModelPricing, NegotiatedModel, OllamaLiveness};
 use crate::ollama::OllamaRouter;
 use agy_session::models::{CanonicalMessage, CanonicalSession, PlanState, ProviderEvent, SessionSource};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use reqwest::Client;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
@@ -25,6 +25,7 @@ pub struct RoutedCompletion {
     pub response: CompletionResponse,
     pub provider_entry: String,
     pub model: String,
+    pub served_model: Option<String>,
     pub key_alias: String,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -35,6 +36,7 @@ pub struct PoolRouter {
     pub state: RouterState,
     pub ledger: Ledger,
     pub negotiator: ModelNegotiator,
+    pub last_rate_limits: HashMap<String, RateLimitSnapshot>,
     client: Client,
     openai_adapter: Arc<OpenAIAdapter>,
     anthropic_adapter: Arc<AnthropicAdapter>,
@@ -48,6 +50,7 @@ impl PoolRouter {
     pub fn new(config: RouterConfig) -> Self {
         let state = load_router_state(None);
         let ledger = Ledger::load(None);
+        ledger.seed_quotas_from_config(&config.quotas, config.quotas_from_file);
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(8))
             .timeout(std::time::Duration::from_secs(120))
@@ -61,6 +64,7 @@ impl PoolRouter {
             state,
             ledger,
             negotiator: ModelNegotiator::new(),
+            last_rate_limits: HashMap::new(),
             client,
             openai_adapter: Arc::new(OpenAIAdapter),
             anthropic_adapter: Arc::new(AnthropicAdapter),
@@ -285,19 +289,37 @@ impl PoolRouter {
 
             tried_entries.insert(candidate.name.clone());
 
-            // 1. Resolve model dynamically if not explicitly pinned
+            // 1. Resolve model dynamically if not explicitly pinned, carrying negotiated pricing through
+            let requested_model_opt: Option<String> = model_override
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    let cfg_m = candidate.model.trim();
+                    if !cfg_m.is_empty() && !cfg_m.eq_ignore_ascii_case("auto") {
+                        Some(cfg_m.to_string())
+                    } else {
+                        None
+                    }
+                });
+
             if let Some(m_ov) = model_override {
                 if tried_entries.len() == 1 {
                     candidate.model = m_ov.to_string();
                 }
             }
-            if candidate.model.trim().is_empty() || candidate.model.eq_ignore_ascii_case("auto") {
+            let carried_pricing: ModelPricing = if candidate.model.trim().is_empty()
+                || candidate.model.eq_ignore_ascii_case("auto")
+            {
                 match self
                     .negotiator
-                    .resolve_model_for_entry(&self.client, &candidate, !tools.is_empty())
+                    .resolve_model_with_pricing(&self.client, &candidate, !tools.is_empty())
                     .await
                 {
-                    Some(resolved) => candidate.model = resolved,
+                    Some((resolved, pricing)) => {
+                        candidate.model = resolved;
+                        pricing
+                    }
                     None => {
                         warn!(
                             "[router] Could not negotiate any eligible model for '{}'; skipping.",
@@ -306,7 +328,13 @@ impl PoolRouter {
                         continue;
                     }
                 }
-            }
+            } else {
+                self.negotiator.pricing_for_cached_model(
+                    &candidate.name,
+                    &candidate.protocol,
+                    &candidate.model,
+                )
+            };
 
             // 2. Check & compact session if needed for this candidate's context window
             compact_session_if_needed(
@@ -365,6 +393,10 @@ impl PoolRouter {
                         self.state.record_key_success(&candidate.name, key_alias);
                         let _ = save_router_state(&self.state, None);
 
+                        if let Some(ref rl) = response.rate_limit {
+                            self.last_rate_limits.insert(candidate.name.clone(), rl.clone());
+                        }
+
                         let in_tokens = response
                             .input_tokens
                             .map(|v| v as u64)
@@ -374,10 +406,21 @@ impl PoolRouter {
                             .map(|v| v as u64)
                             .unwrap_or_else(|| estimate_tokens(&response.content));
 
-                        let cost_override = if candidate.protocol == "ollama" {
-                            Some(0.0)
+                        let served_model = response.served_model.clone();
+                        let effective_pricing = match served_model.as_deref() {
+                            Some(srv) if srv != candidate.model => self
+                                .negotiator
+                                .pricing_for_cached_model(&candidate.name, &candidate.protocol, srv),
+                            _ => carried_pricing.clone(),
+                        };
+
+                        let (cost_override, pricing_source) = if candidate.protocol == "ollama" {
+                            (Some(0.0), "local_free".to_string())
                         } else {
-                            None
+                            (
+                                effective_pricing.compute_cost(in_tokens, out_tokens),
+                                effective_pricing.pricing_source.clone(),
+                            )
                         };
 
                         self.ledger.record_full(
@@ -385,10 +428,13 @@ impl PoolRouter {
                             user_name,
                             &candidate.name,
                             &candidate.model,
+                            requested_model_opt.as_deref(),
+                            served_model.as_deref(),
                             key_alias,
                             in_tokens,
                             out_tokens,
                             cost_override,
+                            &pricing_source,
                             "success",
                             if client_name == "cli" { "agent_step" } else { "http_chat" },
                         );
@@ -399,8 +445,11 @@ impl PoolRouter {
                             model: candidate.model.clone(),
                             event_kind: "selected".to_string(),
                             detail: format!(
-                                "Success (key: {}, in_tokens: {}, out_tokens: {})",
-                                key_alias, in_tokens, out_tokens
+                                "Success (key: {}, served: {}, in_tokens: {}, out_tokens: {})",
+                                key_alias,
+                                served_model.as_deref().unwrap_or(&candidate.model),
+                                in_tokens,
+                                out_tokens
                             ),
                         });
 
@@ -408,6 +457,7 @@ impl PoolRouter {
                             response,
                             provider_entry: candidate.name,
                             model: candidate.model,
+                            served_model,
                             key_alias: key_alias.clone(),
                             prompt_tokens: in_tokens,
                             completion_tokens: out_tokens,
@@ -451,10 +501,13 @@ impl PoolRouter {
                                     user_name,
                                     &candidate.name,
                                     &candidate.model,
+                                    requested_model_opt.as_deref(),
+                                    None,
                                     key_alias,
                                     0,
                                     0,
                                     Some(0.0),
+                                    "unknown",
                                     status_str,
                                     if client_name == "cli" { "agent_step" } else { "http_chat" },
                                 );
@@ -480,10 +533,13 @@ impl PoolRouter {
                                     user_name,
                                     &candidate.name,
                                     &candidate.model,
+                                    requested_model_opt.as_deref(),
+                                    None,
                                     key_alias,
                                     0,
                                     0,
                                     Some(0.0),
+                                    "unknown",
                                     "client_error_400",
                                     if client_name == "cli" { "agent_step" } else { "http_chat" },
                                 );

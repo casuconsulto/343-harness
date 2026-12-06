@@ -1,4 +1,4 @@
-use super::{CompletionResponse, ProviderAdapter, ToolDefinition};
+use super::{CompletionResponse, ProviderAdapter, RateLimitSnapshot, ToolDefinition};
 use crate::config::PoolEntry;
 use crate::error::ProviderError;
 use agy_session::models::{CanonicalMessage, CanonicalSession, Role, ToolCall};
@@ -180,7 +180,14 @@ impl ProviderAdapter for AnthropicAdapter {
             }
         }
 
+        let rate_limit = extract_anthropic_rate_limits(&headers);
         let res_json: Value = res.json().await.map_err(|e| ProviderError::Other(e.to_string()))?;
+
+        let served_model = res_json
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
 
         let mut text_parts = Vec::new();
         let mut tool_calls = Vec::new();
@@ -223,6 +230,44 @@ impl ProviderAdapter for AnthropicAdapter {
             tool_calls,
             input_tokens,
             output_tokens,
+            served_model,
+            rate_limit,
         })
+    }
+}
+
+fn extract_anthropic_rate_limits(headers: &reqwest::header::HeaderMap) -> Option<RateLimitSnapshot> {
+    let parse_u64 = |name: &str| -> Option<u64> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+    let parse_str = |name: &str| -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    let snap = RateLimitSnapshot {
+        remaining_requests: parse_u64("anthropic-ratelimit-requests-remaining"),
+        limit_requests: parse_u64("anthropic-ratelimit-requests-limit"),
+        remaining_tokens: parse_u64("anthropic-ratelimit-tokens-remaining"),
+        limit_tokens: parse_u64("anthropic-ratelimit-tokens-limit"),
+        reset_requests: parse_str("anthropic-ratelimit-requests-reset"),
+        reset_tokens: parse_str("anthropic-ratelimit-tokens-reset"),
+        mechanism: "response_headers:anthropic-ratelimit".to_string(),
+    };
+
+    if snap.remaining_requests.is_some()
+        || snap.limit_requests.is_some()
+        || snap.remaining_tokens.is_some()
+        || snap.limit_tokens.is_some()
+    {
+        Some(snap)
+    } else {
+        None
     }
 }

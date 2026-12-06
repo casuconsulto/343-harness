@@ -146,12 +146,20 @@ pub async fn chat_ollama_raw(
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
 
+            let served_model = data
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty());
+
             if !clean_content.is_empty() || !tool_calls.is_empty() {
                 return Ok(CompletionResponse {
                     content: clean_content,
                     tool_calls,
                     input_tokens: in_tok,
                     output_tokens: out_tok,
+                    served_model,
+                    rate_limit: None,
                 });
             }
         }
@@ -223,11 +231,19 @@ pub async fn chat_ollama_raw(
         .and_then(|v| v.as_u64())
         .map(|n| n as usize);
 
+    let served_model = gen_data
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty());
+
     Ok(CompletionResponse {
         content: clean_content,
         tool_calls: Vec::new(),
         input_tokens: in_tok,
         output_tokens: out_tok,
+        served_model,
+        rate_limit: None,
     })
 }
 

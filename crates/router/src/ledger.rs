@@ -1,11 +1,42 @@
+use crate::adapters::RateLimitSnapshot;
+use crate::config::{default_quota_caps, QuotaCapConfig};
 use anyhow::{Context, Result};
 use chrono::{Datelike, TimeZone, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, info};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsagePeriod {
+    AllTime,
+    Monthly,
+    Daily,
+}
+
+impl UsagePeriod {
+    pub fn parse(raw: Option<&str>) -> std::result::Result<Self, String> {
+        match raw.map(|s| s.trim().to_lowercase()).as_deref() {
+            None | Some("") | Some("all-time") => Ok(UsagePeriod::AllTime),
+            Some("daily") => Ok(UsagePeriod::Daily),
+            Some("monthly") => Ok(UsagePeriod::Monthly),
+            Some(other) => Err(format!(
+                "Invalid period '{}'. Accepted values: daily, monthly, all-time",
+                other
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            UsagePeriod::AllTime => "all-time",
+            UsagePeriod::Monthly => "monthly",
+            UsagePeriod::Daily => "daily",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LedgerRecord {
@@ -16,10 +47,13 @@ pub struct LedgerRecord {
     pub provider_entry: String,
     pub key_alias: String,
     pub model: String,
+    pub requested_model: Option<String>,
+    pub served_model: Option<String>,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub estimated_cost_usd: f64,
+    pub pricing_source: String,
     pub status: String,
     pub turn_type: String,
 }
@@ -49,6 +83,55 @@ pub struct KeyUsageSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ModelPairSummary {
+    pub requested_model: String,
+    pub served_model: String,
+    pub provider: String,
+    pub total_calls: u64,
+    pub successful_calls: u64,
+    pub rate_limit_429_calls: u64,
+    pub errors: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub pricing_source: String,
+    pub substitutions: u64,
+    pub last_used: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CallerClientSummary {
+    pub total_calls: u64,
+    pub successful_calls: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CallerBucketSummary {
+    pub total_calls: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CallerSummary {
+    pub total_calls: u64,
+    pub successful_calls: u64,
+    pub rate_limit_429_calls: u64,
+    pub errors: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub last_used: Option<String>,
+    pub clients: BTreeMap<String, CallerClientSummary>,
+    pub by_model: BTreeMap<String, CallerBucketSummary>,
+    pub by_turn_type: BTreeMap<String, CallerBucketSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LedgerStats {
     pub total_calls: u64,
     pub total_prompt_tokens: u64,
@@ -59,6 +142,8 @@ pub struct LedgerStats {
     pub tokens_today: u64,
     pub cost_today: f64,
     pub by_provider: BTreeMap<String, ProviderUsageSummary>,
+    pub by_model: BTreeMap<String, ModelPairSummary>,
+    pub by_caller: BTreeMap<String, CallerSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +175,49 @@ pub struct MonthlyProviderSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderReportedQuota {
+    pub mechanism: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_requests: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_requests: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_requests: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_tokens: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_daily_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_daily_used: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_daily_remaining: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_remaining_usd: Option<f64>,
+}
+
+impl From<&RateLimitSnapshot> for ProviderReportedQuota {
+    fn from(s: &RateLimitSnapshot) -> Self {
+        Self {
+            mechanism: s.mechanism.clone(),
+            remaining_requests: s.remaining_requests,
+            limit_requests: s.limit_requests,
+            remaining_tokens: s.remaining_tokens,
+            limit_tokens: s.limit_tokens,
+            reset_requests: s.reset_requests.clone(),
+            reset_tokens: s.reset_tokens.clone(),
+            free_daily_limit: None,
+            free_daily_used: None,
+            free_daily_remaining: None,
+            budget_remaining_usd: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuotaStatus {
     pub provider: String,
     pub in_rotation: bool,
@@ -106,28 +234,20 @@ pub struct QuotaStatus {
     pub pct_requests: Option<f64>,
     pub monthly_tokens: u64,
     pub monthly_token_quota: u64,
+    /// Origin of the cap shown: `"harness_config"`, `"harness_default"`, `"provider_reported:..."`, or `"none (local)"`.
+    pub cap_source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_reported: Option<ProviderReportedQuota>,
 }
 
 /// SQLite-backed usage ledger & quota tracker ported from tcpbot's `TokenLedger.rb`
-/// and extended for multi-client, multi-key tracking.
+/// and extended for multi-client, multi-key, per-model, and per-caller tracking.
 #[derive(Clone)]
 pub struct Ledger {
     conn: Arc<Mutex<Connection>>,
     pub db_path: PathBuf,
+    quotas_from_file: Arc<Mutex<bool>>,
 }
-
-/// Default daily/monthly free-tier quotas (0 = unlimited).
-const DEFAULT_QUOTAS: &[(&str, u64, u64, u64)] = &[
-    ("groq", 500_000, 14_400, 0),
-    ("openrouter", 0, 200, 0),
-    ("gemini", 1_000_000, 1_500, 0),
-    ("cerebras", 1_000_000, 14_400, 0),
-    ("mistral", 150_000, 1_000, 0),
-    ("nvidia", 100_000, 500, 0),
-    ("cohere", 100_000, 1_000, 0),
-    ("cloudflare", 100_000, 1_000, 0),
-    ("ollama", 0, 0, 0),
-];
 
 pub fn default_ledger_path(workspace: Option<&Path>) -> PathBuf {
     if let Some(ws) = workspace {
@@ -162,6 +282,90 @@ fn start_of_utc_month() -> i64 {
         .unwrap_or(0)
 }
 
+const CREATE_SCHEMA_SQL: &str = "
+    CREATE TABLE IF NOT EXISTS ai_usage_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp INTEGER NOT NULL,
+        client TEXT NOT NULL DEFAULT 'cli',
+        user TEXT NOT NULL DEFAULT 'local',
+        provider TEXT NOT NULL,
+        key_alias TEXT NOT NULL DEFAULT 'default',
+        model TEXT NOT NULL,
+        requested_model TEXT,
+        served_model TEXT,
+        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0.0,
+        pricing_source TEXT NOT NULL DEFAULT 'unknown',
+        status TEXT NOT NULL DEFAULT 'success',
+        turn_type TEXT NOT NULL DEFAULT 'agent_step'
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ledger_ts_prov
+        ON ai_usage_ledger (provider, timestamp);
+
+    CREATE TABLE IF NOT EXISTS ai_quotas (
+        provider TEXT PRIMARY KEY,
+        daily_tokens INTEGER NOT NULL DEFAULT 0,
+        daily_requests INTEGER NOT NULL DEFAULT 0,
+        monthly_tokens INTEGER NOT NULL DEFAULT 0,
+        paused INTEGER NOT NULL DEFAULT 0,
+        cooldown_until INTEGER NOT NULL DEFAULT 0
+    );
+";
+
+fn migrate_and_backfill(conn: &Connection) -> Result<()> {
+    let mut existing_cols = Vec::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(ai_usage_ledger)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in rows.flatten() {
+            existing_cols.push(col);
+        }
+    }
+
+    let mut migrated_now = false;
+    if !existing_cols.iter().any(|c| c == "requested_model") {
+        conn.execute("ALTER TABLE ai_usage_ledger ADD COLUMN requested_model TEXT", [])?;
+        migrated_now = true;
+    }
+    if !existing_cols.iter().any(|c| c == "served_model") {
+        conn.execute("ALTER TABLE ai_usage_ledger ADD COLUMN served_model TEXT", [])?;
+        migrated_now = true;
+    }
+    if !existing_cols.iter().any(|c| c == "pricing_source") {
+        conn.execute(
+            "ALTER TABLE ai_usage_ledger ADD COLUMN pricing_source TEXT NOT NULL DEFAULT 'unknown'",
+            [],
+        )?;
+        migrated_now = true;
+    }
+
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_ledger_model_pair
+            ON ai_usage_ledger (requested_model, served_model);
+         CREATE INDEX IF NOT EXISTS idx_ledger_user
+            ON ai_usage_ledger (user);",
+    )?;
+
+    // One-time historical backfill: requested_model = model (only where requested_model IS NULL
+    // and model is not 'auto'/empty); served_model stays NULL; pricing_source stays 'unknown'.
+    if migrated_now {
+        conn.execute(
+            "UPDATE ai_usage_ledger
+             SET requested_model = model
+             WHERE requested_model IS NULL
+               AND model IS NOT NULL
+               AND TRIM(model) != ''
+               AND LOWER(TRIM(model)) != 'auto'",
+            [],
+        )?;
+    }
+
+    Ok(())
+}
+
 impl Ledger {
     pub fn open(path: Option<&Path>) -> Result<Self> {
         let target = path
@@ -181,43 +385,18 @@ impl Ledger {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 5000;
-             PRAGMA synchronous = NORMAL;
-
-             CREATE TABLE IF NOT EXISTS ai_usage_ledger (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 timestamp INTEGER NOT NULL,
-                 client TEXT NOT NULL DEFAULT 'cli',
-                 user TEXT NOT NULL DEFAULT 'local',
-                 provider TEXT NOT NULL,
-                 key_alias TEXT NOT NULL DEFAULT 'default',
-                 model TEXT NOT NULL,
-                 prompt_tokens INTEGER NOT NULL DEFAULT 0,
-                 completion_tokens INTEGER NOT NULL DEFAULT 0,
-                 total_tokens INTEGER NOT NULL DEFAULT 0,
-                 cost_usd REAL NOT NULL DEFAULT 0.0,
-                 status TEXT NOT NULL DEFAULT 'success',
-                 turn_type TEXT NOT NULL DEFAULT 'agent_step'
-             );
-
-             CREATE INDEX IF NOT EXISTS idx_ledger_ts_prov
-                 ON ai_usage_ledger (provider, timestamp);
-
-             CREATE TABLE IF NOT EXISTS ai_quotas (
-                 provider TEXT PRIMARY KEY,
-                 daily_tokens INTEGER NOT NULL DEFAULT 0,
-                 daily_requests INTEGER NOT NULL DEFAULT 0,
-                 monthly_tokens INTEGER NOT NULL DEFAULT 0,
-                 paused INTEGER NOT NULL DEFAULT 0,
-                 cooldown_until INTEGER NOT NULL DEFAULT 0
-             );",
-        )
-        .context("Failed to initialize SQLite ledger schema")?;
+             PRAGMA synchronous = NORMAL;",
+        )?;
+        conn.execute_batch(CREATE_SCHEMA_SQL)
+            .context("Failed to initialize SQLite ledger schema")?;
+        migrate_and_backfill(&conn).context("Failed to migrate SQLite ledger schema")?;
 
         let ledger = Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path: target,
+            quotas_from_file: Arc::new(Mutex::new(false)),
         };
-        ledger.seed_default_quotas();
+        ledger.seed_quotas_from_config(&default_quota_caps(), false);
         Ok(ledger)
     }
 
@@ -228,36 +407,14 @@ impl Ledger {
             Err(e) => {
                 debug!("Failed to open SQLite ledger ({}), using in-memory fallback", e);
                 let conn = Connection::open_in_memory().expect("in-memory sqlite");
-                let _ = conn.execute_batch(
-                    "CREATE TABLE ai_usage_ledger (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        timestamp INTEGER NOT NULL,
-                        client TEXT NOT NULL DEFAULT 'cli',
-                        user TEXT NOT NULL DEFAULT 'local',
-                        provider TEXT NOT NULL,
-                        key_alias TEXT NOT NULL DEFAULT 'default',
-                        model TEXT NOT NULL,
-                        prompt_tokens INTEGER NOT NULL DEFAULT 0,
-                        completion_tokens INTEGER NOT NULL DEFAULT 0,
-                        total_tokens INTEGER NOT NULL DEFAULT 0,
-                        cost_usd REAL NOT NULL DEFAULT 0.0,
-                        status TEXT NOT NULL DEFAULT 'success',
-                        turn_type TEXT NOT NULL DEFAULT 'agent_step'
-                    );
-                    CREATE TABLE ai_quotas (
-                        provider TEXT PRIMARY KEY,
-                        daily_tokens INTEGER NOT NULL DEFAULT 0,
-                        daily_requests INTEGER NOT NULL DEFAULT 0,
-                        monthly_tokens INTEGER NOT NULL DEFAULT 0,
-                        paused INTEGER NOT NULL DEFAULT 0,
-                        cooldown_until INTEGER NOT NULL DEFAULT 0
-                    );",
-                );
+                let _ = conn.execute_batch(CREATE_SCHEMA_SQL);
+                let _ = migrate_and_backfill(&conn);
                 let l = Self {
                     conn: Arc::new(Mutex::new(conn)),
                     db_path: PathBuf::from(":memory:"),
+                    quotas_from_file: Arc::new(Mutex::new(false)),
                 };
-                l.seed_default_quotas();
+                l.seed_quotas_from_config(&default_quota_caps(), false);
                 l
             }
         }
@@ -268,19 +425,50 @@ impl Ledger {
         Ok(())
     }
 
-    fn seed_default_quotas(&self) {
+    /// Seeds or updates quota caps from `RouterConfig.quotas` (single source of truth in `config.rs`).
+    pub fn seed_quotas_from_config(
+        &self,
+        quotas: &HashMap<String, QuotaCapConfig>,
+        from_config_file: bool,
+    ) {
+        if let Ok(mut flag) = self.quotas_from_file.lock() {
+            *flag = from_config_file;
+        }
         if let Ok(conn) = self.conn.lock() {
-            for &(prov, d_tok, d_req, m_tok) in DEFAULT_QUOTAS {
-                let _ = conn.execute(
-                    "INSERT OR IGNORE INTO ai_quotas (provider, daily_tokens, daily_requests, monthly_tokens, paused, cooldown_until)
-                     VALUES (?1, ?2, ?3, ?4, 0, 0)",
-                    params![prov, d_tok as i64, d_req as i64, m_tok as i64],
-                );
+            for (prov, cap) in quotas {
+                let prov_lc = prov.to_lowercase();
+                if from_config_file {
+                    let _ = conn.execute(
+                        "INSERT INTO ai_quotas (provider, daily_tokens, daily_requests, monthly_tokens, paused, cooldown_until)
+                         VALUES (?1, ?2, ?3, ?4, 0, 0)
+                         ON CONFLICT(provider) DO UPDATE SET
+                           daily_tokens = excluded.daily_tokens,
+                           daily_requests = excluded.daily_requests,
+                           monthly_tokens = excluded.monthly_tokens",
+                        params![
+                            prov_lc,
+                            cap.daily_tokens as i64,
+                            cap.daily_requests as i64,
+                            cap.monthly_tokens as i64
+                        ],
+                    );
+                } else {
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO ai_quotas (provider, daily_tokens, daily_requests, monthly_tokens, paused, cooldown_until)
+                         VALUES (?1, ?2, ?3, ?4, 0, 0)",
+                        params![
+                            prov_lc,
+                            cap.daily_tokens as i64,
+                            cap.daily_requests as i64,
+                            cap.monthly_tokens as i64
+                        ],
+                    );
+                }
             }
         }
     }
 
-    /// Record an inference call with full client/user attribution and optional cost override.
+    /// Record an inference call with full client/user, requested/served model, and pricing_source attribution.
     #[allow(clippy::too_many_arguments)]
     pub fn record_full(
         &self,
@@ -288,23 +476,42 @@ impl Ledger {
         user: &str,
         provider_entry: &str,
         model: &str,
+        requested_model: Option<&str>,
+        served_model: Option<&str>,
         key_alias: &str,
         prompt_tokens: u64,
         completion_tokens: u64,
         cost_override_usd: Option<f64>,
+        pricing_source: &str,
         status: &str,
         turn_type: &str,
     ) {
         let prov = provider_entry.to_lowercase();
         let now = Utc::now().timestamp();
         let total_tokens = prompt_tokens + completion_tokens;
-        let cost = cost_override_usd.unwrap_or_else(|| estimate_cost(model, prompt_tokens, completion_tokens));
+        let pricing_target = served_model.unwrap_or(model);
+        let (cost, effective_pricing_source) = match cost_override_usd {
+            Some(c) => (c, pricing_source),
+            None => (
+                estimate_cost(pricing_target, prompt_tokens, completion_tokens),
+                if pricing_source == "unknown" { "table" } else { pricing_source },
+            ),
+        };
+
+        let req_m = requested_model
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+            .map(|s| s.to_string());
+        let srv_m = served_model
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
 
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute(
                 "INSERT INTO ai_usage_ledger
-                 (timestamp, client, user, provider, key_alias, model, prompt_tokens, completion_tokens, total_tokens, cost_usd, status, turn_type)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 (timestamp, client, user, provider, key_alias, model, requested_model, served_model, prompt_tokens, completion_tokens, total_tokens, cost_usd, pricing_source, status, turn_type)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     now,
                     client,
@@ -312,10 +519,13 @@ impl Ledger {
                     prov,
                     key_alias,
                     model,
+                    req_m,
+                    srv_m,
                     prompt_tokens as i64,
                     completion_tokens as i64,
                     total_tokens as i64,
                     cost,
+                    effective_pricing_source,
                     status,
                     turn_type
                 ],
@@ -339,10 +549,13 @@ impl Ledger {
             "local",
             provider_entry,
             model,
+            Some(model),
+            None,
             key_alias,
             prompt_tokens,
             completion_tokens,
             None,
+            "table",
             status,
             turn_type,
         );
@@ -610,6 +823,14 @@ impl Ledger {
     }
 
     pub fn quota_statuses(&self, providers: &[(String, bool)]) -> Vec<QuotaStatus> {
+        self.quota_statuses_with_reported(providers, &HashMap::new())
+    }
+
+    pub fn quota_statuses_with_reported(
+        &self,
+        providers: &[(String, bool)],
+        reported: &HashMap<String, ProviderReportedQuota>,
+    ) -> Vec<QuotaStatus> {
         let conn = match self.conn.lock() {
             Ok(c) => c,
             Err(_) => return Vec::new(),
@@ -617,18 +838,21 @@ impl Ledger {
         let now = Utc::now().timestamp();
         let day_start = start_of_utc_day();
         let month_start = start_of_utc_month();
+        let from_file = self.quotas_from_file.lock().map(|g| *g).unwrap_or(false);
 
         providers
             .iter()
             .map(|(prov_name, ready)| {
                 let prov = prov_name.to_lowercase();
-                let (tok_q, req_q, month_q, paused, cd_until): (i64, i64, i64, i64, i64) = conn
+                let q_row: Option<(i64, i64, i64, i64, i64)> = conn
                     .query_row(
                         "SELECT daily_tokens, daily_requests, monthly_tokens, paused, cooldown_until FROM ai_quotas WHERE provider = ?1",
                         params![prov],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                     )
-                    .unwrap_or((0, 0, 0, 0, 0));
+                    .ok();
+                let has_db_row = q_row.is_some();
+                let (tok_q, req_q, month_q, paused, cd_until) = q_row.unwrap_or((0, 0, 0, 0, 0));
 
                 let (daily_reqs, daily_toks): (i64, i64) = conn
                     .query_row(
@@ -667,6 +891,27 @@ impl Ledger {
 
                 let in_rotation = !is_paused && !cooling_down && !exhausted && *ready;
 
+                let prov_reported = reported.get(&prov).or_else(|| reported.get(prov_name)).cloned();
+                let cap_source = if prov == "ollama" || prov.starts_with("local-ollama") {
+                    "none (local)".to_string()
+                } else if let Some(ref rep) = prov_reported {
+                    if tok_q > 0 || req_q > 0 || month_q > 0 {
+                        format!(
+                            "provider_reported:{}+{}",
+                            rep.mechanism,
+                            if from_file { "harness_config" } else { "harness_default" }
+                        )
+                    } else {
+                        format!("provider_reported:{}", rep.mechanism)
+                    }
+                } else if !has_db_row || (tok_q == 0 && req_q == 0 && month_q == 0) {
+                    "harness_config:unlimited".to_string()
+                } else if from_file {
+                    "harness_config (providers.toml)".to_string()
+                } else {
+                    "harness_default (config.rs::default_quota_caps)".to_string()
+                };
+
                 QuotaStatus {
                     provider: prov_name.clone(),
                     in_rotation,
@@ -683,21 +928,34 @@ impl Ledger {
                     pct_requests,
                     monthly_tokens: monthly_toks.max(0) as u64,
                     monthly_token_quota: month_q.max(0) as u64,
+                    cap_source,
+                    provider_reported: prov_reported,
                 }
             })
             .collect()
     }
 
     pub fn compute_stats(&self) -> LedgerStats {
+        self.compute_stats_for_period(UsagePeriod::AllTime)
+    }
+
+    pub fn compute_stats_for_period(&self, period: UsagePeriod) -> LedgerStats {
         let mut stats = LedgerStats::default();
         let conn = match self.conn.lock() {
             Ok(c) => c,
             Err(_) => return stats,
         };
         let day_start = start_of_utc_day();
+        let month_start = start_of_utc_month();
+        let scope_cutoff = match period {
+            UsagePeriod::AllTime => i64::MIN,
+            UsagePeriod::Monthly => month_start,
+            UsagePeriod::Daily => day_start,
+        };
 
         let mut stmt = match conn.prepare(
-            "SELECT timestamp, provider, key_alias, prompt_tokens, completion_tokens, total_tokens, cost_usd, status
+            "SELECT timestamp, client, user, provider, key_alias, model, requested_model, served_model,
+                    prompt_tokens, completion_tokens, total_tokens, cost_usd, pricing_source, status, turn_type
              FROM ai_usage_ledger",
         ) {
             Ok(s) => s,
@@ -709,16 +967,41 @@ impl Ledger {
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?.max(0) as u64,
-                r.get::<_, i64>(4)?.max(0) as u64,
-                r.get::<_, i64>(5)?.max(0) as u64,
-                r.get::<_, f64>(6)?,
-                r.get::<_, String>(7)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, i64>(8)?.max(0) as u64,
+                r.get::<_, i64>(9)?.max(0) as u64,
+                r.get::<_, i64>(10)?.max(0) as u64,
+                r.get::<_, f64>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, String>(13)?,
+                r.get::<_, String>(14)?,
             ))
         });
 
         if let Ok(iter) = rows {
-            for (ts, provider, key_alias, p_tok, c_tok, t_tok, cost, status) in iter.flatten() {
+            for (
+                ts,
+                client,
+                user,
+                provider,
+                key_alias,
+                _model,
+                requested_model_opt,
+                served_model_opt,
+                p_tok,
+                c_tok,
+                t_tok,
+                cost,
+                pricing_source,
+                status,
+                turn_type,
+            ) in iter.flatten()
+            {
+                // Totals always preserve all-time + today fields (`calls_today`, `cost_today`, etc.)
                 stats.total_calls += 1;
                 stats.total_prompt_tokens += p_tok;
                 stats.total_completion_tokens += c_tok;
@@ -731,11 +1014,21 @@ impl Ledger {
                     stats.cost_today += cost;
                 }
 
-                let prov = stats.by_provider.entry(provider).or_default();
+                // Scope `by_*` maps by `?period=`
+                if ts < scope_cutoff {
+                    continue;
+                }
+
+                let is_success = status == "success";
+                let is_429 = status.contains("429") || status.contains("rate_limit");
+                let ts_rfc = Utc.timestamp_opt(ts, 0).single().map(|d| d.to_rfc3339());
+
+                // 1. by_provider (with key_breakdown)
+                let prov = stats.by_provider.entry(provider.clone()).or_default();
                 prov.total_calls += 1;
-                if status == "success" {
+                if is_success {
                     prov.successful_calls += 1;
-                } else if status.contains("429") || status.contains("rate_limit") {
+                } else if is_429 {
                     prov.rate_limit_429_calls += 1;
                 }
                 prov.prompt_tokens += p_tok;
@@ -745,16 +1038,96 @@ impl Ledger {
 
                 let key_sum = prov.key_breakdown.entry(key_alias).or_default();
                 key_sum.total_calls += 1;
-                if status == "success" {
+                if is_success {
                     key_sum.successful_calls += 1;
-                } else if status.contains("429") || status.contains("rate_limit") {
+                } else if is_429 {
                     key_sum.rate_limit_429_calls += 1;
                 }
                 key_sum.prompt_tokens += p_tok;
                 key_sum.completion_tokens += c_tok;
                 key_sum.total_tokens += t_tok;
                 key_sum.estimated_cost_usd += cost;
-                key_sum.last_used = Utc.timestamp_opt(ts, 0).single().map(|d| d.to_rfc3339());
+                key_sum.last_used = ts_rfc.clone();
+
+                // 2. by_model ("<requested> -> <served>")
+                let req_label = requested_model_opt
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("auto")
+                    .to_string();
+                let srv_label = served_model_opt
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let pair_key = format!("{} -> {}", req_label, srv_label);
+                let is_sub = requested_model_opt.is_some()
+                    && served_model_opt.is_some()
+                    && req_label != srv_label;
+
+                let pair = stats.by_model.entry(pair_key).or_insert_with(|| ModelPairSummary {
+                    requested_model: req_label.clone(),
+                    served_model: srv_label.clone(),
+                    provider: provider.clone(),
+                    pricing_source: pricing_source.clone(),
+                    ..Default::default()
+                });
+                pair.provider = provider;
+                pair.total_calls += 1;
+                if is_success {
+                    pair.successful_calls += 1;
+                } else {
+                    pair.errors += 1;
+                    if is_429 {
+                        pair.rate_limit_429_calls += 1;
+                    }
+                }
+                pair.prompt_tokens += p_tok;
+                pair.completion_tokens += c_tok;
+                pair.total_tokens += t_tok;
+                pair.estimated_cost_usd += cost;
+                if is_sub {
+                    pair.substitutions += 1;
+                }
+                if pair.pricing_source != pricing_source {
+                    pair.pricing_source = "mixed".to_string();
+                }
+                pair.last_used = ts_rfc.clone();
+
+                // 3. by_caller (keyed by user)
+                let caller = stats.by_caller.entry(user).or_default();
+                caller.total_calls += 1;
+                if is_success {
+                    caller.successful_calls += 1;
+                } else {
+                    caller.errors += 1;
+                    if is_429 {
+                        caller.rate_limit_429_calls += 1;
+                    }
+                }
+                caller.prompt_tokens += p_tok;
+                caller.completion_tokens += c_tok;
+                caller.total_tokens += t_tok;
+                caller.estimated_cost_usd += cost;
+                caller.last_used = ts_rfc;
+
+                let cli = caller.clients.entry(client).or_default();
+                cli.total_calls += 1;
+                if is_success {
+                    cli.successful_calls += 1;
+                }
+                cli.total_tokens += t_tok;
+                cli.estimated_cost_usd += cost;
+
+                let cm = caller.by_model.entry(srv_label).or_default();
+                cm.total_calls += 1;
+                cm.total_tokens += t_tok;
+                cm.estimated_cost_usd += cost;
+
+                let tt = caller.by_turn_type.entry(turn_type).or_default();
+                tt.total_calls += 1;
+                tt.total_tokens += t_tok;
+                tt.estimated_cost_usd += cost;
             }
         }
 
@@ -826,5 +1199,135 @@ mod tests {
         assert_eq!(summary.len(), 1);
         assert_eq!(summary[0].requests, 2);
         assert_eq!(summary[0].total_tokens, 300);
+    }
+
+    #[test]
+    fn test_backfill_on_legacy_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ai_usage_ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                client TEXT NOT NULL DEFAULT 'cli',
+                user TEXT NOT NULL DEFAULT 'local',
+                provider TEXT NOT NULL,
+                key_alias TEXT NOT NULL DEFAULT 'default',
+                model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0.0,
+                status TEXT NOT NULL DEFAULT 'success',
+                turn_type TEXT NOT NULL DEFAULT 'agent_step'
+            );
+            CREATE TABLE ai_quotas (
+                provider TEXT PRIMARY KEY,
+                daily_tokens INTEGER NOT NULL DEFAULT 0,
+                daily_requests INTEGER NOT NULL DEFAULT 0,
+                monthly_tokens INTEGER NOT NULL DEFAULT 0,
+                paused INTEGER NOT NULL DEFAULT 0,
+                cooldown_until INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO ai_usage_ledger (timestamp, provider, model, prompt_tokens, completion_tokens, total_tokens, cost_usd)
+             VALUES (?1, 'openrouter', 'liquid/lfm-3-1.7b:free', 100, 50, 150, 0.0)",
+            params![now],
+        )
+        .unwrap();
+
+        migrate_and_backfill(&conn).unwrap();
+
+        let (req, srv, psrc): (Option<String>, Option<String>, String) = conn
+            .query_row(
+                "SELECT requested_model, served_model, pricing_source FROM ai_usage_ledger WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(req.as_deref(), Some("liquid/lfm-3-1.7b:free"));
+        assert_eq!(srv, None);
+        assert_eq!(psrc, "unknown");
+    }
+
+    #[test]
+    fn test_by_model_by_caller_and_period_scoping() {
+        let ledger = Ledger::open(Some(Path::new(":memory:"))).unwrap();
+        // 1. Substitution: requested free model, served paid model
+        ledger.record_full(
+            "gigglebitch-builder",
+            "discord:729398719027478638",
+            "openrouter",
+            "openai/gpt-oss-20b",
+            Some("liquid/lfm-3-1.7b:free"),
+            Some("openai/gpt-oss-20b"),
+            "primary_openrouter",
+            5591,
+            129,
+            Some(0.0006107),
+            "advertised",
+            "success",
+            "agent_step",
+        );
+        // 2. Second turn type for same user
+        ledger.record_full(
+            "http",
+            "discord:729398719027478638",
+            "openrouter",
+            "openai/gpt-oss-20b",
+            Some("openai/gpt-oss-20b"),
+            Some("openai/gpt-oss-20b"),
+            "primary_openrouter",
+            100,
+            20,
+            Some(0.0001),
+            "advertised",
+            "success",
+            "http_chat",
+        );
+        // 3. Auto request
+        ledger.record_full(
+            "http",
+            "anonymous",
+            "local-ollama",
+            "lfm2:latest",
+            None,
+            Some("lfm2:latest"),
+            "local",
+            10,
+            5,
+            Some(0.0),
+            "local_free",
+            "success",
+            "http_chat",
+        );
+
+        let stats = ledger.compute_stats_for_period(UsagePeriod::AllTime);
+        let pair = stats
+            .by_model
+            .get("liquid/lfm-3-1.7b:free -> openai/gpt-oss-20b")
+            .unwrap();
+        assert_eq!(pair.substitutions, 1);
+        assert_eq!(pair.pricing_source, "advertised");
+
+        let auto_pair = stats.by_model.get("auto -> lfm2:latest").unwrap();
+        assert_eq!(auto_pair.substitutions, 0);
+
+        let caller = stats.by_caller.get("discord:729398719027478638").unwrap();
+        assert_eq!(caller.total_calls, 2);
+        assert_eq!(caller.by_turn_type.get("agent_step").unwrap().total_calls, 1);
+        assert_eq!(caller.by_turn_type.get("http_chat").unwrap().total_calls, 1);
+        assert_eq!(caller.by_model.get("openai/gpt-oss-20b").unwrap().total_calls, 2);
+
+        // Sum of by_model costs == sum of by_caller costs == totals
+        let sum_model: f64 = stats.by_model.values().map(|v| v.estimated_cost_usd).sum();
+        let sum_caller: f64 = stats.by_caller.values().map(|v| v.estimated_cost_usd).sum();
+        assert!((sum_model - stats.total_estimated_cost_usd).abs() < 1e-12);
+        assert!((sum_caller - stats.total_estimated_cost_usd).abs() < 1e-12);
+
+        assert!(UsagePeriod::parse(Some("bogus")).is_err());
+        assert_eq!(UsagePeriod::parse(None).unwrap(), UsagePeriod::AllTime);
     }
 }

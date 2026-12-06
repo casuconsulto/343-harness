@@ -1,4 +1,4 @@
-use super::{CompletionResponse, ProviderAdapter, ToolDefinition};
+use super::{CompletionResponse, ProviderAdapter, RateLimitSnapshot, ToolDefinition};
 use crate::config::PoolEntry;
 use crate::error::ProviderError;
 use agy_session::models::{CanonicalMessage, CanonicalSession, Role, ToolCall};
@@ -164,7 +164,14 @@ impl ProviderAdapter for OpenAIAdapter {
             }
         }
 
+        let rate_limit = extract_openai_rate_limits(&headers);
         let res_json: Value = res.json().await.map_err(|e| ProviderError::Other(e.to_string()))?;
+
+        let served_model = res_json
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
 
         let choice = res_json
             .get("choices")
@@ -231,6 +238,44 @@ impl ProviderAdapter for OpenAIAdapter {
             tool_calls,
             input_tokens,
             output_tokens,
+            served_model,
+            rate_limit,
         })
+    }
+}
+
+fn extract_openai_rate_limits(headers: &reqwest::header::HeaderMap) -> Option<RateLimitSnapshot> {
+    let parse_u64 = |name: &str| -> Option<u64> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+    let parse_str = |name: &str| -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    let snap = RateLimitSnapshot {
+        remaining_requests: parse_u64("x-ratelimit-remaining-requests"),
+        limit_requests: parse_u64("x-ratelimit-limit-requests"),
+        remaining_tokens: parse_u64("x-ratelimit-remaining-tokens"),
+        limit_tokens: parse_u64("x-ratelimit-limit-tokens"),
+        reset_requests: parse_str("x-ratelimit-reset-requests"),
+        reset_tokens: parse_str("x-ratelimit-reset-tokens"),
+        mechanism: "response_headers:x-ratelimit".to_string(),
+    };
+
+    if snap.remaining_requests.is_some()
+        || snap.limit_requests.is_some()
+        || snap.remaining_tokens.is_some()
+        || snap.limit_tokens.is_some()
+    {
+        Some(snap)
+    } else {
+        None
     }
 }

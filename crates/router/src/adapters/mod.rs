@@ -16,12 +16,27 @@ pub struct ToolDefinition {
     pub parameters: serde_json::Value,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RateLimitSnapshot {
+    pub remaining_requests: Option<u64>,
+    pub limit_requests: Option<u64>,
+    pub remaining_tokens: Option<u64>,
+    pub limit_tokens: Option<u64>,
+    pub reset_requests: Option<String>,
+    pub reset_tokens: Option<String>,
+    pub mechanism: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompletionResponse {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
     pub input_tokens: Option<usize>,
     pub output_tokens: Option<usize>,
+    #[serde(default)]
+    pub served_model: Option<String>,
+    #[serde(default)]
+    pub rate_limit: Option<RateLimitSnapshot>,
 }
 
 #[async_trait]
