@@ -1,18 +1,295 @@
-# rust-coding-harness
+# 343-harness
 
-Multi-provider Rust coding & inference harness (`agy-session`, `router`, `tools`, `harness-cli`) with `ratatui` TUI, `axum` HTTP gateway, `rusqlite` persistence, and `tokio` async runtime.
+A local multi-provider coding and inference harness. One binary — `harness` — that does three jobs:
 
-## Workspace Crates
+1. **An interactive coding partner.** A terminal loop (`run` / `resume`), a full-screen TUI (`tui`), and an embedded Antigravity-style web UI (`ui`) that drive agentic coding turns against a workspace: read, write, patch and search files, run shell commands, plan steps, and call MCP servers, with an approval gate on every tool call.
+2. **An OpenAI-compatible HTTP inference gateway.** `serve` puts the whole provider pool behind `POST /v1/chat/completions` (plus `/v1/models`, `/health`, `/usage`, `/quota`) on `127.0.0.1:8085` by default, so anything that speaks OpenAI — tcpbot, the gigglebitch builder, a local script — can use it without knowing which provider is underneath.
+3. **A usage ledger and quota tracker.** Every call is recorded in SQLite with its caller, provider, key, requested and served model, token counts, and estimated cost, and each provider gets harness-side quota rails with pause / resume / reset controls.
 
-- `crates/agy-session` — session & transcript management
-- `crates/router` — multi-provider LLM routing & failover
-- `crates/tools` — tool execution primitives
-- `crates/harness-cli` — CLI / TUI / HTTP server entrypoint
+The governing rule is simple: **never hardcode a model name.** Every model is negotiated live from the provider's own `/models` list, cheapest capable model first, and the harness records what was actually served — including when the provider substitutes a different model than the one requested.
 
-## Quick Start
+## Why it exists
+
+All cloud inference for everything else routes through this harness as the single source: tcpbot (the IRC bot) was the first client, the gigglebitch preset builder is another, and the local variant is the engine for a self-built AntiGravity round-robin clone. The point is to swap providers on the fly, pool and rotate API keys, survive a provider going down or hitting a quota wall, and always be able to see what was spent, where, and by whom — without any client having to know or care which provider answered.
+
+It grew out of tcpbot's ledger system and Ollama call structure, which were extracted to seed it.
+
+## Status
+
+`main` is at `78f676e` (Dec 5, 2026). The per-model and per-caller accounting extensions (by-model and by-caller breakdowns in `GET /usage`, and `?period=` filtering) live on branch `harness-accounting-finish` and are not in `main` yet.
+
+## Workspace crates
+
+| Crate | What it does |
+|---|---|
+| `crates/agy-session` | Canonical session model, discovery and import of Antigravity sessions, JSON session storage |
+| `crates/router` | Provider pool, live model negotiation, routing and failover, ledger, quota caps |
+| `crates/tools` | Tool execution primitives, builtin tools, MCP support, permission gate |
+| `crates/harness-cli` | The `harness` binary: CLI, TUI, embedded web UI, HTTP server |
+
+Rust edition 2021. Key dependencies: `tokio`, `axum` (HTTP gateway), `ratatui` + `crossterm` (TUI), `rusqlite` (bundled SQLite), `clap`, `reqwest`, `serde`, `chrono`, `uuid`.
+
+## Installation
+
+Prerequisites: a Rust toolchain (`cargo`, stable). No other runtime dependencies — providers are reached over HTTPS, Ollama over HTTP.
+
+```sh
+git clone https://github.com/ozmos343/343-harness.git
+cd 343-harness
+cargo build --release
+```
+
+The binary is `target/release/harness`. Or install it onto your path:
+
+```sh
+cargo install --path crates/harness-cli
+```
+
+Run the test suite with:
+
+```sh
+cargo test
+```
+
+### Windows
+
+The checked-in `.cargo/config.toml` targets `x86_64-pc-windows-gnu` (LLVM-MinGW). Build and test the usual way:
 
 ```powershell
-# Build & test on local SSD (Windows LLVM-MinGW toolchain)
 cargo test
-cargo run -p harness-cli
+cargo run -p harness-cli -- status
 ```
+
+### Linux
+
+The checked-in `.cargo/config.toml` hardcodes a Windows target, so a Linux checkout must override it on every cargo invocation:
+
+```sh
+cargo test --target x86_64-unknown-linux-gnu
+cargo run --target x86_64-unknown-linux-gnu -p harness-cli -- status
+```
+
+## Quick start
+
+A subcommand is required — a bare `cargo run -p harness-cli` with no subcommand fails.
+
+```sh
+# see the pool, health, and ledger summary (works with no config file;
+# a sample pool is generated in memory — see Configuration)
+harness status
+
+# start a new interactive coding session in the current directory
+harness run
+
+# resume a session, or import it from Antigravity if it isn't local
+harness resume <session-id>
+
+# list native and discovered Antigravity sessions
+harness sessions
+
+# run the HTTP gateway (127.0.0.1:8085 by default)
+harness serve
+curl http://127.0.0.1:8085/health
+curl http://127.0.0.1:8085/v1/models
+
+# full-screen TUI coding partner
+harness tui
+
+# embedded web UI (same server, opens the browser)
+harness ui
+```
+
+## CLI reference
+
+`harness [--config <path>] <subcommand>`. The global `--config` flag points at a `providers.toml` (see Configuration); without it the config resolution below applies.
+
+| Subcommand | What it does |
+|---|---|
+| `sessions [-w <workspace>]` | List native sessions in `<workspace>/.harness/sessions` plus Antigravity sessions discovered under `~/.gemini/antigravity/brain` |
+| `resume <session-id> [-w <workspace>] [-p <provider>] [-y]` | Resume a session, importing it from Antigravity first if it isn't stored locally; then start the interactive loop |
+| `run [-w <workspace>] [-p <provider>] [-m <prompt>] [-y]` | Start a new session in the workspace and enter the interactive loop; `-m` gives the first prompt on the command line |
+| `status` | Print pool entries with health and cooldown state, then the ledger summary |
+| `ledger [-w <workspace>]` | Print persistent API token usage, costs, and per-key quota state |
+| `serve [--host <host>] [-p <port>] [-t <token>]` | Run the OpenAI-compatible HTTP gateway daemon. Host defaults to `127.0.0.1`; port from `-p`, else `HARNESS_PORT`, else `8085`; token from `-t`, else `HARNESS_API_TOKEN` |
+| `tui [session-id] [-w <workspace>] [-p <provider>] [-y]` | Full-screen ratatui coding partner; with a session id it resumes or imports that session, without one it starts fresh |
+| `ui [-w <workspace>] [--host <host>] [-p <port>] [-t <token>] [-y] [--no-open]` | Serve the embedded web UI on the same port (default 8085) and open it in the browser. If the port is already bound it prints that the server is already running and exits cleanly |
+
+`-p` pins one pool entry for the session (by pool entry name). `-y` sets the permission policy to auto-approve tool calls; without it every tool call asks first.
+
+## Configuration — `providers.toml`
+
+The router config is resolved in this order:
+
+1. The path given by global `--config`
+2. `<current-directory>/.harness/providers.toml`
+3. `<current-directory>/providers.toml`
+4. The OS config directory — `~/.config/harness/providers.toml` on Linux, `%APPDATA%\harness\providers.toml` on Windows
+5. If none of those exists, a built-in sample pool is generated in memory (local Ollama + Gemini + OpenRouter + Groq, keys from environment variables)
+
+There is no `.env.example` in this repo; API keys come from the environment (see below). Never put a live key in `providers.toml` and commit it — use `api_key_env`.
+
+A minimal `providers.toml`:
+
+```toml
+[routing]
+ollama_first = true
+default_cooldown_secs = 300
+rate_limit_cooldown_secs = 90
+
+[[pool]]
+name = "local-ollama"
+protocol = "ollama"
+base_url = "http://127.0.0.1:11434"
+model = ""            # empty (or "auto") = negotiate live from the provider
+priority = 5
+
+[[pool]]
+name = "gemini"
+protocol = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+api_key_env = "GEMINI_API_KEY"
+priority = 10
+
+[[pool]]
+name = "openrouter"
+protocol = "openai"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+priority = 20
+
+[[pool]]
+name = "groq"
+protocol = "openai"
+base_url = "https://api.groq.com/openai/v1"
+api_key_env = "GROQ_API_KEY"
+priority = 30
+```
+
+### Pool entry fields
+
+| Field | Meaning |
+|---|---|
+| `name` | Pool entry name. Used for pinning (`-p <name>`, `/api/provider`, or a `model` value of `<name>` / `<name>/<model>` in a chat completion) |
+| `protocol` | `openai`, `anthropic`, `gemini`, or `ollama`. `cloudflare` and anything else goes through the OpenAI-compatible adapter |
+| `base_url` | Provider base URL. May contain `{account_id}`, substituted from `account_id` / `account_id_env` (Cloudflare Workers AI) |
+| `model` | Empty or `"auto"` = negotiate live from the provider's `/models` list, cheapest capable first. A value pins that model |
+| `priority` | Lower runs first (after the Ollama-first boost, see Routing) |
+| `context_window` | Context window in tokens for compaction decisions (default `128000`) |
+| `supports_tools` | Whether this entry may be used for tool-calling turns (default `true`) |
+| `api_key` / `api_keys` | Literal key(s). Prefer environment variables |
+| `api_key_env` / `api_key_envs` | Environment variable name(s) holding the key(s) |
+| `key_aliases` | Map from key value (or `key_<n>`) to a short alias, shown in the ledger and in `X-Harness-Key` |
+| `extra_headers` | Extra headers sent with every request to this entry |
+| `account_id` / `account_id_env` | Account id for `{account_id}` in `base_url` |
+
+Multiple keys per entry are pooled and rotated; each key has its own cooldown, so one key hitting a rate limit doesn't take the whole entry down.
+
+### Routing
+
+- **Ollama first.** `routing.ollama_first` defaults to `true`: when local Ollama is confirmed up, Ollama entries sort ahead of cloud entries regardless of priority. Otherwise entries sort by `priority` ascending.
+- **Failover.** A turn tries pool entries in order, then keys within an entry. A provider that errors, 429s, or is exhausted is skipped and the next candidate is tried. If every entry is exhausted, in cooldown, paused, or missing keys, the turn fails with `All provider entries are exhausted, in cooldown, paused, or missing API keys`.
+- **Cooldowns.** `default_cooldown_secs` (300) after a failure, `rate_limit_cooldown_secs` (90) after a 429. Cooldowns are per entry and per key, persisted in router state.
+- **Model negotiation.** With an empty or `auto` model, the negotiator fetches the provider's live model list (cached with a TTL), filters to models that support the turn (tools or not), and picks the cheapest by advertised per-1M-token pricing. Free (`:free`) and local Ollama models sort first. The model actually served — which can differ from the one requested, when a provider substitutes — is recorded in the ledger and returned in `X-Harness-Model`.
+- **Compaction.** When a session passes 80% of the candidate's context window (`compact_threshold_ratio`, default `0.80`), older turns are compacted down, keeping the 12 most recent messages (`keep_recent_messages`).
+
+## The HTTP gateway (`harness serve`)
+
+`harness serve` binds `--host` (default `127.0.0.1`) and the resolved port (default `8085`). It prints the address and the route table on startup. **By default there is no token and the gateway is open to anyone who can reach it — the gate is the bind address.** Bind `127.0.0.1` for local-only use; set a token (`--token` / `HARNESS_API_TOKEN`) before exposing it any further. With a token set, every route except `/` and `/health` requires `Authorization: Bearer <token>` (the SSE events route also accepts `?token=`).
+
+| Route | Method | What it does |
+|---|---|---|
+| `/` | GET | The embedded web UI |
+| `/health` | GET | `{"status": "ok", "service": "343-harness", ...}` plus Ollama liveness and per-provider rotation state (`in_rotation`, `paused`, `cooling_down`). No auth |
+| `/v1/models` | GET | OpenAI-style model list, negotiated live from every configured provider, with per-1M-token pricing and its source |
+| `/v1/chat/completions` | POST | OpenAI-compatible chat completions. `model` is optional — omit it (or pass `"auto"`) and the harness picks; pass a pool entry name (`"openrouter"`) or entry/model (`"openrouter/<model>"`) to pin. `stream: true` returns SSE chunks ending in `[DONE]`. Tools are supported via the OpenAI `tools` shape |
+| `/usage` | GET | Ledger totals, per-provider breakdown, and daily + monthly summaries. `?provider=` filters the daily summary; `?period=` is accepted but currently only echoed — the response always includes both daily and monthly summaries |
+| `/quota` | GET | Per-provider quota status: tokens/requests used vs caps, percentages, paused and cooldown state, and `cap_source` (where the cap came from) |
+| `/quota/action` | POST | `{"provider", "action": "pause" \| "resume" \| "reset" \| "set_quota", "quota_type", "limit"}` |
+| `/api/sessions` | GET | Sessions for a workspace (`?workspace=`, defaults to the server's working directory) |
+| `/api/sessions/load` | POST | Load a session (or create a fresh one when no `session_id` is given) |
+| `/api/files` | GET | Workspace file listing (depth 4, max 250 files; skips `.git`, `target`, `node_modules`, `.harness`) |
+| `/api/provider` | POST | Pin (or clear) the provider entry for subsequent turns |
+| `/api/agent/turn` | POST | Start an agentic turn (`{"session_id", "prompt"}`); returns a `turn_id` |
+| `/api/agent/events` | GET | SSE stream of a turn's events (`?turn_id=`, auth via header or `?token=`) |
+| `/api/agent/approve` | POST | Answer a pending tool approval (`{"turn_id", "decision": "approve" \| "always" \| "deny"}`) |
+| `/api/agent/cancel` | POST | Cancel a running turn (`{"turn_id"}`) |
+
+Caller identity is tracked per request from the `X-Harness-Client` and `X-Harness-User` headers (defaults `http` / `anonymous`). Responses carry `X-Harness-Provider`, `X-Harness-Model`, and `X-Harness-Key` so a client can see exactly who answered and with which key.
+
+Example:
+
+```sh
+harness serve &
+curl -s http://127.0.0.1:8085/health
+curl -s -X POST http://127.0.0.1:8085/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'X-Harness-Client: my-script' -H 'X-Harness-User: oz' \
+  -d '{"messages": [{"role": "user", "content": "say hi"}]}'
+```
+
+## The ledger and quotas
+
+Every completed call lands in a SQLite ledger (`ai_usage_ledger`) with the client, user, provider entry, key alias, requested model, served model, prompt/completion/total tokens, estimated cost, pricing source, status, and turn type (`agent_step` for CLI/TUI turns, `http_chat` for gateway calls). Quota state lives in `ai_quotas` in the same database.
+
+The ledger file resolves to `<workspace>/.harness/ledger.sqlite3` when one exists there, otherwise the OS config directory (`~/.config/harness/ledger.sqlite3` on Linux, `%APPDATA%\harness\ledger.sqlite3` on Windows), otherwise `./ledger.sqlite3`.
+
+`harness status` and `harness ledger` print the summary from the terminal; `GET /usage` and `GET /quota` expose it over HTTP. Summaries break down by provider, by model (requested → served pairs, including substitutions), and by caller (client + user).
+
+**The quota caps are harness-side safety rails, not provider limits.** Defaults (`[quotas.<provider>]` in `providers.toml`, all values per day unless noted):
+
+| Provider | Daily tokens | Daily requests | Monthly tokens |
+|---|---|---|---|
+| groq | 500,000 | 14,400 | — |
+| openrouter | — | 200 | — |
+| gemini | 1,000,000 | 1,500 | — |
+| cerebras | 1,000,000 | 14,400 | — |
+| mistral | 150,000 | 1,000 | — |
+| nvidia | 100,000 | 500 | — |
+| cohere | 100,000 | 1,000 | — |
+| cloudflare | 100,000 | 1,000 | — |
+| ollama | unlimited | unlimited | unlimited |
+
+(`—` is 0, meaning unlimited in that dimension.) Note the openrouter rail (200 requests/day) is looser than OpenRouter's own free-tier wall (50/day) — the harness cap is not the provider's cap. Pause, resume, reset-cooldown, and set-quota are available from `POST /quota/action` and are reflected in `/quota`'s `cap_source` field, which says whether a cap came from the config file, the harness default, or the provider's own reported limits.
+
+## Sessions
+
+Sessions are canonical JSON documents stored at `<workspace>/.harness/sessions/<session-id>.json`, holding the message transcript, provider events, plan state, system prompt, and active skills. `harness sessions` lists two kinds:
+
+- **Native** — sessions created by this harness in the workspace.
+- **Antigravity** — sessions discovered under `~/.gemini/antigravity/brain` and imported on demand. The importer reads the Antigravity transcript JSONL (see `docs/agy_format.md`), maps turns to user / assistant / tool roles, and synthesises a tool response for orphaned tool calls from an abruptly terminated session so strict provider validators stay happy.
+
+Workspace rules come from the global `~/.gemini/GEMINI.md` (if present) and the workspace's `AGENTS.md` (if present), both folded into the session's system prompt. Skills are discovered from `<workspace>/.gemini/skills`, `<workspace>/skills`, and `~/.gemini/antigravity/builtin/skills` (a `SKILL.md` per skill directory, with optional YAML frontmatter for name and description).
+
+## Tools and the permission gate
+
+Builtin tools: read, write, and patch files; list directories; glob and grep search; run shell commands; update plan focus and steps. MCP servers configured in the workspace are loaded alongside them. Every tool call goes through a permission gate: the default policy asks before running (the TUI and web UI show the call with a diff preview for approval), and `-y` / `--yes` switches the session to auto-approve.
+
+## The TUI and the web UI
+
+- **TUI** (`harness tui`): a ratatui full-screen partner. The sidebar cycles with `Ctrl+L` between Ledger & Quotas, Plan & Files, and Sessions. Tool calls pause for approval inline.
+- **Web UI** (`harness ui`): the same server with an Antigravity-style three-pane UI at `http://127.0.0.1:8085/` — sessions on the left, the turn stream in the middle, approvals and files on the right. It is a single self-contained `ui/index.html` embedded in the binary.
+
+## Deployment
+
+The live instance runs on a small cloud box (`cloud.casuconsulto.click`) under systemd (`harness.service`), bound to `127.0.0.1:8085` with no token — localhost-only is the gate. Other hosts on the same private network reach it through an SSH tunnel (`ssh -N -L 18085:127.0.0.1:8085 <box>`), which is how the gigglebitch host talks to it. The box also runs tcpbot and the IRC bouncer; see those repos for the other side of the setup.
+
+## Sharp edges
+
+- **A subcommand is required.** `cargo run -p harness-cli` (or `harness` with no arguments) fails — use `harness status`, `harness serve`, `harness tui`, etc.
+- **The checked-in `.cargo/config.toml` is Windows-shaped.** It sets the build target to `x86_64-pc-windows-gnu` and hardcodes a linker path under `C:\Users\oz\…` that exists only on oz's machine. On Linux, pass `--target x86_64-unknown-linux-gnu` to every cargo command. On another Windows machine, the linker/ar paths in `.cargo/config.toml` will need updating to where LLVM-MinGW actually lives.
+- **The CLI about-string says "for Windows".** The code is cross-platform (Linux is a first-class target for `serve`), but the framing, the default config, and `docs/agy_format.md` were all written Windows-first.
+- **`?period=` on `GET /usage` doesn't filter yet.** It is accepted and echoed; the response always carries both daily and monthly summaries. (Per-model / per-caller breakdowns and real period filtering are on `harness-accounting-finish`.)
+- **No token means open on localhost.** `serve` without `--token` / `HARNESS_API_TOKEN` accepts any request that can reach the port. Don't bind `0.0.0.0` without setting a token.
+- **Quota caps are not provider limits.** See the ledger section — the harness rails are its own numbers and can be looser than the provider's real walls.
+- **Sessions and the ledger are local files.** Sessions live in the workspace's `.harness/` directory and the ledger in the config directory (or the workspace's `.harness/`). They are never synced anywhere by the harness itself.
+
+## Cross-references
+
+- [tcpbot](https://github.com/ozmos343/tcpbot) — the IRC bot, first harness client. It sends `X-Harness-Client: tcpbot` and `X-Harness-User: irc:<nick>` on every call so the ledger can attribute usage per IRC user.
+- [gigglebitch](https://github.com/ozmos343/gigglebitch) — the glitch-engine API; its preset builder talks to the harness through the same gateway.
+- [streaming-irc](https://github.com/ozmos343/streaming-irc) — the streaming IRC daemon the harness's IRC work grew alongside.
+- `docs/agy_format.md` — the Antigravity transcript format and discovery layout the session importer is built against.
+
+## License
+
+WTFPL v2 — see [LICENSE](LICENSE). Do what the fuck you want to.

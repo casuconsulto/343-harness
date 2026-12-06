@@ -1,6 +1,6 @@
-# rust-coding-harness — index
+# 343-harness — index
 
-Multi-provider Rust coding & inference harness workspace (`agy-session`, `router`, `tools`, `harness-cli`). Active Git repo lives at `C:\projects\rust-coding-harness`.
+Multi-provider Rust coding & inference harness workspace (`agy-session`, `router`, `tools`, `harness-cli`). Active Git repo lives at https://github.com/ozmos343/343-harness.
 
 ## key files & directories
 - `Cargo.toml`, `Cargo.lock` — Rust workspace manifest & lockfile
