@@ -374,6 +374,7 @@ async fn handle_models(State(state): State<AppState>, headers: HeaderMap) -> Res
                 "protocol": m.protocol,
                 "context_length": m.context_length,
                 "supports_tools": m.supports_tools,
+                "supports_vision": m.supports_vision,
                 "pricing": {
                     "input_per_1m_usd": m.input_cost_per_m,
                     "output_per_1m_usd": m.output_cost_per_m,

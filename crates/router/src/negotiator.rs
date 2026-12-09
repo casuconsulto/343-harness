@@ -1,3 +1,4 @@
+use crate::capabilities::supports_image;
 use crate::config::PoolEntry;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,9 @@ pub struct NegotiatedModel {
     pub output_cost_per_m: Option<f64>,
     pub context_length: Option<usize>,
     pub supports_tools: bool,
+    /// Known vision-capable: provider-advertised (`architecture.modality`
+    /// on OpenRouter) where the wire says so, else the capability table.
+    pub supports_vision: bool,
     pub pricing_source: String, // "advertised" | "table" | "local_free" | "unknown"
 }
 
@@ -218,9 +222,21 @@ impl ModelNegotiator {
         client: &Client,
         entry: &PoolEntry,
         requires_tools: bool,
+        requires_image: bool,
     ) -> Option<(String, ModelPricing)> {
         let configured = entry.model.trim();
         if !configured.is_empty() && !configured.eq_ignore_ascii_case("auto") {
+            // Pinned model: it is the only model this entry can serve, so
+            // an image request it cannot do means the entry cannot serve
+            // this request at all — return None and let the router move on.
+            if requires_image {
+                let capable = self
+                    .cached_supports_vision(&entry.name, configured)
+                    .unwrap_or_else(|| supports_image(configured));
+                if !capable {
+                    return None;
+                }
+            }
             let pricing = self.pricing_for_cached_model(&entry.name, &entry.protocol, configured);
             return Some((configured.to_string(), pricing));
         }
@@ -236,6 +252,21 @@ impl ModelNegotiator {
             if !tool_capable.is_empty() {
                 models = tool_capable;
             }
+        }
+
+        if requires_image {
+            // Cheapest vision-capable model, not cheapest overall: a
+            // text-only model must never be picked for an image request.
+            // No vision model on this entry -> the entry cannot serve it.
+            let vision: Vec<NegotiatedModel> = models
+                .iter()
+                .filter(|m| m.supports_vision)
+                .cloned()
+                .collect();
+            if vision.is_empty() {
+                return None;
+            }
+            models = vision;
         }
 
         models.sort_by(|a, b| {
@@ -261,6 +292,20 @@ impl ModelNegotiator {
                     pricing_source: m.pricing_source.clone(),
                 },
             )
+        })
+    }
+
+    /// Look up a cached model's vision flag (no network call): `Some` when
+    /// this entry's negotiated list already contains the model id,
+    /// `None` when the cache has nothing to say — callers fall back to
+    /// the capability table then.
+    pub fn cached_supports_vision(&self, entry_name: &str, model_id: &str) -> Option<bool> {
+        self.cache.get(entry_name).and_then(|cached| {
+            cached
+                .models
+                .iter()
+                .find(|m| m.id == model_id)
+                .map(|m| m.supports_vision)
         })
     }
 
@@ -312,8 +357,9 @@ impl ModelNegotiator {
         client: &Client,
         entry: &PoolEntry,
         requires_tools: bool,
+        requires_image: bool,
     ) -> Option<String> {
-        self.resolve_model_with_pricing(client, entry, requires_tools)
+        self.resolve_model_with_pricing(client, entry, requires_tools, requires_image)
             .await
             .map(|(m, _)| m)
     }
@@ -387,6 +433,7 @@ impl ModelNegotiator {
                             output_cost_per_m: out_c,
                             context_length: Some(entry.context_window),
                             supports_tools: entry.supports_tools,
+                            supports_vision: supports_image(&entry.model),
                             pricing_source: src.to_string(),
                         });
                     }
@@ -411,15 +458,19 @@ impl ModelNegotiator {
         }
         live.models
             .into_iter()
-            .map(|id| NegotiatedModel {
-                id,
-                provider: entry.name.clone(),
-                protocol: "ollama".to_string(),
-                input_cost_per_m: Some(0.0),
-                output_cost_per_m: Some(0.0),
-                context_length: Some(entry.context_window),
-                supports_tools: entry.supports_tools,
-                pricing_source: "local_free".to_string(),
+            .map(|id| {
+                let vision = supports_image(&id);
+                NegotiatedModel {
+                    id,
+                    provider: entry.name.clone(),
+                    protocol: "ollama".to_string(),
+                    input_cost_per_m: Some(0.0),
+                    output_cost_per_m: Some(0.0),
+                    context_length: Some(entry.context_window),
+                    supports_tools: entry.supports_tools,
+                    supports_vision: vision,
+                    pricing_source: "local_free".to_string(),
+                }
             })
             .collect()
     }
@@ -487,6 +538,7 @@ async fn fetch_gemini_models_standalone(
                     output_cost_per_m: out_c,
                     context_length: ctx,
                     supports_tools: true,
+                    supports_vision: supports_image(id),
                     pricing_source: src.to_string(),
                 });
             }
@@ -590,6 +642,17 @@ async fn fetch_openai_models_standalone(
                     .map(|params| params.iter().any(|p| p.as_str() == Some("tools")))
                     .unwrap_or(entry.supports_tools);
 
+                // OpenRouter advertises `architecture.modality` ("text->text",
+                // "text+image->text", ...): the live wire wins when present,
+                // the capability table is the fallback for providers that
+                // do not advertise it (groq, plain OpenAI lists).
+                let supports_vision = m
+                    .get("architecture")
+                    .and_then(|a| a.get("modality"))
+                    .and_then(|v| v.as_str())
+                    .map(|modality| modality.contains("image"))
+                    .unwrap_or_else(|| supports_image(id));
+
                 out.push(NegotiatedModel {
                     id: id.to_string(),
                     provider: entry.name.clone(),
@@ -598,6 +661,7 @@ async fn fetch_openai_models_standalone(
                     output_cost_per_m: out_c,
                     context_length: ctx,
                     supports_tools,
+                    supports_vision,
                     pricing_source: src.to_string(),
                 });
             }

@@ -3,6 +3,7 @@ use crate::adapters::gemini::GeminiAdapter;
 use crate::adapters::ollama::OllamaAdapter;
 use crate::adapters::openai::OpenAIAdapter;
 use crate::adapters::{CompletionResponse, ProviderAdapter, RateLimitSnapshot, ToolDefinition};
+use crate::capabilities::{messages_require_image, protocol_sends_images, supports_image};
 use crate::compactor::compact_session_if_needed;
 use crate::config::{PoolEntry, RouterConfig};
 use crate::error::ErrorAction;
@@ -164,6 +165,7 @@ impl PoolRouter {
         &self,
         force_entry: Option<&str>,
         requires_tools: bool,
+        requires_image: bool,
         tried: &HashSet<String>,
         ollama_up: Option<bool>,
     ) -> Result<&PoolEntry> {
@@ -191,6 +193,27 @@ impl PoolRouter {
                 }
                 if requires_tools && !entry.supports_tools {
                     return false;
+                }
+                if requires_image {
+                    // The adapter must emit image parts at all, and a
+                    // pinned model must be known vision-capable. Auto
+                    // entries are filtered again at negotiation time
+                    // (cheapest vision-capable model, or the entry is
+                    // skipped); an entry with no vision model never
+                    // serves an image request.
+                    if !protocol_sends_images(&entry.protocol) {
+                        return false;
+                    }
+                    let pinned = entry.model.trim();
+                    if !pinned.is_empty() && !pinned.eq_ignore_ascii_case("auto") {
+                        let capable = self
+                            .negotiator
+                            .cached_supports_vision(&entry.name, pinned)
+                            .unwrap_or_else(|| supports_image(pinned));
+                        if !capable {
+                            return false;
+                        }
+                    }
                 }
                 if entry.protocol == "ollama" {
                     if ollama_up == Some(false) {
@@ -252,6 +275,9 @@ impl PoolRouter {
         client_name: &str,
         user_name: &str,
     ) -> Result<RoutedCompletion> {
+        // Computed before `messages` moves into the session below.
+        let requires_image = messages_require_image(&messages);
+
         let mut session = CanonicalSession {
             session_id: format!("http_{}", Utc::now().timestamp_millis()),
             source: SessionSource::Native,
@@ -264,6 +290,11 @@ impl PoolRouter {
             messages,
             provider_events: Vec::new(),
         };
+
+        // An image-bearing request may only be pinned to a provider that
+        // can serve it: a requested model that is not known vision-capable
+        // must not pin the route — it falls through to capability-aware
+        // selection below instead of failing or dropping the image.
 
         // If caller explicitly passed a provider/model or a known model ID, try matching provider first
         let mut force_entry: Option<String> = None;
@@ -279,7 +310,10 @@ impl PoolRouter {
                     model_override = Some(trimmed.to_string());
                     // Check if any cached negotiated model matches this ID
                     let all_models = self.list_models().await;
-                    if let Some(found) = all_models.iter().find(|m| m.id == trimmed) {
+                    if let Some(found) = all_models
+                        .iter()
+                        .find(|m| m.id == trimmed && (!requires_image || m.supports_vision))
+                    {
                         force_entry = Some(found.provider.clone());
                     }
                 }
@@ -308,6 +342,42 @@ impl PoolRouter {
         user_name: &str,
     ) -> Result<RoutedCompletion> {
         let mut tried_entries = HashSet::new();
+        let mut force_entry = force_entry;
+        let mut model_override = model_override;
+
+        // Image requests route only to vision-capable models. A requested
+        // model (or forced entry pinning a text-only model) that is not
+        // known vision-capable is dropped here, so selection below falls
+        // back to a known-capable model instead of failing or dropping
+        // the image. The served-model echo in the response shows the
+        // substitution to the caller.
+        let requires_image = messages_require_image(&session.messages);
+        if requires_image {
+            if let Some(m) = model_override {
+                if !supports_image(m) {
+                    warn!(
+                        "[router] requested model '{}' is not known vision-capable; falling back to a vision-capable model for this image request",
+                        m
+                    );
+                    model_override = None;
+                }
+            }
+            if let Some(fe) = force_entry {
+                if let Some(e) = self.config.pool.iter().find(|e| e.name == fe) {
+                    let pinned = e.model.trim();
+                    if !pinned.is_empty()
+                        && !pinned.eq_ignore_ascii_case("auto")
+                        && !supports_image(pinned)
+                    {
+                        warn!(
+                            "[router] forced entry '{}' pins text-only model '{}'; unpinning for this image request",
+                            fe, pinned
+                        );
+                        force_entry = None;
+                    }
+                }
+            }
+        }
 
         // Check Ollama liveness once per request (cached 30s-60s)
         let ollama_up = if self.config.pool.iter().any(|e| e.protocol == "ollama") {
@@ -333,6 +403,7 @@ impl PoolRouter {
                     None
                 },
                 !tools.is_empty(),
+                requires_image,
                 &tried_entries,
                 ollama_up,
             ) {
@@ -371,7 +442,12 @@ impl PoolRouter {
             {
                 match self
                     .negotiator
-                    .resolve_model_with_pricing(&self.client, &candidate, !tools.is_empty())
+                    .resolve_model_with_pricing(
+                        &self.client,
+                        &candidate,
+                        !tools.is_empty(),
+                        requires_image,
+                    )
                     .await
                 {
                     Some((resolved, pricing)) => {
@@ -418,6 +494,7 @@ impl PoolRouter {
             };
 
             let mut all_keys_rate_limited = true;
+            let mut image_rejected = false;
 
             for (api_key_opt, key_alias) in &keys_to_try {
                 if self.state.is_key_cooling_down(&candidate.name, key_alias) {
@@ -601,6 +678,20 @@ impl PoolRouter {
                                     "client_error_400",
                                     if client_name == "cli" { "agent_step" } else { "http_chat" },
                                 );
+                                if requires_image {
+                                    // A provider rejecting an image part
+                                    // (text-only model, bad inlineData,
+                                    // ...) must not kill the request:
+                                    // fail over to the next vision-capable
+                                    // entry. The tail below records the
+                                    // failure and the loop retries.
+                                    warn!(
+                                        "[router] image request rejected by '{}' (400); failing over to next vision-capable entry",
+                                        candidate.name
+                                    );
+                                    image_rejected = true;
+                                    break;
+                                }
                                 return Err(anyhow!("Provider rejected request: {}", detail));
                             }
                         }
@@ -617,16 +708,22 @@ impl PoolRouter {
 
             let now = Utc::now().timestamp() as u64;
             let cd = self.config.routing.rate_limit_cooldown_secs;
-            self.state.record_failure(
-                &candidate.name,
-                None,
-                "All keys exhausted or rate limited",
-                cd,
-                now,
-            );
+            let fail_detail = if image_rejected {
+                "Provider rejected image request (400)"
+            } else {
+                "All keys exhausted or rate limited"
+            };
+            self.state.record_failure(&candidate.name, None, fail_detail, cd, now);
             let _ = save_router_state(&self.state, None);
-            self.ledger
-                .trigger_cooldown(&candidate.name, cd, "All keys exhausted or failed");
+            self.ledger.trigger_cooldown(
+                &candidate.name,
+                cd,
+                if image_rejected {
+                    "Provider rejected image request (400)"
+                } else {
+                    "All keys exhausted or failed"
+                },
+            );
         }
     }
 }
