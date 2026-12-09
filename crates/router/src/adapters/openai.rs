@@ -1,7 +1,7 @@
 use super::{CompletionResponse, ProviderAdapter, RateLimitSnapshot, ToolDefinition};
 use crate::config::PoolEntry;
 use crate::error::ProviderError;
-use agy_session::models::{CanonicalMessage, CanonicalSession, Role, ToolCall};
+use agy_session::models::{CanonicalMessage, CanonicalSession, ContentPart, Role, ToolCall};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tracing::{debug, warn};
@@ -50,15 +50,20 @@ impl ProviderAdapter for OpenAIAdapter {
                 Role::User => {
                     req_messages.push(json!({
                         "role": "user",
-                        "content": msg.content
+                        "content": openai_content(msg)
                     }));
                 }
                 Role::Assistant => {
                     let mut obj = json!({
                         "role": "assistant"
                     });
-                    if !msg.content.is_empty() {
-                        obj["content"] = json!(msg.content);
+                    if !msg.content.is_empty()
+                        || msg
+                            .parts
+                            .iter()
+                            .any(|p| matches!(p, ContentPart::ImageUrl { .. }))
+                    {
+                        obj["content"] = openai_content(msg);
                     }
                     if !msg.tool_calls.is_empty() {
                         let calls: Vec<Value> = msg
@@ -240,6 +245,29 @@ impl ProviderAdapter for OpenAIAdapter {
     }
 }
 
+/// Canonical content for an OpenAI-protocol request. Text-only messages
+/// keep the plain string form, byte-identical to before; a message with
+/// image parts is sent as the OpenAI parts array, image_url urls verbatim.
+fn openai_content(msg: &CanonicalMessage) -> Value {
+    let parts = msg.content_parts();
+    if !parts
+        .iter()
+        .any(|p| matches!(p, ContentPart::ImageUrl { .. }))
+    {
+        return json!(msg.content);
+    }
+    let wire: Vec<Value> = parts
+        .into_iter()
+        .map(|p| match p {
+            ContentPart::Text { text } => json!({ "type": "text", "text": text }),
+            ContentPart::ImageUrl { url } => {
+                json!({ "type": "image_url", "image_url": { "url": url } })
+            }
+        })
+        .collect();
+    json!(wire)
+}
+
 /// Read the provider-echoed model id verbatim from a chat-completions JSON
 /// body. This is the shared path for every `openai`-protocol entry — groq,
 /// openrouter, mistral, cerebras, cohere, nvidia, cloudflare — because
@@ -305,6 +333,42 @@ mod tests {
             map.insert(name, HeaderValue::from_str(v).unwrap());
         }
         map
+    }
+
+    fn vision_msg() -> CanonicalMessage {
+        CanonicalMessage {
+            id: "m1".to_string(),
+            role: Role::User,
+            content: "what is this?".to_string(),
+            parts: vec![
+                ContentPart::Text { text: "what is this?".to_string() },
+                ContentPart::ImageUrl {
+                    url: "data:image/png;base64,abcd".to_string(),
+                },
+            ],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            timestamp: "2026-12-09T00:00:00Z".to_string(),
+            provider_entry: None,
+        }
+    }
+
+    #[test]
+    fn test_openai_content_image_parts() {
+        let content = openai_content(&vision_msg());
+        assert!(content.is_array());
+        assert_eq!(content[0], json!({ "type": "text", "text": "what is this?" }));
+        assert_eq!(
+            content[1],
+            json!({ "type": "image_url", "image_url": { "url": "data:image/png;base64,abcd" } })
+        );
+    }
+
+    #[test]
+    fn test_openai_content_text_only_stays_string() {
+        let mut msg = vision_msg();
+        msg.parts = Vec::new();
+        assert_eq!(openai_content(&msg), json!("what is this?"));
     }
 
     #[test]

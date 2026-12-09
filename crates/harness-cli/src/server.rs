@@ -1,7 +1,7 @@
 use crate::engine::{run_turn, AgentEvent, ApprovalDecision};
 use agy_session::discovery::list_agy_sessions;
 use agy_session::importer::import_agy_session;
-use agy_session::models::{CanonicalMessage, CanonicalSession, PlanState, Role, SessionSource, ToolCall};
+use agy_session::models::{CanonicalMessage, CanonicalSession, ContentPart, PlanState, Role, SessionSource, ToolCall};
 use agy_session::rules::load_system_rules;
 use agy_session::storage::{load_session, save_session};
 use axum::{
@@ -212,6 +212,41 @@ fn extract_content_string(val: &Value) -> String {
             .join("\n"),
         Value::Null => String::new(),
         other => other.to_string(),
+    }
+}
+
+/// Split an OpenAI-style message `content` value into canonical content
+/// parts, in order. Text parts pass through verbatim; `image_url` parts
+/// keep their url exactly as sent (usually a data: url — the bytes go
+/// through untouched). Any other part type (input_audio, file, ...) has no
+/// canonical form yet and is dropped, same as before: previously every
+/// non-text part was dropped.
+fn extract_content_parts(val: &Value) -> Vec<ContentPart> {
+    match val {
+        Value::String(s) => {
+            if s.is_empty() {
+                Vec::new()
+            } else {
+                vec![ContentPart::Text { text: s.clone() }]
+            }
+        }
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| match p.get("type").and_then(|t| t.as_str()) {
+                Some("text") => p
+                    .get("text")
+                    .and_then(|t| t.as_str())
+                    .map(|s| ContentPart::Text { text: s.to_string() }),
+                Some("image_url") => p
+                    .get("image_url")
+                    .and_then(|u| u.get("url"))
+                    .and_then(|u| u.as_str())
+                    .filter(|u| !u.is_empty())
+                    .map(|u| ContentPart::ImageUrl { url: u.to_string() }),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -830,6 +865,7 @@ async fn handle_chat_completions(
 
     for (idx, m) in req.messages.into_iter().enumerate() {
         let text = extract_content_string(&m.content);
+        let parts = extract_content_parts(&m.content);
         match m.role.as_str() {
             "system" => {
                 if !text.is_empty() {
@@ -840,6 +876,7 @@ async fn handle_chat_completions(
                 id: format!("req_{}", idx),
                 role: Role::User,
                 content: text,
+                parts: parts.clone(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 timestamp: now_rfc.clone(),
@@ -870,6 +907,7 @@ async fn handle_chat_completions(
                     id: format!("req_{}", idx),
                     role: Role::Assistant,
                     content: text,
+                    parts: parts.clone(),
                     tool_calls: tcs,
                     tool_call_id: None,
                     timestamp: now_rfc.clone(),
@@ -880,6 +918,7 @@ async fn handle_chat_completions(
                 id: format!("req_{}", idx),
                 role: Role::Tool,
                 content: text,
+                parts: parts.clone(),
                 tool_calls: Vec::new(),
                 tool_call_id: m.tool_call_id,
                 timestamp: now_rfc.clone(),
@@ -1195,5 +1234,35 @@ mod tests {
         let err = UsagePeriod::parse(Some("bogus")).unwrap_err();
         assert!(err.contains("bogus"), "error names the bad value: {err}");
         assert!(err.contains("daily"), "error lists accepted values: {err}");
+    }
+
+    #[test]
+    fn test_extract_content_parts_vision() {
+        let val: Value = serde_json::json!([
+            { "type": "text", "text": "what is this?" },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,abcd" } },
+        ]);
+        let parts = extract_content_parts(&val);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0],
+            ContentPart::Text { text: "what is this?".to_string() }
+        );
+        assert_eq!(
+            parts[1],
+            ContentPart::ImageUrl { url: "data:image/png;base64,abcd".to_string() }
+        );
+        // The text view used by every other consumer stays text-only.
+        assert_eq!(extract_content_string(&val), "what is this?");
+    }
+
+    #[test]
+    fn test_extract_content_parts_plain_string() {
+        let val: Value = serde_json::json!("hello");
+        assert_eq!(
+            extract_content_parts(&val),
+            vec![ContentPart::Text { text: "hello".to_string() }]
+        );
+        assert_eq!(extract_content_parts(&Value::Null), Vec::new());
     }
 }

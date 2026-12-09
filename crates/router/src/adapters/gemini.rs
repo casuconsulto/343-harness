@@ -1,12 +1,51 @@
 use super::{CompletionResponse, ProviderAdapter, RateLimitSnapshot, ToolDefinition};
 use crate::config::PoolEntry;
 use crate::error::ProviderError;
-use agy_session::models::{CanonicalMessage, CanonicalSession, Role, ToolCall};
+use agy_session::models::{CanonicalMessage, CanonicalSession, ContentPart, Role, ToolCall};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tracing::{debug, warn};
 
 pub struct GeminiAdapter;
+
+/// Split a `data:<mime>;base64,<payload>` url into (mime, base64 payload).
+/// Returns None for anything else — a remote http(s) url has no Gemini
+/// inline form (fileData needs a Files API uri), so the caller drops it
+/// with a warning instead of inventing bytes.
+fn parse_data_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let mime = meta.split(';').next().filter(|m| !m.is_empty())?;
+    if data.is_empty() {
+        return None;
+    }
+    Some((mime, data))
+}
+
+/// Canonical parts -> Gemini `parts`. Text passes through verbatim;
+/// image_url data: urls become `inlineData` {mimeType, data} with the
+/// payload exactly as sent. No resizing, no re-encoding, no added prompt.
+fn gemini_parts(msg: &CanonicalMessage) -> Vec<Value> {
+    let mut parts = Vec::new();
+    for part in msg.content_parts() {
+        match part {
+            ContentPart::Text { text } => {
+                if !text.is_empty() {
+                    parts.push(json!({ "text": text }));
+                }
+            }
+            ContentPart::ImageUrl { url } => match parse_data_url(&url) {
+                Some((mime, data)) => {
+                    parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }));
+                }
+                None => {
+                    warn!("dropping image_url part with no data: url for gemini");
+                }
+            },
+        }
+    }
+    parts
+}
 
 #[async_trait]
 impl ProviderAdapter for GeminiAdapter {
@@ -29,14 +68,11 @@ impl ProviderAdapter for GeminiAdapter {
                 Role::User => {
                     contents.push(json!({
                         "role": "user",
-                        "parts": [{ "text": msg.content }]
+                        "parts": gemini_parts(msg)
                     }));
                 }
                 Role::Assistant => {
-                    let mut parts = Vec::new();
-                    if !msg.content.is_empty() {
-                        parts.push(json!({ "text": msg.content }));
-                    }
+                    let mut parts = gemini_parts(msg);
                     for tc in &msg.tool_calls {
                         parts.push(json!({
                             "functionCall": {
@@ -278,6 +314,57 @@ mod tests {
             map.insert(name, HeaderValue::from_str(v).unwrap());
         }
         map
+    }
+
+    #[test]
+    fn test_parse_data_url() {
+        assert_eq!(
+            parse_data_url("data:image/png;base64,abcd"),
+            Some(("image/png", "abcd"))
+        );
+        assert_eq!(parse_data_url("https://example.com/x.png"), None);
+        assert_eq!(parse_data_url("data:image/png;base64,"), None);
+        assert_eq!(parse_data_url("data:;base64,abcd"), None);
+    }
+
+    #[test]
+    fn test_gemini_parts_image() {
+        let msg = CanonicalMessage {
+            id: "m1".to_string(),
+            role: Role::User,
+            content: "what is this?".to_string(),
+            parts: vec![
+                ContentPart::Text { text: "what is this?".to_string() },
+                ContentPart::ImageUrl {
+                    url: "data:image/png;base64,abcd".to_string(),
+                },
+            ],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            timestamp: "2026-12-09T00:00:00Z".to_string(),
+            provider_entry: None,
+        };
+        let parts = gemini_parts(&msg);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["text"], "what is this?");
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[1]["inlineData"]["data"], "abcd");
+    }
+
+    #[test]
+    fn test_gemini_parts_text_only_falls_back_to_content() {
+        // No stored parts: the plain content string is the single text part.
+        let msg = CanonicalMessage {
+            id: "m1".to_string(),
+            role: Role::User,
+            content: "hello".to_string(),
+            parts: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            timestamp: "2026-12-09T00:00:00Z".to_string(),
+            provider_entry: None,
+        };
+        assert_eq!(gemini_parts(&msg), vec![json!({ "text": "hello" })]);
     }
 
     #[test]

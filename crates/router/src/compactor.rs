@@ -56,6 +56,7 @@ pub async fn compact_session_if_needed(
             "[Notice: Prior conversation turns were compacted to preserve context space]\n\n{}",
             summary_text
         ),
+        parts: Vec::new(),
         tool_calls: Vec::new(),
         tool_call_id: None,
         timestamp: Utc::now().to_rfc3339(),
