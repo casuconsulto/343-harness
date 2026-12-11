@@ -490,12 +490,27 @@ impl Ledger {
         let now = Utc::now().timestamp();
         let total_tokens = prompt_tokens + completion_tokens;
         let pricing_target = served_model.unwrap_or(model);
+        // No advertised price was carried through: record zero *with its
+        // source* instead of inventing a cost from the model name. The
+        // `cost_usd` column is NOT NULL, so `0.0` + `pricing_source =
+        // "unknown"` is the honest representation of "price not known";
+        // totals therefore understate unknown-priced usage rather than
+        // fabricating a number. Local Ollama and `:free`-suffixed ids are
+        // genuinely zero (see `estimate_cost`).
         let (cost, effective_pricing_source) = match cost_override_usd {
             Some(c) => (c, pricing_source),
-            None => (
-                estimate_cost(pricing_target, prompt_tokens, completion_tokens),
-                if pricing_source == "unknown" { "table" } else { pricing_source },
-            ),
+            None if prov == "ollama" || prov.starts_with("local-ollama") => (0.0, "local_free"),
+            None => match estimate_cost(pricing_target, prompt_tokens, completion_tokens) {
+                Some(c) => (c, "advertised"),
+                None => (
+                    0.0,
+                    if pricing_source == "table" {
+                        "unknown"
+                    } else {
+                        pricing_source
+                    },
+                ),
+            },
         };
 
         let req_m = requested_model
@@ -555,7 +570,7 @@ impl Ledger {
             prompt_tokens,
             completion_tokens,
             None,
-            "table",
+            "unknown",
             status,
             turn_type,
         );
@@ -1150,30 +1165,20 @@ pub fn mask_key(key: &str) -> String {
     format!("{}...{}", &key[..4], &key[key.len() - 4..])
 }
 
-/// Pricing table (USD per 1M tokens) for providers that do not advertise pricing in `/models`.
-pub fn estimate_cost(model: &str, in_tokens: u64, out_tokens: u64) -> f64 {
-    let m = model.to_lowercase();
-    if m.ends_with(":free") || m.contains("local") {
-        return 0.0;
+/// Cost knowable from the model id alone, without advertised pricing.
+///
+/// Only a `:free` suffix -- the provider's own free-tier marker in the
+/// advertised id -- proves a zero price. Anything else returns `None`:
+/// pricing must come from the provider's advertised model list (carried
+/// through negotiation), never from a model-family substring table, which
+/// rots the moment a provider renames or reprices a model. Callers record
+/// `None` as zero with `pricing_source = "unknown"`.
+pub fn estimate_cost(model: &str, _in_tokens: u64, _out_tokens: u64) -> Option<f64> {
+    if model.to_lowercase().ends_with(":free") {
+        Some(0.0)
+    } else {
+        None
     }
-    let (in_per_m, out_per_m) = match m.as_str() {
-        s if s.contains("flash-lite") => (0.10, 0.40),
-        s if s.contains("flash") => (0.15, 0.60),
-        s if s.contains("gemini") && s.contains("pro") => (1.25, 5.00),
-        s if s.contains("sonnet") => (3.00, 15.00),
-        s if s.contains("haiku") => (0.80, 4.00),
-        s if s.contains("llama-3.3-70b") || s.contains("llama3.3") => (0.59, 0.79),
-        s if s.contains("llama-3.1-8b") || s.contains("llama3.1-8b") => (0.05, 0.08),
-        s if s.contains("codestral") => (0.30, 0.90),
-        s if s.contains("mistral-small") => (0.10, 0.30),
-        s if s.contains("mistral-large") => (2.00, 6.00),
-        s if s.contains("deepseek") => (0.14, 0.28),
-        _ => (0.50, 1.50),
-    };
-
-    let cost_in = (in_tokens as f64 / 1_000_000.0) * in_per_m;
-    let cost_out = (out_tokens as f64 / 1_000_000.0) * out_per_m;
-    cost_in + cost_out
 }
 
 #[cfg(test)]
@@ -1233,7 +1238,7 @@ mod tests {
         let now = Utc::now().timestamp();
         conn.execute(
             "INSERT INTO ai_usage_ledger (timestamp, provider, model, prompt_tokens, completion_tokens, total_tokens, cost_usd)
-             VALUES (?1, 'openrouter', 'liquid/lfm-3-1.7b:free', 100, 50, 150, 0.0)",
+             VALUES (?1, 'openrouter', 'vendor/acme-free-x:free', 100, 50, 150, 0.0)",
             params![now],
         )
         .unwrap();
@@ -1247,7 +1252,7 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!(req.as_deref(), Some("liquid/lfm-3-1.7b:free"));
+        assert_eq!(req.as_deref(), Some("vendor/acme-free-x:free"));
         assert_eq!(srv, None);
         assert_eq!(psrc, "unknown");
     }
@@ -1260,9 +1265,9 @@ mod tests {
             "gigglebitch-builder",
             "discord:729398719027478638",
             "openrouter",
-            "openai/gpt-oss-20b",
-            Some("liquid/lfm-3-1.7b:free"),
-            Some("openai/gpt-oss-20b"),
+            "vendor/acme-paid-x",
+            Some("vendor/acme-free-x:free"),
+            Some("vendor/acme-paid-x"),
             "primary_openrouter",
             5591,
             129,
@@ -1276,9 +1281,9 @@ mod tests {
             "http",
             "discord:729398719027478638",
             "openrouter",
-            "openai/gpt-oss-20b",
-            Some("openai/gpt-oss-20b"),
-            Some("openai/gpt-oss-20b"),
+            "vendor/acme-paid-x",
+            Some("vendor/acme-paid-x"),
+            Some("vendor/acme-paid-x"),
             "primary_openrouter",
             100,
             20,
@@ -1292,9 +1297,9 @@ mod tests {
             "http",
             "anonymous",
             "local-ollama",
-            "lfm2:latest",
+            "acme-local-x:latest",
             None,
-            Some("lfm2:latest"),
+            Some("acme-local-x:latest"),
             "local",
             10,
             5,
@@ -1307,19 +1312,19 @@ mod tests {
         let stats = ledger.compute_stats_for_period(UsagePeriod::AllTime);
         let pair = stats
             .by_model
-            .get("liquid/lfm-3-1.7b:free -> openai/gpt-oss-20b")
+            .get("vendor/acme-free-x:free -> vendor/acme-paid-x")
             .unwrap();
         assert_eq!(pair.substitutions, 1);
         assert_eq!(pair.pricing_source, "advertised");
 
-        let auto_pair = stats.by_model.get("auto -> lfm2:latest").unwrap();
+        let auto_pair = stats.by_model.get("auto -> acme-local-x:latest").unwrap();
         assert_eq!(auto_pair.substitutions, 0);
 
         let caller = stats.by_caller.get("discord:729398719027478638").unwrap();
         assert_eq!(caller.total_calls, 2);
         assert_eq!(caller.by_turn_type.get("agent_step").unwrap().total_calls, 1);
         assert_eq!(caller.by_turn_type.get("http_chat").unwrap().total_calls, 1);
-        assert_eq!(caller.by_model.get("openai/gpt-oss-20b").unwrap().total_calls, 2);
+        assert_eq!(caller.by_model.get("vendor/acme-paid-x").unwrap().total_calls, 2);
 
         // Sum of by_model costs == sum of by_caller costs == totals
         let sum_model: f64 = stats.by_model.values().map(|v| v.estimated_cost_usd).sum();
@@ -1329,5 +1334,53 @@ mod tests {
 
         assert!(UsagePeriod::parse(Some("bogus")).is_err());
         assert_eq!(UsagePeriod::parse(None).unwrap(), UsagePeriod::AllTime);
+    }
+    #[test]
+    fn test_estimate_cost_only_knows_free_suffix() {
+        assert_eq!(estimate_cost("vendor/acme-x:free", 100, 50), Some(0.0));
+        // No family-name guessing: an unpriced model is unknown, not a table row.
+        assert_eq!(estimate_cost("vendor/acme-paid-x", 100, 50), None);
+        assert_eq!(estimate_cost("acme-local-x", 100, 50), None);
+    }
+
+    #[test]
+    fn test_unknown_pricing_recorded_as_zero_with_source() {
+        let ledger = Ledger::open(Some(Path::new(":memory:"))).unwrap();
+        // Unknown-priced cloud call: zero cost, source stays "unknown".
+        ledger.record_full(
+            "http", "anonymous", "test-provider", "vendor/acme-paid-x",
+            None, Some("vendor/acme-paid-x"), "k1", 1000, 500,
+            None, "unknown", "success", "http_chat",
+        );
+        // Local call: genuinely zero, source "local_free".
+        ledger.record_full(
+            "http", "anonymous", "local-ollama", "acme-local-x:latest",
+            None, Some("acme-local-x:latest"), "local", 1000, 500,
+            None, "unknown", "success", "http_chat",
+        );
+        // Free-suffix call: genuinely zero, source "advertised".
+        ledger.record_full(
+            "http", "anonymous", "test-provider", "vendor/acme-x:free",
+            None, Some("vendor/acme-x:free"), "k1", 1000, 500,
+            None, "unknown", "success", "http_chat",
+        );
+
+        let conn = ledger.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT model, cost_usd, pricing_source FROM ai_usage_ledger ORDER BY id")
+            .unwrap();
+        let rows: Vec<(String, f64, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("vendor/acme-paid-x".to_string(), 0.0, "unknown".to_string()),
+                ("acme-local-x:latest".to_string(), 0.0, "local_free".to_string()),
+                ("vendor/acme-x:free".to_string(), 0.0, "advertised".to_string()),
+            ]
+        );
     }
 }

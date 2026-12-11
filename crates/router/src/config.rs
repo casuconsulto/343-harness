@@ -379,3 +379,28 @@ pub fn generate_sample_config() -> RouterConfig {
         ],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shipped sample config must pin no model name anywhere: every pool
+    /// entry and the local classifier negotiate live from the provider's
+    /// current model list (empty model), so a provider retiring a model can
+    /// never strand a fresh install on a dead name.
+    #[test]
+    fn sample_config_pins_no_model_names() {
+        let config = generate_sample_config();
+        assert!(!config.pool.is_empty());
+        for entry in &config.pool {
+            assert!(
+                entry.model.is_empty(),
+                "pool entry '{}' pins model '{}'",
+                entry.name,
+                entry.model
+            );
+        }
+        let classifier = config.local_classifier.expect("sample classifier");
+        assert!(classifier.model.is_empty());
+    }
+}

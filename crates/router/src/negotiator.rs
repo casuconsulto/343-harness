@@ -11,7 +11,7 @@ use tracing::{debug, warn};
 pub struct ModelPricing {
     pub input_cost_per_m: Option<f64>,
     pub output_cost_per_m: Option<f64>,
-    pub pricing_source: String, // "advertised" | "table" | "local_free" | "unknown"
+    pub pricing_source: String, // "advertised" | "local_free" | "unknown"
 }
 
 impl ModelPricing {
@@ -34,13 +34,13 @@ pub struct NegotiatedModel {
     pub id: String,
     pub provider: String,
     pub protocol: String,
-    /// Advertised or estimated USD cost per 1M input tokens (`None` if unknown).
+    /// Provider-advertised USD cost per 1M input tokens (`None` if unknown).
     pub input_cost_per_m: Option<f64>,
-    /// Advertised or estimated USD cost per 1M output tokens (`None` if unknown).
+    /// Provider-advertised USD cost per 1M output tokens (`None` if unknown).
     pub output_cost_per_m: Option<f64>,
     pub context_length: Option<usize>,
     pub supports_tools: bool,
-    pub pricing_source: String, // "advertised" | "table" | "local_free" | "unknown"
+    pub pricing_source: String, // "advertised" | "local_free" | "unknown"
 }
 
 impl NegotiatedModel {
@@ -54,7 +54,11 @@ impl NegotiatedModel {
                 if self.id.ends_with(":free") || self.protocol == "ollama" {
                     0.0
                 } else {
-                    10.0 // Unknown paid model ranks after known cheap/free models
+                    // No advertised price: rank after every model whose cost is
+                    // actually known, however expensive. Selection among
+                    // unknown-priced models falls to `unknown_cost_rank`, an
+                    // ordering heuristic only -- it never invents a price.
+                    f64::MAX / 4.0
                 }
             }
         }
@@ -195,7 +199,7 @@ impl ModelNegotiator {
         let models = match entry.protocol.as_str() {
             "ollama" => self.fetch_ollama_models(entry).await,
             "gemini" => fetch_gemini_models_standalone(client, entry).await,
-            "anthropic" => Vec::new(),
+            "anthropic" => fetch_anthropic_models_standalone(client, entry).await,
             _ => fetch_openai_models_standalone(client, entry).await,
         };
 
@@ -212,7 +216,7 @@ impl ModelNegotiator {
     }
 
     /// Negotiates the cheapest capable model for `entry` and carries its pricing through.
-    /// If `entry.model` is explicitly non-empty and not `"auto"`, returns it with its cached or table pricing.
+    /// If `entry.model` is explicitly non-empty and not `"auto"`, returns it with its cached advertised pricing, if any.
     pub async fn resolve_model_with_pricing(
         &mut self,
         client: &Client,
@@ -225,32 +229,15 @@ impl ModelNegotiator {
             return Some((configured.to_string(), pricing));
         }
 
-        let mut models = self.models_for_entry(client, entry).await;
-        if models.is_empty() {
-            return None;
-        }
+        let models = self.models_for_entry(client, entry).await;
+        let candidate_count = models.len();
 
-        if requires_tools {
-            let tool_capable: Vec<NegotiatedModel> =
-                models.iter().filter(|m| m.supports_tools).cloned().collect();
-            if !tool_capable.is_empty() {
-                models = tool_capable;
-            }
-        }
-
-        models.sort_by(|a, b| {
-            a.sort_cost()
-                .partial_cmp(&b.sort_cost())
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.context_length.unwrap_or(0).cmp(&a.context_length.unwrap_or(0)))
-        });
-
-        models.first().map(|m| {
+        pick_cheapest(models, requires_tools).map(|m| {
             debug!(
                 "[negotiator] Selected model '{}' for entry '{}' (out of {} candidates, pricing_source={})",
                 m.id,
                 entry.name,
-                models.len(),
+                candidate_count,
                 m.pricing_source
             );
             (
@@ -265,7 +252,8 @@ impl ModelNegotiator {
     }
 
     /// Look up pricing for `model_id` in the already-populated in-memory cache (no network call),
-    /// falling back to the provider pricing table.
+    /// Pricing is never guessed from the model name: a cache miss is `unknown`
+    /// (except local Ollama, which is free by construction).
     pub fn pricing_for_cached_model(
         &self,
         entry_name: &str,
@@ -288,7 +276,7 @@ impl ModelNegotiator {
                 };
             }
         }
-        let (in_c, out_c, src) = pricing_for_provider_model(protocol, model_id);
+        let (in_c, out_c, src) = fallback_pricing(protocol, model_id);
         ModelPricing {
             input_cost_per_m: in_c,
             output_cost_per_m: out_c,
@@ -350,7 +338,7 @@ impl ModelNegotiator {
                 join_set.spawn(async move {
                     let models = match entry.protocol.as_str() {
                         "gemini" => fetch_gemini_models_standalone(&c, &entry).await,
-                        "anthropic" => Vec::new(),
+                        "anthropic" => fetch_anthropic_models_standalone(&c, &entry).await,
                         _ => fetch_openai_models_standalone(&c, &entry).await,
                     };
                     (entry, models)
@@ -369,7 +357,7 @@ impl ModelNegotiator {
                         );
                     } else if !entry.model.trim().is_empty() && entry.model != "auto" {
                         let (in_c, out_c, src) =
-                            pricing_for_provider_model(&entry.protocol, &entry.model);
+                            fallback_pricing(&entry.protocol, &entry.model);
                         models.push(NegotiatedModel {
                             id: entry.model.clone(),
                             provider: entry.name.clone(),
@@ -390,6 +378,11 @@ impl ModelNegotiator {
             a.sort_cost()
                 .partial_cmp(&b.sort_cost())
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    unknown_cost_rank(&a.id)
+                        .partial_cmp(&unknown_cost_rank(&b.id))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
                 .then_with(|| a.provider.cmp(&b.provider))
         });
         all
@@ -414,6 +407,36 @@ impl ModelNegotiator {
             })
             .collect()
     }
+}
+
+/// Pick the cheapest capable model from a negotiated list.
+///
+/// Capability floor first: when `requires_tools` is set and any candidate
+/// advertises tool support, non-tool candidates are dropped. Then lowest
+/// advertised cost wins (`sort_cost`); models with no advertised price rank
+/// after every priced model and are ordered among themselves by
+/// `unknown_cost_rank` (a size/tier ordering heuristic, never a price), then
+/// by larger advertised context window.
+fn pick_cheapest(mut models: Vec<NegotiatedModel>, requires_tools: bool) -> Option<NegotiatedModel> {
+    if requires_tools {
+        let tool_capable: Vec<NegotiatedModel> =
+            models.iter().filter(|m| m.supports_tools).cloned().collect();
+        if !tool_capable.is_empty() {
+            models = tool_capable;
+        }
+    }
+    models.sort_by(|a, b| {
+        a.sort_cost()
+            .partial_cmp(&b.sort_cost())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                unknown_cost_rank(&a.id)
+                    .partial_cmp(&unknown_cost_rank(&b.id))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| b.context_length.unwrap_or(0).cmp(&a.context_length.unwrap_or(0)))
+    });
+    models.into_iter().next()
 }
 
 async fn fetch_gemini_models_standalone(
@@ -444,50 +467,132 @@ async fn fetch_gemini_models_standalone(
         let Ok(json) = resp.json::<Value>().await else {
             return Vec::new();
         };
-
-        let mut out = Vec::new();
-        if let Some(arr) = json.get("models").and_then(|v| v.as_array()) {
-            for m in arr {
-                let methods = m
-                    .get("supportedGenerationMethods")
-                    .and_then(|v| v.as_array());
-                let supports_gen = methods
-                    .map(|ms| ms.iter().any(|x| x.as_str() == Some("generateContent")))
-                    .unwrap_or(false);
-                if !supports_gen {
-                    continue;
-                }
-
-                let raw_name = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let id = raw_name.strip_prefix("models/").unwrap_or(raw_name);
-                if id.is_empty() || is_excluded_non_chat_model(id) {
-                    continue;
-                }
-
-                let ctx = m
-                    .get("inputTokenLimit")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as usize);
-                let (in_c, out_c, src) = pricing_for_provider_model("gemini", id);
-
-                out.push(NegotiatedModel {
-                    id: id.to_string(),
-                    provider: entry.name.clone(),
-                    protocol: "gemini".to_string(),
-                    input_cost_per_m: in_c,
-                    output_cost_per_m: out_c,
-                    context_length: ctx,
-                    supports_tools: true,
-                    pricing_source: src.to_string(),
-                });
-            }
-        }
-        out
+        parse_gemini_models(&json, entry)
     };
 
     tokio::time::timeout(Duration::from_secs(5), fut)
         .await
         .unwrap_or_default()
+}
+
+/// Parse a Gemini `GET /models` payload. Gemini does not advertise pricing in
+/// its model list, so every model here carries `pricing_source = "unknown"`
+/// with `None` costs -- never a guessed price from the model name.
+fn parse_gemini_models(json: &Value, entry: &PoolEntry) -> Vec<NegotiatedModel> {
+    let mut out = Vec::new();
+    if let Some(arr) = json.get("models").and_then(|v| v.as_array()) {
+        for m in arr {
+            let methods = m
+                .get("supportedGenerationMethods")
+                .and_then(|v| v.as_array());
+            let supports_gen = methods
+                .map(|ms| ms.iter().any(|x| x.as_str() == Some("generateContent")))
+                .unwrap_or(false);
+            if !supports_gen {
+                continue;
+            }
+
+            let raw_name = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let id = raw_name.strip_prefix("models/").unwrap_or(raw_name);
+            if id.is_empty() || is_excluded_non_chat_model(id) {
+                continue;
+            }
+
+            let ctx = m
+                .get("inputTokenLimit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let (in_c, out_c, src) = fallback_pricing("gemini", id);
+
+            out.push(NegotiatedModel {
+                id: id.to_string(),
+                provider: entry.name.clone(),
+                protocol: "gemini".to_string(),
+                input_cost_per_m: in_c,
+                output_cost_per_m: out_c,
+                context_length: ctx,
+                supports_tools: true,
+                pricing_source: src.to_string(),
+            });
+        }
+    }
+    out
+}
+
+async fn fetch_anthropic_models_standalone(
+    client: &Client,
+    entry: &PoolEntry,
+) -> Vec<NegotiatedModel> {
+    let keys = entry.resolved_keys();
+    let Some((key, _)) = keys.first() else {
+        return Vec::new();
+    };
+
+    let base = entry.base_url.trim_end_matches('/');
+    let base = base.strip_suffix("/messages").unwrap_or(base);
+    let url = format!("{}/models", base);
+
+    let fut = async {
+        let resp = match client
+            .get(&url)
+            .timeout(Duration::from_secs(4))
+            .header("x-api-key", key.as_str())
+            .header("anthropic-version", "2023-06-01")
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                debug!("Anthropic /models returned HTTP {}", r.status());
+                return Vec::new();
+            }
+            Err(e) => {
+                debug!("Anthropic /models error: {}", e);
+                return Vec::new();
+            }
+        };
+
+        let Ok(json) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+        parse_anthropic_models(&json, entry)
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), fut)
+        .await
+        .unwrap_or_default()
+}
+
+/// Parse an Anthropic `GET /models` payload (`data[].id`, optionally
+/// `max_input_tokens`). Anthropic does not advertise pricing in its model
+/// list, so pricing is honestly `unknown`.
+fn parse_anthropic_models(json: &Value, entry: &PoolEntry) -> Vec<NegotiatedModel> {
+    let mut out = Vec::new();
+    if let Some(arr) = json.get("data").and_then(|v| v.as_array()) {
+        for m in arr {
+            let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() || is_excluded_non_chat_model(id) {
+                continue;
+            }
+            let ctx = m
+                .get("max_input_tokens")
+                .or_else(|| m.get("context_length"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let (in_c, out_c, src) = fallback_pricing("anthropic", id);
+            out.push(NegotiatedModel {
+                id: id.to_string(),
+                provider: entry.name.clone(),
+                protocol: "anthropic".to_string(),
+                input_cost_per_m: in_c,
+                output_cost_per_m: out_c,
+                context_length: ctx,
+                supports_tools: entry.supports_tools,
+                pricing_source: src.to_string(),
+            });
+        }
+    }
+    out
 }
 
 async fn fetch_openai_models_standalone(
@@ -531,74 +636,100 @@ async fn fetch_openai_models_standalone(
         let Ok(json) = resp.json::<Value>().await else {
             return Vec::new();
         };
-
-        let mut out = Vec::new();
-        if let Some(arr) = json.get("data").and_then(|v| v.as_array()) {
-            for m in arr {
-                let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                if id.is_empty() || is_excluded_non_chat_model(id) {
-                    continue;
-                }
-
-                // OpenRouter advertises `pricing.prompt` and `pricing.completion` in USD per token
-                // Note: OpenRouter uses "-1" as a sentinel for dynamic/router pricing; treat < 0.0 as unknown.
-                let (in_c, out_c, src) = if let Some(pricing) = m.get("pricing") {
-                    let p = pricing
-                        .get("prompt")
-                        .and_then(parse_f64_flexible)
-                        .filter(|&v| v >= 0.0)
-                        .map(|per_tok| per_tok * 1_000_000.0);
-                    let c = pricing
-                        .get("completion")
-                        .and_then(parse_f64_flexible)
-                        .filter(|&v| v >= 0.0)
-                        .map(|per_tok| per_tok * 1_000_000.0);
-                    if p.is_some() || c.is_some() {
-                        (p, c, "advertised")
-                    } else {
-                        pricing_for_provider_model(&entry.protocol, id)
-                    }
-                } else {
-                    pricing_for_provider_model(&entry.protocol, id)
-                };
-
-                let ctx = m
-                    .get("context_length")
-                    .or_else(|| m.get("context_window"))
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as usize);
-
-                // Skip tiny context models (< 4096) when context is advertised
-                if let Some(c) = ctx {
-                    if c < 4096 {
-                        continue;
-                    }
-                }
-
-                let supports_tools = m
-                    .get("supported_parameters")
-                    .and_then(|v| v.as_array())
-                    .map(|params| params.iter().any(|p| p.as_str() == Some("tools")))
-                    .unwrap_or(entry.supports_tools);
-
-                out.push(NegotiatedModel {
-                    id: id.to_string(),
-                    provider: entry.name.clone(),
-                    protocol: entry.protocol.clone(),
-                    input_cost_per_m: in_c,
-                    output_cost_per_m: out_c,
-                    context_length: ctx,
-                    supports_tools,
-                    pricing_source: src.to_string(),
-                });
-            }
-        }
-        out
+        parse_openai_models(&json, entry)
     };
 
     tokio::time::timeout(Duration::from_secs(5), fut)
         .await
         .unwrap_or_default()
+}
+
+/// Parse an OpenAI-compatible `GET /models` payload (`data[].id`), carrying
+/// provider-advertised pricing through when the payload includes it.
+fn parse_openai_models(json: &Value, entry: &PoolEntry) -> Vec<NegotiatedModel> {
+    let mut out = Vec::new();
+    if let Some(arr) = json.get("data").and_then(|v| v.as_array()) {
+        for m in arr {
+            let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() || is_excluded_non_chat_model(id) {
+                continue;
+            }
+
+            let (in_c, out_c, src) = match advertised_pricing(m) {
+                Some((p, c)) => (p, c, "advertised"),
+                None => fallback_pricing(&entry.protocol, id),
+            };
+
+            let ctx = m
+                .get("context_length")
+                .or_else(|| m.get("context_window"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+
+            // Skip tiny context models (< 4096) when context is advertised:
+            // below the capability floor for chat routing.
+            if let Some(c) = ctx {
+                if c < 4096 {
+                    continue;
+                }
+            }
+
+            let supports_tools = m
+                .get("supported_parameters")
+                .and_then(|v| v.as_array())
+                .map(|params| params.iter().any(|p| p.as_str() == Some("tools")))
+                .unwrap_or(entry.supports_tools);
+
+            out.push(NegotiatedModel {
+                id: id.to_string(),
+                provider: entry.name.clone(),
+                protocol: entry.protocol.clone(),
+                input_cost_per_m: in_c,
+                output_cost_per_m: out_c,
+                context_length: ctx,
+                supports_tools,
+                pricing_source: src.to_string(),
+            });
+        }
+    }
+    out
+}
+
+/// Extract provider-advertised pricing from one model-list entry, as USD per
+/// 1M tokens. Recognized shapes, and only these (units must be unambiguous):
+///
+/// - `pricing.prompt` / `pricing.completion`: USD per token (OpenRouter).
+///   `"-1"` is OpenRouter's dynamic/router sentinel and means unknown.
+/// - `pricing.input_per_million` / `pricing.output_per_million`, or the same
+///   keys at the top level of the entry: USD per 1M tokens, as named.
+///
+/// Returns `None` when the provider advertised no usable price; the caller
+/// then records pricing as unknown rather than guessing.
+fn advertised_pricing(m: &Value) -> Option<(Option<f64>, Option<f64>)> {
+    let non_negative = |v: Option<&Value>| {
+        v.and_then(parse_f64_flexible).filter(|&x| x >= 0.0)
+    };
+
+    if let Some(pricing) = m.get("pricing") {
+        let per_token_in = non_negative(pricing.get("prompt")).map(|v| v * 1_000_000.0);
+        let per_token_out = non_negative(pricing.get("completion")).map(|v| v * 1_000_000.0);
+        if per_token_in.is_some() || per_token_out.is_some() {
+            return Some((per_token_in, per_token_out));
+        }
+        let per_m_in = non_negative(pricing.get("input_per_million"));
+        let per_m_out = non_negative(pricing.get("output_per_million"));
+        if per_m_in.is_some() || per_m_out.is_some() {
+            return Some((per_m_in, per_m_out));
+        }
+    }
+
+    let top_in = non_negative(m.get("input_per_million"));
+    let top_out = non_negative(m.get("output_per_million"));
+    if top_in.is_some() || top_out.is_some() {
+        return Some((top_in, top_out));
+    }
+
+    None
 }
 
 pub fn normalize_ollama_base(base_url: &str) -> String {
@@ -648,52 +779,239 @@ pub fn is_excluded_non_chat_model(id: &str) -> bool {
     EXCLUDE.iter().any(|kw| s.contains(kw))
 }
 
-/// Provider pricing table fallback when `/models` does not advertise pricing.
-fn pricing_for_provider_model(protocol: &str, model: &str) -> (Option<f64>, Option<f64>, &'static str) {
-    let m = model.to_lowercase();
+/// Pricing when the provider's model list advertised none.
+///
+/// Only two facts are knowable without a price list, and neither is a guess
+/// from a model-family name: local Ollama costs nothing (`local_free`), and
+/// an id ending in `:free` is the provider's own free-tier marker in the
+/// advertised id itself (`advertised` zero). Everything else is honestly
+/// `unknown` with `None` costs -- an explicit config pin still works, it
+/// just carries unknown pricing until the provider advertises some.
+fn fallback_pricing(protocol: &str, model: &str) -> (Option<f64>, Option<f64>, &'static str) {
     if protocol == "ollama" {
         return (Some(0.0), Some(0.0), "local_free");
     }
-    if m.ends_with(":free") {
+    if model.to_lowercase().ends_with(":free") {
         return (Some(0.0), Some(0.0), "advertised");
     }
-    if protocol == "gemini" || m.contains("gemini") {
-        if m.contains("flash-lite") {
-            return (Some(0.10), Some(0.40), "table");
-        }
-        if m.contains("flash") {
-            return (Some(0.15), Some(0.60), "table");
-        }
-        if m.contains("pro") {
-            return (Some(1.25), Some(5.00), "table");
-        }
-    }
-    if m.contains("llama-3.1-8b") || m.contains("8b-instant") {
-        return (Some(0.05), Some(0.08), "table");
-    }
-    if m.contains("llama-3.3-70b") {
-        return (Some(0.59), Some(0.79), "table");
-    }
-    if m.contains("codestral") {
-        return (Some(0.30), Some(0.90), "table");
-    }
-    if m.contains("mistral-small") {
-        return (Some(0.10), Some(0.30), "table");
-    }
     (None, None, "unknown")
+}
+
+/// Relative ordering rank for models with no advertised price. Lower sorts
+/// first. This is *not* pricing and is never recorded as a cost: it only
+/// breaks ties among unknown-priced models, using generic signals in the
+/// advertised id itself -- an explicit parameter size (`8b` before `70b`)
+/// and plain-English tier words (`lite`/`mini`/`small`/`flash` before
+/// `pro`/`large`/`max`). No model or family names are matched.
+fn unknown_cost_rank(id: &str) -> f64 {
+    let s = id.to_lowercase();
+    let mut rank = 0.0;
+
+    // Explicit parameter size, e.g. the `8` in `vendor/model-8b` or the
+    // `1.7` in `vendor/model-1.7b`: smaller models are generally cheaper.
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'b' {
+                // `b` must end the size token, not start a word like `8bit`.
+                let after_ok = i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_alphabetic();
+                if after_ok {
+                    if let Ok(size_b) = s[start..i].parse::<f64>() {
+                        if size_b > 0.0 {
+                            rank += size_b.ln();
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    for token in s.split(|c: char| !c.is_ascii_alphanumeric()) {
+        rank += match token {
+            "lite" | "mini" | "nano" | "small" | "flash" | "instant" | "fast" => -1.0,
+            "large" | "pro" | "max" | "ultra" | "heavy" => 1.0,
+            _ => 0.0,
+        };
+    }
+
+    rank
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn entry(protocol: &str) -> PoolEntry {
+        PoolEntry {
+            name: "test-provider".to_string(),
+            protocol: protocol.to_string(),
+            base_url: "https://example.invalid/v1".to_string(),
+            api_key: None,
+            api_keys: Vec::new(),
+            api_key_env: None,
+            api_key_envs: Vec::new(),
+            key_aliases: HashMap::new(),
+            extra_headers: HashMap::new(),
+            account_id: None,
+            account_id_env: None,
+            model: String::new(),
+            context_window: 131_072,
+            supports_tools: true,
+            priority: 100,
+        }
+    }
+
+    fn model(id: &str, in_c: Option<f64>, out_c: Option<f64>, tools: bool) -> NegotiatedModel {
+        NegotiatedModel {
+            id: id.to_string(),
+            provider: "test-provider".to_string(),
+            protocol: "openai".to_string(),
+            input_cost_per_m: in_c,
+            output_cost_per_m: out_c,
+            context_length: Some(131_072),
+            supports_tools: tools,
+            pricing_source: if in_c.is_some() || out_c.is_some() {
+                "advertised".to_string()
+            } else {
+                "unknown".to_string()
+            },
+        }
+    }
 
     #[test]
     fn test_excluded_models_filter() {
-        assert!(is_excluded_non_chat_model("gemini-2.5-flash-preview-tts"));
-        assert!(is_excluded_non_chat_model("whisper-large-v3"));
-        assert!(is_excluded_non_chat_model("text-embedding-004"));
-        assert!(is_excluded_non_chat_model("gemini-3.1-flash-image"));
-        assert!(!is_excluded_non_chat_model("gemini-3.8-flash"));
-        assert!(!is_excluded_non_chat_model("meta-llama/llama-3.3-70b-instruct:free"));
+        assert!(is_excluded_non_chat_model("acme-chat-tts-x"));
+        assert!(is_excluded_non_chat_model("acme-transcribe-x"));
+        assert!(is_excluded_non_chat_model("acme-embedding-x"));
+        assert!(is_excluded_non_chat_model("acme-image-x"));
+        assert!(!is_excluded_non_chat_model("acme-chat-x"));
+        assert!(!is_excluded_non_chat_model("vendor/acme-chat-x:free"));
+    }
+
+    #[test]
+    fn advertised_pricing_per_token_and_sentinel() {
+        // Per-token strings (OpenRouter shape) convert to per-1M USD.
+        let m = json!({"id": "vendor/acme-x", "pricing": {"prompt": "0.0000005", "completion": "0.0000015"}});
+        let (i, o) = advertised_pricing(&m).unwrap();
+        assert!((i.unwrap() - 0.5).abs() < 1e-9);
+        assert!((o.unwrap() - 1.5).abs() < 1e-9);
+
+        // "-1" is the dynamic/router sentinel: unknown, not a price.
+        let m = json!({"id": "vendor/acme-router", "pricing": {"prompt": "-1", "completion": "-1"}});
+        assert_eq!(advertised_pricing(&m), None);
+
+        // Explicit per-million keys are taken as named.
+        let m = json!({"id": "vendor/acme-y", "pricing": {"input_per_million": 0.25, "output_per_million": 1.0}});
+        assert_eq!(advertised_pricing(&m), Some((Some(0.25), Some(1.0))));
+
+        // No pricing object at all: unknown.
+        let m = json!({"id": "vendor/acme-z"});
+        assert_eq!(advertised_pricing(&m), None);
+    }
+
+    #[test]
+    fn fallback_pricing_never_guesses_from_name() {
+        assert_eq!(
+            fallback_pricing("openai", "vendor/acme-chat-x"),
+            (None, None, "unknown")
+        );
+        assert_eq!(
+            fallback_pricing("openai", "vendor/acme-chat-x:free"),
+            (Some(0.0), Some(0.0), "advertised")
+        );
+        assert_eq!(
+            fallback_pricing("ollama", "acme-local-x"),
+            (Some(0.0), Some(0.0), "local_free")
+        );
+    }
+
+    #[test]
+    fn unknown_priced_models_rank_after_priced_ones() {
+        let pricey = model("vendor/acme-pricey", Some(50.0), Some(50.0), true);
+        let unknown = model("vendor/acme-lite", None, None, true);
+        assert!(pricey.sort_cost() < unknown.sort_cost());
+        // Capability floor + advertised cost beat an unknown-priced "lite".
+        let picked = pick_cheapest(vec![unknown, pricey], false).unwrap();
+        assert_eq!(picked.id, "vendor/acme-pricey");
+    }
+
+    #[test]
+    fn pick_cheapest_respects_tool_floor_and_advertised_cost() {
+        let cheap_no_tools = model("vendor/acme-cheap", Some(0.01), Some(0.01), false);
+        let mid_tools = model("vendor/acme-mid", Some(0.10), Some(0.10), true);
+        let picked = pick_cheapest(vec![cheap_no_tools.clone(), mid_tools], true).unwrap();
+        assert_eq!(picked.id, "vendor/acme-mid");
+        let picked = pick_cheapest(vec![cheap_no_tools], true).unwrap();
+        assert_eq!(picked.id, "vendor/acme-cheap");
+    }
+
+    #[test]
+    fn unknown_cost_rank_orders_by_size_and_tier_words() {
+        assert!(unknown_cost_rank("vendor/acme-8b") < unknown_cost_rank("vendor/acme-70b"));
+        assert!(unknown_cost_rank("vendor/acme-1.7b") < unknown_cost_rank("vendor/acme-8b"));
+        assert!(unknown_cost_rank("acme-flash-x") < unknown_cost_rank("acme-pro-x"));
+        assert!(unknown_cost_rank("acme-mini-x") < unknown_cost_rank("acme-large-x"));
+        // `8bit` is a quantization tag, not an 8B parameter size.
+        assert_eq!(unknown_cost_rank("vendor/acme-8bit"), 0.0);
+        // Among unknown-priced models the smaller/tier-lower id is picked.
+        let big = model("vendor/acme-70b", None, None, true);
+        let small = model("vendor/acme-8b", None, None, true);
+        assert_eq!(pick_cheapest(vec![big, small], false).unwrap().id, "vendor/acme-8b");
+    }
+
+    #[test]
+    fn parse_openai_models_carries_advertised_pricing() {
+        let json = json!({"data": [
+            {"id": "vendor/acme-priced", "context_length": 131072,
+             "pricing": {"prompt": "0.0000002", "completion": "0.0000006"},
+             "supported_parameters": ["tools"]},
+            {"id": "vendor/acme-unpriced", "context_length": 131072},
+            {"id": "vendor/acme-tiny", "context_length": 2048},
+            {"id": "vendor/acme-embedding-x", "context_length": 131072}
+        ]});
+        let models = parse_openai_models(&json, &entry("openai"));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].pricing_source, "advertised");
+        assert!((models[0].input_cost_per_m.unwrap() - 0.2).abs() < 1e-9);
+        assert!(models[0].supports_tools);
+        assert_eq!(models[1].pricing_source, "unknown");
+        assert_eq!(models[1].input_cost_per_m, None);
+    }
+
+    #[test]
+    fn parse_gemini_models_unknown_pricing() {
+        let json = json!({"models": [
+            {"name": "models/acme-chat-x", "inputTokenLimit": 1000000,
+             "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/acme-embed-x", "inputTokenLimit": 2048,
+             "supportedGenerationMethods": ["embedContent"]}
+        ]});
+        let models = parse_gemini_models(&json, &entry("gemini"));
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "acme-chat-x");
+        assert_eq!(models[0].pricing_source, "unknown");
+        assert_eq!(models[0].input_cost_per_m, None);
+        assert_eq!(models[0].context_length, Some(1_000_000));
+    }
+
+    #[test]
+    fn parse_anthropic_models_unknown_pricing() {
+        let json = json!({"data": [
+            {"id": "acme-chat-x", "max_input_tokens": 200000},
+            {"id": "acme-image-x", "max_input_tokens": 200000}
+        ]});
+        let models = parse_anthropic_models(&json, &entry("anthropic"));
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "acme-chat-x");
+        assert_eq!(models[0].pricing_source, "unknown");
+        assert_eq!(models[0].context_length, Some(200_000));
     }
 }
