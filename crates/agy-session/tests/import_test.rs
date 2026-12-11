@@ -11,7 +11,7 @@ fn test_import_with_interrupted_tool_repair() {
     create_dir_all(&logs_dir).unwrap();
 
     let transcript_content = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-30T00:00:00Z","content":"<USER_REQUEST>\nfix the bug in main.rs\n</USER_REQUEST>"}
-{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T00:00:01Z","model":"gemini-pro","content":"I will inspect the file","tool_calls":[{"name":"read_file","args":{"Path":"src/main.rs"}}]}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T00:00:01Z","model":"acme-chat-x","content":"I will inspect the file","tool_calls":[{"name":"read_file","args":{"Path":"src/main.rs"}}]}
 "#;
 
     let transcript_path = logs_dir.join("transcript.jsonl");
