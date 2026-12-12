@@ -1,37 +1,37 @@
 # 343-harness
 
-A local multi-provider coding and inference harness. One binary — `harness` — that does three jobs:
+a local multi-provider coding and inference harness. one binary — `harness` — doing three jobs, presumably because giving it one job and a hobby felt insufficient:
 
-1. **An interactive coding partner.** A terminal loop (`run` / `resume`), a full-screen TUI (`tui`), and an embedded Antigravity-style web UI (`ui`) that drive agentic coding turns against a workspace: read, write, patch and search files, run shell commands, plan steps, and call MCP servers, with an approval gate on every tool call.
-2. **An OpenAI-compatible HTTP inference gateway.** `serve` puts the whole provider pool behind `POST /v1/chat/completions` (plus `/v1/models`, `/health`, `/usage`, `/quota`) on `127.0.0.1:8085` by default, so anything that speaks OpenAI — tcpbot, the gigglebitch builder, a local script — can use it without knowing which provider is underneath.
-3. **A usage ledger and quota tracker.** Every call is recorded in SQLite with its caller, provider, key, requested and served model, token counts, and estimated cost, and each provider gets harness-side quota rails with pause / resume / reset controls.
+1. **an interactive coding partner.** a terminal loop (`run` / `resume`), a full-screen TUI (`tui`), and an embedded Antigravity-style web UI (`ui`) that drive agentic coding turns against a workspace: read, write, patch and search files, run shell commands, plan steps, and call MCP servers, with an approval gate on every tool call. nothing runs unasked unless you explicitly tell it to stop asking.
+2. **an OpenAI-compatible HTTP inference gateway.** `serve` puts the whole provider pool behind `POST /v1/chat/completions` (plus `/v1/models`, `/health`, `/usage`, `/quota`) on `127.0.0.1:8085` by default, so anything that speaks OpenAI — tcpbot, the gigglebitch builder, a local script — can use it without knowing which provider is underneath. the client asks for a completion; the harness does the provider wrangling in the back room.
+3. **a usage ledger and quota tracker.** every call is recorded in SQLite with its caller, provider, key, requested and served model, token counts, and estimated cost, and each provider gets harness-side quota rails with pause / resume / reset controls. receipts, because "it was probably free" is not an accounting method.
 
-The governing rule is simple: **never hardcode a model name.** Every model is negotiated live from the provider's own `/models` list, cheapest capable model first, and the harness records what was actually served — including when the provider substitutes a different model than the one requested.
+the governing rule is simple: **never hardcode a model name.** every model is negotiated live from the provider's own `/models` list, cheapest capable model first, and the harness records what was actually served — including when the provider substitutes a different model than the one requested. model names rot; the negotiation doesn't care.
 
-## Why it exists
+## why it exists
 
-All cloud inference for everything else routes through this harness as the single source: tcpbot (the IRC bot) was the first client, the gigglebitch preset builder is another, and the local variant is the engine for a self-built AntiGravity round-robin clone. The point is to swap providers on the fly, pool and rotate API keys, survive a provider going down or hitting a quota wall, and always be able to see what was spent, where, and by whom — without any client having to know or care which provider answered.
+all cloud inference for everything else routes through this harness as the single source: tcpbot (the IRC bot) was the first client, the gigglebitch preset builder is another, and the local variant is the engine for a self-built AntiGravity round-robin clone. the point is to swap providers on the fly, pool and rotate API keys, survive a provider going down or hitting a quota wall, and always be able to see what was spent, where, and by whom — without any client having to know or care which provider answered. one throat to choke, except the throat is a router and it routes around the choking.
 
-It grew out of tcpbot's ledger system and Ollama call structure, which were extracted to seed it.
+it grew out of tcpbot's ledger system and Ollama call structure, which were extracted to seed it. tcpbot kept the IRC; the harness took the bookkeeping and ran.
 
-## Status
+## status
 
-`main` is at `78f676e` (Dec 5, 2026). The per-model and per-caller accounting extensions (by-model and by-caller breakdowns in `GET /usage`, and `?period=` filtering) live on branch `harness-accounting-finish` and are not in `main` yet.
+`main` is at `78f676e` (Dec 5, 2026). the per-model and per-caller accounting extensions (by-model and by-caller breakdowns in `GET /usage`, and `?period=` filtering) live on branch `harness-accounting-finish` and are not in `main` yet. they exist, they just haven't been invited in.
 
-## Workspace crates
+## workspace crates
 
-| Crate | What it does |
+| crate | what it does |
 |---|---|
 | `crates/agy-session` | Canonical session model, discovery and import of Antigravity sessions, JSON session storage |
 | `crates/router` | Provider pool, live model negotiation, routing and failover, ledger, quota caps |
 | `crates/tools` | Tool execution primitives, builtin tools, MCP support, permission gate |
 | `crates/harness-cli` | The `harness` binary: CLI, TUI, embedded web UI, HTTP server |
 
-Rust edition 2021. Key dependencies: `tokio`, `axum` (HTTP gateway), `ratatui` + `crossterm` (TUI), `rusqlite` (bundled SQLite), `clap`, `reqwest`, `serde`, `chrono`, `uuid`.
+Rust edition 2021. key dependencies: `tokio`, `axum` (HTTP gateway), `ratatui` + `crossterm` (TUI), `rusqlite` (bundled SQLite), `clap`, `reqwest`, `serde`, `chrono`, `uuid`. the usual suspects, assembled for questioning.
 
-## Installation
+## installation
 
-Prerequisites: a Rust toolchain (`cargo`, stable). No other runtime dependencies — providers are reached over HTTPS, Ollama over HTTP.
+prerequisites: a Rust toolchain (`cargo`, stable). no other runtime dependencies — providers are reached over HTTPS, Ollama over HTTP. that's the whole shopping list.
 
 ```sh
 git clone https://github.com/ozmos343/343-harness.git
@@ -39,13 +39,13 @@ cd 343-harness
 cargo build --release
 ```
 
-The binary is `target/release/harness`. Or install it onto your path:
+the binary is `target/release/harness`. or install it onto your path, where binaries go to feel important:
 
 ```sh
 cargo install --path crates/harness-cli
 ```
 
-Run the test suite with:
+run the test suite with:
 
 ```sh
 cargo test
@@ -53,7 +53,7 @@ cargo test
 
 ### Windows
 
-The checked-in `.cargo/config.toml` targets `x86_64-pc-windows-gnu` (LLVM-MinGW). Build and test the usual way:
+the checked-in `.cargo/config.toml` targets `x86_64-pc-windows-gnu` (LLVM-MinGW). build and test the usual way:
 
 ```powershell
 cargo test
@@ -62,16 +62,16 @@ cargo run -p harness-cli -- status
 
 ### Linux
 
-The checked-in `.cargo/config.toml` hardcodes a Windows target, so a Linux checkout must override it on every cargo invocation:
+the checked-in `.cargo/config.toml` hardcodes a Windows target, so a Linux checkout must override it on every cargo invocation. every. single. one. (see sharp edges; this is the harness's favorite party trick.)
 
 ```sh
 cargo test --target x86_64-unknown-linux-gnu
 cargo run --target x86_64-unknown-linux-gnu -p harness-cli -- status
 ```
 
-## Quick start
+## quick start
 
-A subcommand is required — a bare `cargo run -p harness-cli` with no subcommand fails.
+a subcommand is required — a bare `cargo run -p harness-cli` with no subcommand fails. the harness wants to know what you want before it does anything, which is honestly a healthy boundary.
 
 ```sh
 # see the pool, health, and ledger summary (works with no config file;
@@ -101,9 +101,9 @@ harness ui
 
 ## CLI reference
 
-`harness [--config <path>] <subcommand>`. The global `--config` flag points at a `providers.toml` (see Configuration); without it the config resolution below applies.
+`harness [--config <path>] <subcommand>`. the global `--config` flag points at a `providers.toml` (see configuration); without it the config resolution below applies.
 
-| Subcommand | What it does |
+| subcommand | what it does |
 |---|---|
 | `sessions [-w <workspace>]` | List native sessions in `<workspace>/.harness/sessions` plus Antigravity sessions discovered under `~/.gemini/antigravity/brain` |
 | `resume <session-id> [-w <workspace>] [-p <provider>] [-y]` | Resume a session, importing it from Antigravity first if it isn't stored locally; then start the interactive loop |
@@ -114,21 +114,21 @@ harness ui
 | `tui [session-id] [-w <workspace>] [-p <provider>] [-y]` | Full-screen ratatui coding partner; with a session id it resumes or imports that session, without one it starts fresh |
 | `ui [-w <workspace>] [--host <host>] [-p <port>] [-t <token>] [-y] [--no-open]` | Serve the embedded web UI on the same port (default 8085) and open it in the browser. If the port is already bound it prints that the server is already running and exits cleanly |
 
-`-p` pins one pool entry for the session (by pool entry name). `-y` sets the permission policy to auto-approve tool calls; without it every tool call asks first.
+`-p` pins one pool entry for the session (by pool entry name). `-y` sets the permission policy to auto-approve tool calls; without it every tool call asks first. `-y` is you signing the waiver.
 
-## Configuration — `providers.toml`
+## configuration — `providers.toml`
 
-The router config is resolved in this order:
+the router config is resolved in this order — first hit wins, the rest are decorative:
 
-1. The path given by global `--config`
+1. the path given by global `--config`
 2. `<current-directory>/.harness/providers.toml`
 3. `<current-directory>/providers.toml`
-4. The OS config directory — `~/.config/harness/providers.toml` on Linux, `%APPDATA%\harness\providers.toml` on Windows
-5. If none of those exists, a built-in sample pool is generated in memory (local Ollama + Gemini + OpenRouter + Groq, keys from environment variables)
+4. the OS config directory — `~/.config/harness/providers.toml` on Linux, `%APPDATA%\harness\providers.toml` on Windows
+5. if none of those exists, a built-in sample pool is generated in memory (local Ollama + Gemini + OpenRouter + Groq, keys from environment variables)
 
-There is no `.env.example` in this repo; API keys come from the environment (see below). Never put a live key in `providers.toml` and commit it — use `api_key_env`.
+there is no `.env.example` in this repo; API keys come from the environment (see below). never put a live key in `providers.toml` and commit it — use `api_key_env`. git history is forever and so is regret.
 
-A minimal `providers.toml`:
+a minimal `providers.toml`:
 
 ```toml
 [routing]
@@ -165,9 +165,9 @@ api_key_env = "GROQ_API_KEY"
 priority = 30
 ```
 
-### Pool entry fields
+### pool entry fields
 
-| Field | Meaning |
+| field | meaning |
 |---|---|
 | `name` | Pool entry name. Used for pinning (`-p <name>`, `/api/provider`, or a `model` value of `<name>` / `<name>/<model>` in a chat completion) |
 | `protocol` | `openai`, `anthropic`, `gemini`, or `ollama`. `cloudflare` and anything else goes through the OpenAI-compatible adapter |
@@ -182,21 +182,21 @@ priority = 30
 | `extra_headers` | Extra headers sent with every request to this entry |
 | `account_id` / `account_id_env` | Account id for `{account_id}` in `base_url` |
 
-Multiple keys per entry are pooled and rotated; each key has its own cooldown, so one key hitting a rate limit doesn't take the whole entry down.
+multiple keys per entry are pooled and rotated; each key has its own cooldown, so one key hitting a rate limit doesn't take the whole entry down. the pool absorbs the punch so the entry doesn't have to.
 
-### Routing
+### routing
 
-- **Ollama first.** `routing.ollama_first` defaults to `true`: when local Ollama is confirmed up, Ollama entries sort ahead of cloud entries regardless of priority. Otherwise entries sort by `priority` ascending.
-- **Failover.** A turn tries pool entries in order, then keys within an entry. A provider that errors, 429s, or is exhausted is skipped and the next candidate is tried. If every entry is exhausted, in cooldown, paused, or missing keys, the turn fails with `All provider entries are exhausted, in cooldown, paused, or missing API keys`.
-- **Cooldowns.** `default_cooldown_secs` (300) after a failure, `rate_limit_cooldown_secs` (90) after a 429. Cooldowns are per entry and per key, persisted in router state.
-- **Model negotiation.** With an empty or `auto` model, the negotiator fetches the provider's live model list (cached with a TTL), filters to models that support the turn (tools or not), and picks the cheapest by advertised per-1M-token pricing. Free (`:free`) and local Ollama models sort first. Providers whose model list advertises no pricing (e.g. Gemini, Anthropic) carry `pricing_source = "unknown"` with null costs — pricing is never guessed from a model-family name — and unknown-priced models rank after every model with an advertised price, ordered among themselves by advertised size/tier signals in the id. Unknown-priced usage is recorded in the ledger as zero cost with source `unknown`, so cost totals understate it rather than fabricating a number. The model actually served — which can differ from the one requested, when a provider substitutes — is recorded in the ledger and returned in `X-Harness-Model`.
-- **Compaction.** When a session passes 80% of the candidate's context window (`compact_threshold_ratio`, default `0.80`), older turns are compacted down, keeping the 12 most recent messages (`keep_recent_messages`).
+- **Ollama first.** `routing.ollama_first` defaults to `true`: when local Ollama is confirmed up, Ollama entries sort ahead of cloud entries regardless of priority. otherwise entries sort by `priority` ascending. local and free beats remote and billed, when local is actually awake.
+- **failover.** a turn tries pool entries in order, then keys within an entry. a provider that errors, 429s, or is exhausted is skipped and the next candidate is tried. if every entry is exhausted, in cooldown, paused, or missing keys, the turn fails with `All provider entries are exhausted, in cooldown, paused, or missing API keys`. that's the harness telling you the whole bench is injured.
+- **cooldowns.** `default_cooldown_secs` (300) after a failure, `rate_limit_cooldown_secs` (90) after a 429. cooldowns are per entry and per key, persisted in router state. everyone gets a timeout corner; the timeout is remembered across restarts.
+- **model negotiation.** with an empty or `auto` model, the negotiator fetches the provider's live model list (cached with a TTL), filters to models that support the turn (tools or not), and picks the cheapest by advertised per-1M-token pricing. free (`:free`) and local Ollama models sort first. providers whose model list advertises no pricing (e.g. Gemini, Anthropic) carry `pricing_source = "unknown"` with null costs — pricing is never guessed from a model-family name — and unknown-priced models rank after every model with an advertised price, ordered among themselves by advertised size/tier signals in the id. unknown-priced usage is recorded in the ledger as zero cost with source `unknown`, so cost totals understate it rather than fabricating a number. the model actually served — which can differ from the one requested, when a provider substitutes — is recorded in the ledger and returned in `X-Harness-Model`. unknown stays unknown; the ledger would rather understate than lie with confidence.
+- **compaction.** when a session passes 80% of the candidate's context window (`compact_threshold_ratio`, default `0.80`), older turns are compacted down, keeping the 12 most recent messages (`keep_recent_messages`). the transcript gets summarized before it eats the whole window, as transcripts are wont to do.
 
-## The HTTP gateway (`harness serve`)
+## the HTTP gateway (`harness serve`)
 
-`harness serve` binds `--host` (default `127.0.0.1`) and the resolved port (default `8085`). It prints the address and the route table on startup. **By default there is no token and the gateway is open to anyone who can reach it — the gate is the bind address.** Bind `127.0.0.1` for local-only use; set a token (`--token` / `HARNESS_API_TOKEN`) before exposing it any further. With a token set, every route except `/` and `/health` requires `Authorization: Bearer <token>` (the SSE events route also accepts `?token=`).
+`harness serve` binds `--host` (default `127.0.0.1`) and the resolved port (default `8085`). it prints the address and the route table on startup. **by default there is no token and the gateway is open to anyone who can reach it — the gate is the bind address.** bind `127.0.0.1` for local-only use; set a token (`--token` / `HARNESS_API_TOKEN`) before exposing it any further. with a token set, every route except `/` and `/health` requires `Authorization: Bearer <token>` (the SSE events route also accepts `?token=`). localhost is the lock; act accordingly.
 
-| Route | Method | What it does |
+| route | method | what it does |
 |---|---|---|
 | `/` | GET | The embedded web UI |
 | `/health` | GET | `{"status": "ok", "service": "343-harness", ...}` plus Ollama liveness and per-provider rotation state (`in_rotation`, `paused`, `cooling_down`). No auth |
@@ -214,9 +214,9 @@ Multiple keys per entry are pooled and rotated; each key has its own cooldown, s
 | `/api/agent/approve` | POST | Answer a pending tool approval (`{"turn_id", "decision": "approve" \| "always" \| "deny"}`) |
 | `/api/agent/cancel` | POST | Cancel a running turn (`{"turn_id"}`) |
 
-Caller identity is tracked per request from the `X-Harness-Client` and `X-Harness-User` headers (defaults `http` / `anonymous`). Responses carry `X-Harness-Provider`, `X-Harness-Model`, and `X-Harness-Key` so a client can see exactly who answered and with which key.
+caller identity is tracked per request from the `X-Harness-Client` and `X-Harness-User` headers (defaults `http` / `anonymous`). responses carry `X-Harness-Provider`, `X-Harness-Model`, and `X-Harness-Key` so a client can see exactly who answered and with which key. no anonymous completions; someone always signs the work.
 
-Example:
+example:
 
 ```sh
 harness serve &
@@ -227,17 +227,17 @@ curl -s -X POST http://127.0.0.1:8085/v1/chat/completions \
   -d '{"messages": [{"role": "user", "content": "say hi"}]}'
 ```
 
-## The ledger and quotas
+## the ledger and quotas
 
-Every completed call lands in a SQLite ledger (`ai_usage_ledger`) with the client, user, provider entry, key alias, requested model, served model, prompt/completion/total tokens, estimated cost, pricing source, status, and turn type (`agent_step` for CLI/TUI turns, `http_chat` for gateway calls). Quota state lives in `ai_quotas` in the same database.
+every completed call lands in a SQLite ledger (`ai_usage_ledger`) with the client, user, provider entry, key alias, requested model, served model, prompt/completion/total tokens, estimated cost, pricing source, status, and turn type (`agent_step` for CLI/TUI turns, `http_chat` for gateway calls). quota state lives in `ai_quotas` in the same database. one database, two jobs, zero vibes-based accounting.
 
-The ledger file resolves to `<workspace>/.harness/ledger.sqlite3` when one exists there, otherwise the OS config directory (`~/.config/harness/ledger.sqlite3` on Linux, `%APPDATA%\harness\ledger.sqlite3` on Windows), otherwise `./ledger.sqlite3`.
+the ledger file resolves to `<workspace>/.harness/ledger.sqlite3` when one exists there, otherwise the OS config directory (`~/.config/harness/ledger.sqlite3` on Linux, `%APPDATA%\harness\ledger.sqlite3` on Windows), otherwise `./ledger.sqlite3`.
 
-`harness status` and `harness ledger` print the summary from the terminal; `GET /usage` and `GET /quota` expose it over HTTP. Summaries break down by provider, by model (requested → served pairs, including substitutions), and by caller (client + user).
+`harness status` and `harness ledger` print the summary from the terminal; `GET /usage` and `GET /quota` expose it over HTTP. summaries break down by provider, by model (requested → served pairs, including substitutions), and by caller (client + user).
 
-**The quota caps are harness-side safety rails, not provider limits.** Defaults (`[quotas.<provider>]` in `providers.toml`, all values per day unless noted):
+**the quota caps are harness-side safety rails, not provider limits.** defaults (`[quotas.<provider>]` in `providers.toml`, all values per day unless noted):
 
-| Provider | Daily tokens | Daily requests | Monthly tokens |
+| provider | daily tokens | daily requests | monthly tokens |
 |---|---|---|---|
 | groq | 500,000 | 14,400 | — |
 | openrouter | — | 200 | — |
@@ -249,47 +249,49 @@ The ledger file resolves to `<workspace>/.harness/ledger.sqlite3` when one exist
 | cloudflare | 100,000 | 1,000 | — |
 | ollama | unlimited | unlimited | unlimited |
 
-(`—` is 0, meaning unlimited in that dimension.) Note the openrouter rail (200 requests/day) is looser than OpenRouter's own free-tier wall (50/day) — the harness cap is not the provider's cap. Pause, resume, reset-cooldown, and set-quota are available from `POST /quota/action` and are reflected in `/quota`'s `cap_source` field, which says whether a cap came from the config file, the harness default, or the provider's own reported limits.
+(`—` is 0, meaning unlimited in that dimension.) note the openrouter rail (200 requests/day) is looser than OpenRouter's own free-tier wall (50/day) — the harness cap is not the provider's cap. pause, resume, reset-cooldown, and set-quota are available from `POST /quota/action` and are reflected in `/quota`'s `cap_source` field, which says whether a cap came from the config file, the harness default, or the provider's own reported limits. the rail keeps you from falling off the harness's cliff; the provider keeps its own cliff and does not consult you about it.
 
-## Sessions
+## sessions
 
-Sessions are canonical JSON documents stored at `<workspace>/.harness/sessions/<session-id>.json`, holding the message transcript, provider events, plan state, system prompt, and active skills. `harness sessions` lists two kinds:
+sessions are canonical JSON documents stored at `<workspace>/.harness/sessions/<session-id>.json`, holding the message transcript, provider events, plan state, system prompt, and active skills. `harness sessions` lists two kinds:
 
-- **Native** — sessions created by this harness in the workspace.
-- **Antigravity** — sessions discovered under `~/.gemini/antigravity/brain` and imported on demand. The importer reads the Antigravity transcript JSONL (see `docs/agy_format.md`), maps turns to user / assistant / tool roles, and synthesises a tool response for orphaned tool calls from an abruptly terminated session so strict provider validators stay happy.
+- **native** — sessions created by this harness in the workspace.
+- **Antigravity** — sessions discovered under `~/.gemini/antigravity/brain` and imported on demand. the importer reads the Antigravity transcript JSONL (see `docs/agy_format.md`), maps turns to user / assistant / tool roles, and synthesises a tool response for orphaned tool calls from an abruptly terminated session so strict provider validators stay happy. even the orphans get paperwork.
 
-Workspace rules come from the global `~/.gemini/GEMINI.md` (if present) and the workspace's `AGENTS.md` (if present), both folded into the session's system prompt. Skills are discovered from `<workspace>/.gemini/skills`, `<workspace>/skills`, and `~/.gemini/antigravity/builtin/skills` (a `SKILL.md` per skill directory, with optional YAML frontmatter for name and description).
+workspace rules come from the global `~/.gemini/GEMINI.md` (if present) and the workspace's `AGENTS.md` (if present), both folded into the session's system prompt. skills are discovered from `<workspace>/.gemini/skills`, `<workspace>/skills`, and `~/.gemini/antigravity/builtin/skills` (a `SKILL.md` per skill directory, with optional YAML frontmatter for name and description).
 
-## Tools and the permission gate
+## tools and the permission gate
 
-Builtin tools: read, write, and patch files; list directories; glob and grep search; run shell commands; update plan focus and steps. MCP servers configured in the workspace are loaded alongside them. Every tool call goes through a permission gate: the default policy asks before running (the TUI and web UI show the call with a diff preview for approval), and `-y` / `--yes` switches the session to auto-approve.
+builtin tools: read, write, and patch files; list directories; glob and grep search; run shell commands; update plan focus and steps. MCP servers configured in the workspace are loaded alongside them. every tool call goes through a permission gate: the default policy asks before running (the TUI and web UI show the call with a diff preview for approval), and `-y` / `--yes` switches the session to auto-approve. the gate is the point; `-y` is you telling the gate to take the day off.
 
-## The TUI and the web UI
+## the TUI and the web UI
 
-- **TUI** (`harness tui`): a ratatui full-screen partner. The sidebar cycles with `Ctrl+L` between Ledger & Quotas, Plan & Files, and Sessions. Tool calls pause for approval inline.
-- **Web UI** (`harness ui`): the same server with an Antigravity-style three-pane UI at `http://127.0.0.1:8085/` — sessions on the left, the turn stream in the middle, approvals and files on the right. It is a single self-contained `ui/index.html` embedded in the binary.
+- **TUI** (`harness tui`): a ratatui full-screen partner. the sidebar cycles with `Ctrl+L` between Ledger & Quotas, Plan & Files, and Sessions. tool calls pause for approval inline.
+- **web UI** (`harness ui`): the same server with an Antigravity-style three-pane UI at `http://127.0.0.1:8085/` — sessions on the left, the turn stream in the middle, approvals and files on the right. it is a single self-contained `ui/index.html` embedded in the binary. one file, no build step, no node_modules summoning circle.
 
-## Deployment
+## deployment
 
-The live instance runs on a small cloud box (`cloud.casuconsulto.click`) under systemd (`harness.service`), bound to `127.0.0.1:8085` with no token — localhost-only is the gate. Other hosts on the same private network reach it through an SSH tunnel (`ssh -N -L 18085:127.0.0.1:8085 <box>`), which is how the gigglebitch host talks to it. The box also runs tcpbot and the IRC bouncer; see those repos for the other side of the setup.
+the live instance runs on a small cloud box (`cloud.casuconsulto.click`) under systemd (`harness.service`), bound to `127.0.0.1:8085` with no token — localhost-only is the gate. other hosts on the same private network reach it through an SSH tunnel (`ssh -N -L 18085:127.0.0.1:8085 <box>`), which is how the gigglebitch host talks to it. the box also runs tcpbot and the IRC bouncer; see those repos for the other side of the setup.
 
-## Sharp edges
+note, for the record: 343-harness has no deploy-budget registry entry yet, so there is no deployment-driver slug to run and no preview vhost to preview on. the bootstrap for that is a preview vhost (`<label>.preview.casuconsulto.click`) plus a registry entry in `~/workspace/deploy-budget/registry.json`; once those exist, deploys go through `~/workspace/deploy-budget/driver/deploy.py <slug> [--channel preview]` with `--what` / `--why-prod` / `--verified` reason fields, preview-first, and success means the driver token observed live at `/.deploy-token`. until then, the systemd setup above is the spec a future manifest would encode — it is described here so the manifest has something true to encode, not because hand-deploying is the plan.
 
-- **A subcommand is required.** `cargo run -p harness-cli` (or `harness` with no arguments) fails — use `harness status`, `harness serve`, `harness tui`, etc.
-- **The checked-in `.cargo/config.toml` is Windows-shaped.** It sets the build target to `x86_64-pc-windows-gnu` and hardcodes a linker path under `C:\Users\oz\…` that exists only on oz's machine. On Linux, pass `--target x86_64-unknown-linux-gnu` to every cargo command. On another Windows machine, the linker/ar paths in `.cargo/config.toml` will need updating to where LLVM-MinGW actually lives.
-- **The CLI about-string says "for Windows".** The code is cross-platform (Linux is a first-class target for `serve`), but the framing, the default config, and `docs/agy_format.md` were all written Windows-first.
-- **`?period=` on `GET /usage` doesn't filter yet.** It is accepted and echoed; the response always carries both daily and monthly summaries. (Per-model / per-caller breakdowns and real period filtering are on `harness-accounting-finish`.)
-- **No token means open on localhost.** `serve` without `--token` / `HARNESS_API_TOKEN` accepts any request that can reach the port. Don't bind `0.0.0.0` without setting a token.
-- **Quota caps are not provider limits.** See the ledger section — the harness rails are its own numbers and can be looser than the provider's real walls.
-- **Sessions and the ledger are local files.** Sessions live in the workspace's `.harness/` directory and the ledger in the config directory (or the workspace's `.harness/`). They are never synced anywhere by the harness itself.
+## sharp edges
 
-## Cross-references
+- **a subcommand is required.** `cargo run -p harness-cli` (or `harness` with no arguments) fails — use `harness status`, `harness serve`, `harness tui`, etc.
+- **the checked-in `.cargo/config.toml` is Windows-shaped.** it sets the build target to `x86_64-pc-windows-gnu` and hardcodes a linker path under `C:\Users\oz\…` that exists only on oz's machine. on Linux, pass `--target x86_64-unknown-linux-gnu` to every cargo command. on another Windows machine, the linker/ar paths in `.cargo/config.toml` will need updating to where LLVM-MinGW actually lives.
+- **the CLI about-string says "for Windows".** the code is cross-platform (Linux is a first-class target for `serve`), but the framing, the default config, and `docs/agy_format.md` were all written Windows-first.
+- **`?period=` on `GET /usage` doesn't filter yet.** it is accepted and echoed; the response always carries both daily and monthly summaries. (per-model / per-caller breakdowns and real period filtering are on `harness-accounting-finish`.)
+- **no token means open on localhost.** `serve` without `--token` / `HARNESS_API_TOKEN` accepts any request that can reach the port. don't bind `0.0.0.0` without setting a token.
+- **quota caps are not provider limits.** see the ledger section — the harness rails are its own numbers and can be looser than the provider's real walls.
+- **sessions and the ledger are local files.** sessions live in the workspace's `.harness/` directory and the ledger in the config directory (or the workspace's `.harness/`). they are never synced anywhere by the harness itself.
 
-- [tcpbot](https://github.com/ozmos343/tcpbot) — the IRC bot, first harness client. It sends `X-Harness-Client: tcpbot` and `X-Harness-User: irc:<nick>` on every call so the ledger can attribute usage per IRC user.
+## cross-references
+
+- [tcpbot](https://github.com/ozmos343/tcpbot) — the IRC bot, first harness client. it sends `X-Harness-Client: tcpbot` and `X-Harness-User: irc:<nick>` on every call so the ledger can attribute usage per IRC user.
 - [gigglebitch](https://github.com/ozmos343/gigglebitch) — the glitch-engine API; its preset builder talks to the harness through the same gateway.
 - [streaming-irc](https://github.com/ozmos343/streaming-irc) — the streaming IRC daemon the harness's IRC work grew alongside.
 - `docs/agy_format.md` — the Antigravity transcript format and discovery layout the session importer is built against.
 
-## License
+## license
 
-WTFPL v2 — see [LICENSE](LICENSE). Do what the fuck you want to.
+WTFPL v2 — see [LICENSE](LICENSE). do what the fuck you want to.
