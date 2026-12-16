@@ -25,7 +25,10 @@ impl ModelPricing {
         }
         let in_m = self.input_cost_per_m.unwrap_or(0.0);
         let out_m = self.output_cost_per_m.unwrap_or(0.0);
-        Some((prompt_tokens as f64 / 1_000_000.0) * in_m + (completion_tokens as f64 / 1_000_000.0) * out_m)
+        Some(
+            (prompt_tokens as f64 / 1_000_000.0) * in_m
+                + (completion_tokens as f64 / 1_000_000.0) * out_m,
+        )
     }
 }
 
@@ -241,58 +244,20 @@ impl ModelNegotiator {
             return Some((configured.to_string(), pricing));
         }
 
-        let mut models = self.models_for_entry(client, entry).await;
-        if models.is_empty() {
-            return None;
-        }
-
-        if requires_tools {
-            let tool_capable: Vec<NegotiatedModel> =
-                models.iter().filter(|m| m.supports_tools).cloned().collect();
-            if !tool_capable.is_empty() {
-                models = tool_capable;
-            }
-        }
-
-        if requires_image {
-            // Cheapest vision-capable model, not cheapest overall: a
-            // text-only model must never be picked for an image request.
-            // No vision model on this entry -> the entry cannot serve it.
-            let vision: Vec<NegotiatedModel> = models
-                .iter()
-                .filter(|m| m.supports_vision)
-                .cloned()
-                .collect();
-            if vision.is_empty() {
-                return None;
-            }
-            models = vision;
-        }
-
-        models.sort_by(|a, b| {
-            a.sort_cost()
-                .partial_cmp(&b.sort_cost())
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.context_length.unwrap_or(0).cmp(&a.context_length.unwrap_or(0)))
-        });
-
-        models.first().map(|m| {
-            debug!(
-                "[negotiator] Selected model '{}' for entry '{}' (out of {} candidates, pricing_source={})",
-                m.id,
-                entry.name,
-                models.len(),
-                m.pricing_source
-            );
-            (
-                m.id.clone(),
-                ModelPricing {
-                    input_cost_per_m: m.input_cost_per_m,
-                    output_cost_per_m: m.output_cost_per_m,
-                    pricing_source: m.pricing_source.clone(),
-                },
-            )
-        })
+        let models = self.models_for_entry(client, entry).await;
+        let picked = select_autopick(models, entry, requires_tools, requires_image)?;
+        debug!(
+            "[negotiator] Selected model '{}' for entry '{}' (pricing_source={})",
+            picked.id, entry.name, picked.pricing_source
+        );
+        Some((
+            picked.id.clone(),
+            ModelPricing {
+                input_cost_per_m: picked.input_cost_per_m,
+                output_cost_per_m: picked.output_cost_per_m,
+                pricing_source: picked.pricing_source.clone(),
+            },
+        ))
     }
 
     /// Look up a cached model's vision flag (no network call): `Some` when
@@ -479,6 +444,46 @@ impl ModelNegotiator {
     }
 }
 
+/// Autopick one model from an entry's negotiated list.
+///
+/// Filters, in order: explicit-only models are never autopicked;
+/// tool requests only land on tool-capable models (none capable ->
+/// `None`, entry skipped, never a non-tool model); image requests
+/// only on vision-capable models. Survivors sort by the entry's
+/// `preferred_models` rank, then cost, then context length. The
+/// sort is stable, so unlisted equal-cost models keep discovery
+/// (`/api/tags`) order. Explicitly requested/pinned models never
+/// reach here — `resolve_model_with_pricing` returns them first.
+pub fn select_autopick(
+    models: Vec<NegotiatedModel>,
+    entry: &PoolEntry,
+    requires_tools: bool,
+    requires_image: bool,
+) -> Option<NegotiatedModel> {
+    let mut models: Vec<NegotiatedModel> = models
+        .into_iter()
+        .filter(|m| !entry.is_explicit_only(&m.id))
+        .filter(|m| !requires_tools || m.supports_tools)
+        .filter(|m| !requires_image || m.supports_vision)
+        .collect();
+    models.sort_by(|a, b| {
+        entry
+            .preference_rank(&a.id)
+            .cmp(&entry.preference_rank(&b.id))
+            .then_with(|| {
+                a.sort_cost()
+                    .partial_cmp(&b.sort_cost())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                b.context_length
+                    .unwrap_or(0)
+                    .cmp(&a.context_length.unwrap_or(0))
+            })
+    });
+    models.into_iter().next()
+}
+
 async fn fetch_gemini_models_standalone(
     client: &Client,
     entry: &PoolEntry,
@@ -492,7 +497,12 @@ async fn fetch_gemini_models_standalone(
     let url = format!("{}/models?key={}", base, key);
 
     let fut = async {
-        let resp = match client.get(&url).timeout(Duration::from_secs(4)).send().await {
+        let resp = match client
+            .get(&url)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
                 warn!("Gemini /models returned HTTP {}", r.status());
@@ -725,7 +735,10 @@ pub fn is_excluded_non_chat_model(id: &str) -> bool {
 }
 
 /// Provider pricing table fallback when `/models` does not advertise pricing.
-fn pricing_for_provider_model(protocol: &str, model: &str) -> (Option<f64>, Option<f64>, &'static str) {
+fn pricing_for_provider_model(
+    protocol: &str,
+    model: &str,
+) -> (Option<f64>, Option<f64>, &'static str) {
     let m = model.to_lowercase();
     if protocol == "ollama" {
         return (Some(0.0), Some(0.0), "local_free");
@@ -762,6 +775,113 @@ fn pricing_for_provider_model(protocol: &str, model: &str) -> (Option<f64>, Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::generate_sample_config;
+
+    fn model(id: &str, tools: bool) -> NegotiatedModel {
+        NegotiatedModel {
+            id: id.to_string(),
+            provider: "local-ollama".to_string(),
+            protocol: "ollama".to_string(),
+            input_cost_per_m: Some(0.0),
+            output_cost_per_m: Some(0.0),
+            context_length: Some(32768),
+            supports_tools: tools,
+            supports_vision: false,
+            pricing_source: "local_free".to_string(),
+        }
+    }
+
+    fn local_entry() -> PoolEntry {
+        let mut e = generate_sample_config().pool.remove(0);
+        e.preferred_models = vec![
+            "lfm2".to_string(),
+            "liquid-lfm".to_string(),
+            "llama3.1:8b".to_string(),
+        ];
+        e.explicit_only_models = vec!["phi4-mini".to_string()];
+        e
+    }
+
+    /// /api/tags order on the lenovo, dec 16 2026.
+    fn lenovo_models() -> Vec<NegotiatedModel> {
+        vec![
+            model("lfm2:latest", false),
+            model("phi4-mini:latest", true),
+            model("liquid-lfm:latest", true),
+            model("llama3.1:8b", true),
+        ]
+    }
+
+    #[test]
+    fn test_autopick_completion_preferred_order() {
+        let e = local_entry();
+        let picked = select_autopick(lenovo_models(), &e, false, false).unwrap();
+        assert_eq!(picked.id, "lfm2:latest");
+    }
+
+    #[test]
+    fn test_autopick_tool_preferred_order_skips_explicit_only() {
+        // phi4-mini is first tool-capable in tags order and must never
+        // be autopicked; liquid-lfm outranks llama3.1:8b (timed probe
+        // dec 16: tool call 2.4s vs 11.8s).
+        let e = local_entry();
+        let picked = select_autopick(lenovo_models(), &e, true, false).unwrap();
+        assert_eq!(picked.id, "liquid-lfm:latest");
+    }
+
+    #[test]
+    fn test_autopick_never_explicit_only_even_when_alone() {
+        let e = local_entry();
+        let only_phi = vec![model("phi4-mini:latest", true)];
+        assert!(select_autopick(only_phi.clone(), &e, false, false).is_none());
+        assert!(select_autopick(only_phi, &e, true, false).is_none());
+    }
+
+    #[test]
+    fn test_autopick_unlisted_after_listed_stable() {
+        let e = local_entry();
+        let models = vec![
+            model("some-new-model:latest", false),
+            model("llama3.1:8b", true),
+            model("another-unlisted:latest", false),
+        ];
+        // Listed model wins over unlisted regardless of tags order.
+        assert_eq!(
+            select_autopick(models.clone(), &e, false, false)
+                .unwrap()
+                .id,
+            "llama3.1:8b"
+        );
+        // Among unlisted, original order is kept (stable).
+        let unlisted = vec![models[0].clone(), models[2].clone()];
+        assert_eq!(
+            select_autopick(unlisted, &e, false, false).unwrap().id,
+            "some-new-model:latest"
+        );
+    }
+
+    #[test]
+    fn test_autopick_no_tool_capable_returns_none() {
+        // Entry cannot serve a tool request: None -> router skips to
+        // cloud, never a non-tool model.
+        let e = local_entry();
+        let models = vec![model("lfm2:latest", false)];
+        assert!(select_autopick(models, &e, true, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_explicit_only_model_still_routes_when_named() {
+        // Pinned/named model bypasses autopick filters entirely.
+        let mut e = local_entry();
+        e.model = "phi4-mini:latest".to_string();
+        let mut neg = ModelNegotiator::new();
+        let client = Client::new();
+        let (picked, _) = neg
+            .resolve_model_with_pricing(&client, &e, true, false)
+            .await
+            .unwrap();
+        assert_eq!(picked, "phi4-mini:latest");
+    }
 
     #[test]
     fn test_excluded_models_filter() {
@@ -770,6 +890,8 @@ mod tests {
         assert!(is_excluded_non_chat_model("text-embedding-004"));
         assert!(is_excluded_non_chat_model("gemini-3.1-flash-image"));
         assert!(!is_excluded_non_chat_model("gemini-3.8-flash"));
-        assert!(!is_excluded_non_chat_model("meta-llama/llama-3.3-70b-instruct:free"));
+        assert!(!is_excluded_non_chat_model(
+            "meta-llama/llama-3.3-70b-instruct:free"
+        ));
     }
 }

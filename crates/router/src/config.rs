@@ -176,6 +176,34 @@ pub struct PoolEntry {
     /// entry-level `supports_tools` for cloud entries.
     #[serde(default)]
     pub tool_capable_models: Vec<String>,
+    /// Autopick preference order (model id prefixes, first = most
+    /// preferred). Eligible models sort by this order before cost;
+    /// unlisted models rank after every listed one, stable in
+    /// discovery order. Without it, equal-cost local models autopick
+    /// in `/api/tags` order — which put a cpu reasoning model first
+    /// for tool requests (oz, dec 16 2026).
+    #[serde(default)]
+    pub preferred_models: Vec<String>,
+    /// Models never autopicked (model id prefixes): selectable only
+    /// when the caller names the model explicitly (or config pins
+    /// it). For slow reasoning models that must not eat interactive
+    /// requests by accident.
+    #[serde(default)]
+    pub explicit_only_models: Vec<String>,
+    /// Autopick request timeout seconds. Default: 25 for ollama
+    /// (a slow local pick must cascade to cloud, not hold the
+    /// request), 120 for cloud entries.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Explicit-model request timeout seconds (caller named the
+    /// model, or config pinned it). Default 120 — explicit
+    /// phi4-mini reasoning gets its time.
+    #[serde(default)]
+    pub explicit_timeout_secs: Option<u64>,
+    /// Runtime only: this attempt's model was explicitly requested
+    /// or config-pinned, not autopicked. Set by the pool router.
+    #[serde(skip)]
+    pub explicit_model: bool,
     #[serde(default = "default_priority")]
     pub priority: u32,
 }
@@ -199,13 +227,49 @@ impl PoolEntry {
         true
     }
 
+    /// Is `model` excluded from autopick on this entry?
+    pub fn is_explicit_only(&self, model: &str) -> bool {
+        let m = model.to_lowercase();
+        self.explicit_only_models
+            .iter()
+            .any(|p| m.starts_with(&p.to_lowercase()))
+    }
+
+    /// Autopick preference rank: index into `preferred_models`
+    /// (prefix match), or one past the end for unlisted models.
+    pub fn preference_rank(&self, model: &str) -> usize {
+        let m = model.to_lowercase();
+        self.preferred_models
+            .iter()
+            .position(|p| m.starts_with(&p.to_lowercase()))
+            .unwrap_or(self.preferred_models.len())
+    }
+
+    /// Request timeout for this attempt. Explicit-model requests
+    /// default 120s; autopick defaults 25s on ollama entries (slow
+    /// local pick cascades to cloud) and 120s elsewhere.
+    pub fn request_timeout(&self) -> std::time::Duration {
+        let secs = if self.explicit_model {
+            self.explicit_timeout_secs.unwrap_or(120)
+        } else if self.protocol == "ollama" {
+            self.timeout_secs.unwrap_or(25)
+        } else {
+            self.timeout_secs.unwrap_or(120)
+        };
+        std::time::Duration::from_secs(secs)
+    }
+
     /// Resolve `base_url`, substituting `{account_id}` if configured (e.g. Cloudflare Workers AI).
     pub fn resolved_base_url(&self) -> String {
         if self.base_url.contains("{account_id}") {
             let acct = self
                 .account_id
                 .clone()
-                .or_else(|| self.account_id_env.as_ref().and_then(|v| std::env::var(v).ok()))
+                .or_else(|| {
+                    self.account_id_env
+                        .as_ref()
+                        .and_then(|v| std::env::var(v).ok())
+                })
                 .unwrap_or_default();
             return self.base_url.replace("{account_id}", acct.trim());
         }
@@ -271,7 +335,11 @@ impl PoolEntry {
             let acct = self
                 .account_id
                 .clone()
-                .or_else(|| self.account_id_env.as_ref().and_then(|v| std::env::var(v).ok()))
+                .or_else(|| {
+                    self.account_id_env
+                        .as_ref()
+                        .and_then(|v| std::env::var(v).ok())
+                })
                 .unwrap_or_default();
             if acct.trim().is_empty() {
                 return false;
@@ -373,6 +441,11 @@ pub fn generate_sample_config() -> RouterConfig {
                 context_window: 32768,
                 supports_tools: true,
                 tool_capable_models: Vec::new(),
+                preferred_models: Vec::new(),
+                explicit_only_models: Vec::new(),
+                timeout_secs: None,
+                explicit_timeout_secs: None,
+                explicit_model: false,
                 priority: 5,
             },
             PoolEntry {
@@ -391,6 +464,11 @@ pub fn generate_sample_config() -> RouterConfig {
                 context_window: 1_000_000,
                 supports_tools: true,
                 tool_capable_models: Vec::new(),
+                preferred_models: Vec::new(),
+                explicit_only_models: Vec::new(),
+                timeout_secs: None,
+                explicit_timeout_secs: None,
+                explicit_model: false,
                 priority: 10,
             },
             PoolEntry {
@@ -409,6 +487,11 @@ pub fn generate_sample_config() -> RouterConfig {
                 context_window: 131_072,
                 supports_tools: true,
                 tool_capable_models: Vec::new(),
+                preferred_models: Vec::new(),
+                explicit_only_models: Vec::new(),
+                timeout_secs: None,
+                explicit_timeout_secs: None,
+                explicit_model: false,
                 priority: 20,
             },
             PoolEntry {
@@ -427,8 +510,63 @@ pub fn generate_sample_config() -> RouterConfig {
                 context_window: 131_072,
                 supports_tools: true,
                 tool_capable_models: Vec::new(),
+                preferred_models: Vec::new(),
+                explicit_only_models: Vec::new(),
+                timeout_secs: None,
+                explicit_timeout_secs: None,
+                explicit_model: false,
                 priority: 30,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_autopick_config_fields_parse() {
+        let toml_src = r#"
+[[pool]]
+name = "local-ollama"
+protocol = "ollama"
+base_url = "http://flyusa-32.example.ts.net:11434"
+preferred_models = ["lfm2", "liquid-lfm", "llama3.1:8b"]
+explicit_only_models = ["phi4-mini"]
+timeout_secs = 25
+explicit_timeout_secs = 120
+"#;
+        let cfg: RouterConfig = toml::from_str(toml_src).unwrap();
+        let e = &cfg.pool[0];
+        assert_eq!(
+            e.preferred_models,
+            vec!["lfm2", "liquid-lfm", "llama3.1:8b"]
+        );
+        assert_eq!(e.explicit_only_models, vec!["phi4-mini"]);
+        assert_eq!(e.timeout_secs, Some(25));
+        assert_eq!(e.explicit_timeout_secs, Some(120));
+        assert!(e.is_explicit_only("phi4-mini:latest"));
+        assert!(!e.is_explicit_only("lfm2:latest"));
+        assert_eq!(e.preference_rank("lfm2:latest"), 0);
+        assert_eq!(e.preference_rank("liquid-lfm:latest"), 1);
+        assert_eq!(e.preference_rank("llama3.1:8b"), 2);
+        assert!(e.preference_rank("unlisted:latest") > 2);
+    }
+
+    #[test]
+    fn test_request_timeout_defaults() {
+        let mut e = generate_sample_config().pool.remove(0); // ollama
+                                                             // Autopick local: 25s default so a slow pick cascades to cloud.
+        assert_eq!(e.request_timeout(), std::time::Duration::from_secs(25));
+        // Explicit local model: 120s default (phi4-mini reasoning).
+        e.explicit_model = true;
+        assert_eq!(e.request_timeout(), std::time::Duration::from_secs(120));
+        // Configured values win.
+        e.timeout_secs = Some(10);
+        e.explicit_timeout_secs = Some(300);
+        assert_eq!(e.request_timeout(), std::time::Duration::from_secs(300));
+        e.explicit_model = false;
+        assert_eq!(e.request_timeout(), std::time::Duration::from_secs(10));
     }
 }

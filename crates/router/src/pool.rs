@@ -11,7 +11,9 @@ use crate::health::{load_router_state, save_router_state, RouterState};
 use crate::ledger::{estimate_tokens, Ledger, ProviderReportedQuota};
 use crate::negotiator::{ModelNegotiator, ModelPricing, NegotiatedModel, OllamaLiveness};
 use crate::ollama::OllamaRouter;
-use agy_session::models::{CanonicalMessage, CanonicalSession, PlanState, ProviderEvent, SessionSource};
+use agy_session::models::{
+    CanonicalMessage, CanonicalSession, PlanState, ProviderEvent, SessionSource,
+};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use reqwest::Client;
@@ -118,7 +120,12 @@ impl PoolRouter {
             .iter()
             .find(|e| e.protocol == "ollama")
             .map(|e| e.base_url.clone())
-            .or_else(|| self.config.local_classifier.as_ref().map(|c| c.base_url.clone()))?;
+            .or_else(|| {
+                self.config
+                    .local_classifier
+                    .as_ref()
+                    .map(|c| c.base_url.clone())
+            })?;
         Some(self.negotiator.check_ollama_liveness(&ollama_url).await)
     }
 
@@ -439,7 +446,8 @@ impl PoolRouter {
             .map(|m| m.content.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        let est_in_tokens = estimate_tokens(&session.system_prompt) + estimate_tokens(&est_input_text);
+        let est_in_tokens =
+            estimate_tokens(&session.system_prompt) + estimate_tokens(&est_input_text);
 
         loop {
             let mut candidate = match self.select_candidate(
@@ -484,6 +492,14 @@ impl PoolRouter {
                     candidate.model = m_ov.to_string();
                 }
             }
+            // Explicit = caller named this model (first attempt) or
+            // config pins it. Drives the longer explicit timeout and
+            // bypasses autopick filters (explicit-only models are
+            // reachable this way, by design).
+            candidate.explicit_model = (model_override.is_some() && tried_entries.len() == 1) || {
+                let cfg_m = candidate.model.trim();
+                !cfg_m.is_empty() && !cfg_m.eq_ignore_ascii_case("auto")
+            };
             let carried_pricing: ModelPricing = if candidate.model.trim().is_empty()
                 || candidate.model.eq_ignore_ascii_case("auto")
             {
@@ -576,7 +592,8 @@ impl PoolRouter {
                         let _ = save_router_state(&self.state, None);
 
                         if let Some(ref rl) = response.rate_limit {
-                            self.last_rate_limits.insert(candidate.name.clone(), rl.clone());
+                            self.last_rate_limits
+                                .insert(candidate.name.clone(), rl.clone());
                         }
 
                         let in_tokens = response
@@ -590,9 +607,13 @@ impl PoolRouter {
 
                         let served_model = response.served_model.clone();
                         let effective_pricing = match served_model.as_deref() {
-                            Some(srv) if srv != candidate.model => self
-                                .negotiator
-                                .pricing_for_cached_model(&candidate.name, &candidate.protocol, srv),
+                            Some(srv) if srv != candidate.model => {
+                                self.negotiator.pricing_for_cached_model(
+                                    &candidate.name,
+                                    &candidate.protocol,
+                                    srv,
+                                )
+                            }
                             _ => carried_pricing.clone(),
                         };
 
@@ -618,7 +639,11 @@ impl PoolRouter {
                             cost_override,
                             &pricing_source,
                             "success",
-                            if client_name == "cli" { "agent_step" } else { "http_chat" },
+                            if client_name == "cli" {
+                                "agent_step"
+                            } else {
+                                "http_chat"
+                            },
                         );
 
                         session.provider_events.push(ProviderEvent {
@@ -691,7 +716,11 @@ impl PoolRouter {
                                     Some(0.0),
                                     "unknown",
                                     status_str,
-                                    if client_name == "cli" { "agent_step" } else { "http_chat" },
+                                    if client_name == "cli" {
+                                        "agent_step"
+                                    } else {
+                                        "http_chat"
+                                    },
                                 );
 
                                 session.provider_events.push(ProviderEvent {
@@ -723,7 +752,11 @@ impl PoolRouter {
                                     Some(0.0),
                                     "unknown",
                                     "client_error_400",
-                                    if client_name == "cli" { "agent_step" } else { "http_chat" },
+                                    if client_name == "cli" {
+                                        "agent_step"
+                                    } else {
+                                        "http_chat"
+                                    },
                                 );
                                 if requires_image {
                                     // A provider rejecting an image part
@@ -760,7 +793,8 @@ impl PoolRouter {
             } else {
                 "All keys exhausted or rate limited"
             };
-            self.state.record_failure(&candidate.name, None, fail_detail, cd, now);
+            self.state
+                .record_failure(&candidate.name, None, fail_detail, cd, now);
             let _ = save_router_state(&self.state, None);
             self.ledger.trigger_cooldown(
                 &candidate.name,
@@ -831,7 +865,10 @@ mod tests {
         assert!(entry_tier(&local, true, Some(true)) < entry_tier(&cloud, true, Some(true)));
         // local-first + down/unknown: no boost, priority decides among
         // available (down ollama is filtered before ranking).
-        assert_eq!(entry_tier(&local, true, Some(false)), entry_tier(&cloud, true, Some(false)));
+        assert_eq!(
+            entry_tier(&local, true, Some(false)),
+            entry_tier(&cloud, true, Some(false))
+        );
         assert_eq!(entry_tier(&local, true, None), 1);
         // cloud-first override: local is fallback after all cloud.
         assert!(entry_tier(&local, false, Some(true)) > entry_tier(&cloud, false, Some(true)));
@@ -841,7 +878,9 @@ mod tests {
     fn test_resolve_local_first_precedence() {
         let mut cfg = generate_sample_config();
         assert!(resolve_local_first(&cfg, "casu-deck", None)); // global default
-        cfg.routing.caller_local_first.insert("tcpbot".into(), false);
+        cfg.routing
+            .caller_local_first
+            .insert("tcpbot".into(), false);
         assert!(!resolve_local_first(&cfg, "tcpbot", None)); // per-caller
         assert!(resolve_local_first(&cfg, "tcpbot", Some(true))); // header wins
         cfg.routing.ollama_first = false;
