@@ -28,6 +28,31 @@ seeded family table for ollama entries, entry `supports_tools` for
 cloud. unknown local models are never assumed tool-capable; a local
 entry with no tool-capable model negotiated is skipped to cloud.
 
+## local autopick order + timeout (dec 16 2026, oz tap 17:16 cst)
+
+local autopick is ranked, not `/api/tags` order. pool entry fields:
+
+- `preferred_models = [...]` — autopick preference order (id
+  prefixes). eligible models sort by rank before cost; unlisted
+  rank after listed, stable. live order: `lfm2` (plain completion,
+  0.9s warm), `liquid-lfm`, `llama3.1:8b` — tool order by timed
+  probe dec 16: liquid-lfm tool call 2.4s vs llama3.1:8b 11.8s
+  (generation ~12.5 vs ~4 tok/s). tool requests filter to
+  tool-capable first, so lfm2 never serves tools.
+- `explicit_only_models = ["phi4-mini"]` — never autopicked
+  (completion or tool); reachable only when the caller names the
+  model or config pins it. cpu reasoning model, >120s completions.
+- `timeout_secs` — autopick request timeout, default 25 on
+  ollama entries. total deadline across `/api/chat` +
+  `/api/generate` fallback; timeout is a failover error, pool
+  cascades to cloud at 25s instead of 120s. no generate retry
+  after a timeout.
+- `explicit_timeout_secs` — explicit-model timeout, default 120.
+  naming phi4-mini deliberately gets reasoning time.
+
+no tool-capable model on an entry = entry skipped for tool
+requests (never a non-tool model).
+
 ## local leg
 
 local-ollama is oz's laptop ollama over tailscale (magicdns name,
@@ -51,6 +76,10 @@ model = ""
 context_window = 32768
 supports_tools = true
 # tool_capable_models = ["llama3.1", "qwen2.5"]  # optional override
+preferred_models = ["lfm2", "liquid-lfm", "llama3.1:8b"]
+explicit_only_models = ["phi4-mini"]
+timeout_secs = 25
+explicit_timeout_secs = 120
 priority = 5
 
 [local_classifier]
