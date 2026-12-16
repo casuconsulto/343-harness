@@ -74,8 +74,59 @@ pub struct RoutingConfig {
     #[serde(default = "default_keep_recent_messages")]
     pub keep_recent_messages: usize,
     /// When true, probe local/Tailscale Ollama first (with liveness cache) before cloud cascade.
+    /// Local-first is the default for every caller class (oz, dec 16 2026);
+    /// per-caller and per-request overrides below can flip it.
     #[serde(default = "default_true")]
     pub ollama_first: bool,
+    /// Per-caller local-first override, keyed by `x-harness-client` name:
+    /// `[routing.caller_local_first] casu-deck = true`. Wins over
+    /// `ollama_first`; the `x-harness-routing` request header wins over both.
+    #[serde(default)]
+    pub caller_local_first: HashMap<String, bool>,
+    /// Local model pinned for decision-class requests (classifier-style
+    /// prompting against a chosen local model; no separate decision
+    /// service). Empty = negotiate from ollama `/api/tags` as usual.
+    #[serde(default)]
+    pub decision_model: String,
+}
+
+/// Caller class: what shape of work a request is. Declared per request
+/// (`x-harness-class` header or `harness_class` body field), default
+/// `chat`. Routing is local-first within the class:
+/// - `decision`: classifier/decision prompting; prefers the configured
+///   local decision model, falls back to cloud when local is down.
+/// - `chat`: ordinary completion; local-first unless overridden.
+/// - `tool`: needs tool calls; only tool-capable models are eligible
+///   (local if a tool-capable local model is up, else cloud).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CallerClass {
+    Decision,
+    #[default]
+    Chat,
+    Tool,
+}
+
+impl CallerClass {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "decision" | "classify" | "classifier" => Some(Self::Decision),
+            "chat" => Some(Self::Chat),
+            "tool" | "tools" | "tool_call" | "tool_calls" => Some(Self::Tool),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Decision => "decision",
+            Self::Chat => "chat",
+            Self::Tool => "tool",
+        }
+    }
+    /// Tool-class requests require tool-capable models even when the
+    /// caller sent no tool definitions yet.
+    pub fn requires_tools(&self) -> bool {
+        matches!(self, Self::Tool)
+    }
 }
 
 fn default_cooldown_secs() -> u64 {
@@ -99,6 +150,8 @@ impl Default for RoutingConfig {
             compact_threshold_ratio: default_compact_threshold_ratio(),
             keep_recent_messages: default_keep_recent_messages(),
             ollama_first: true,
+            caller_local_first: HashMap::new(),
+            decision_model: String::new(),
         }
     }
 }
@@ -162,11 +215,35 @@ pub struct PoolEntry {
     pub context_window: usize,
     #[serde(default = "default_true")]
     pub supports_tools: bool,
+    /// Per-model tool-call capability override for this entry (model id
+    /// prefixes). Non-empty = exactly these models are tool-capable on
+    /// this entry. Empty = seeded capability table for ollama entries,
+    /// entry-level `supports_tools` for cloud entries.
+    #[serde(default)]
+    pub tool_capable_models: Vec<String>,
     #[serde(default = "default_priority")]
     pub priority: u32,
 }
 
 impl PoolEntry {
+    /// Is `model` on this entry known tool-call capable?
+    pub fn model_supports_tools(&self, model: &str) -> bool {
+        if !self.supports_tools {
+            return false;
+        }
+        if !self.tool_capable_models.is_empty() {
+            let m = model.to_lowercase();
+            return self
+                .tool_capable_models
+                .iter()
+                .any(|p| m.starts_with(&p.to_lowercase()));
+        }
+        if self.protocol == "ollama" {
+            return crate::capabilities::supports_tool_calls(model);
+        }
+        true
+    }
+
     /// Resolve `base_url`, substituting `{account_id}` if configured (e.g. Cloudflare Workers AI).
     pub fn resolved_base_url(&self) -> String {
         if self.base_url.contains("{account_id}") {
@@ -340,6 +417,7 @@ pub fn generate_sample_config() -> RouterConfig {
                 model: String::new(),
                 context_window: 32768,
                 supports_tools: true,
+                tool_capable_models: Vec::new(),
                 priority: 5,
             },
             PoolEntry {
@@ -357,6 +435,7 @@ pub fn generate_sample_config() -> RouterConfig {
                 model: String::new(),
                 context_window: 1_000_000,
                 supports_tools: true,
+                tool_capable_models: Vec::new(),
                 priority: 10,
             },
             PoolEntry {
@@ -374,6 +453,7 @@ pub fn generate_sample_config() -> RouterConfig {
                 model: String::new(),
                 context_window: 131_072,
                 supports_tools: true,
+                tool_capable_models: Vec::new(),
                 priority: 20,
             },
             PoolEntry {
@@ -391,6 +471,7 @@ pub fn generate_sample_config() -> RouterConfig {
                 model: String::new(),
                 context_window: 131_072,
                 supports_tools: true,
+                tool_capable_models: Vec::new(),
                 priority: 30,
             },
         ],

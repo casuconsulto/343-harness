@@ -27,6 +27,9 @@ pub enum Modality {
 pub struct ModelCapabilities {
     pub image: bool,
     pub audio: bool,
+    /// Known to emit tool calls (ollama `/api/show` capability, seeded
+    /// family table). Unknown local models are never assumed tool-capable.
+    pub tool_calls: bool,
 }
 
 /// Capabilities for a model id, from the seeded family table. Unknown
@@ -35,6 +38,7 @@ pub fn capabilities_for_model(model_id: &str) -> ModelCapabilities {
     ModelCapabilities {
         image: supports_image(model_id),
         audio: false,
+        tool_calls: supports_tool_calls(model_id),
     }
 }
 
@@ -95,6 +99,36 @@ pub fn supports_image(model_id: &str) -> bool {
         || bare.contains("molmo")
         || bare.contains("idefics")
         || bare.contains("grok-4")
+}
+
+/// Is this model id known tool-call capable? Seeded families with
+/// native tool support in ollama / openai-compatible serving. Unknown
+/// models return false: a tool-class request must never land on a
+/// model that will silently ignore the tools. Pool config
+/// `tool_capable_models` overrides this table per entry.
+pub fn supports_tool_calls(model_id: &str) -> bool {
+    let lower = model_id.to_lowercase();
+    let bare = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    let bare = bare.split(':').next().unwrap_or(bare);
+    bare.starts_with("llama3.1")
+        || bare.starts_with("llama3.2")
+        || bare.starts_with("llama3.3")
+        || bare.starts_with("llama4")
+        || bare.starts_with("llama-3.1")
+        || bare.starts_with("llama-3.2")
+        || bare.starts_with("llama-3.3")
+        || bare.starts_with("llama-4")
+        || bare.starts_with("qwen2.5")
+        || bare.starts_with("qwen3")
+        || bare.starts_with("qwen-2.5")
+        || bare.starts_with("mistral")
+        || bare.starts_with("mixtral")
+        || bare.starts_with("command-r")
+        || bare.starts_with("hermes")
+        || bare.starts_with("firefunction")
+        || bare.starts_with("gpt-")
+        || bare.starts_with("claude")
+        || bare.contains("gemini")
 }
 
 /// Protocols whose adapter actually emits image parts today. A model
@@ -186,6 +220,17 @@ mod tests {
         text_only.parts = Vec::new();
         assert!(!messages_require_image(&[text_only]));
         assert!(!messages_require_image(&[]));
+    }
+
+    #[test]
+    fn test_supports_tool_calls() {
+        assert!(supports_tool_calls("llama3.1:8b"));
+        assert!(supports_tool_calls("qwen2.5-coder:7b"));
+        assert!(supports_tool_calls("qwen3:8b"));
+        assert!(supports_tool_calls("mistral:7b"));
+        assert!(!supports_tool_calls("llama2:7b"));
+        assert!(!supports_tool_calls("phi3:mini"));
+        assert!(!supports_tool_calls("some-brand-new-model-9"));
     }
 
     #[test]

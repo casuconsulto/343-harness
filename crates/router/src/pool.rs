@@ -5,7 +5,7 @@ use crate::adapters::openai::OpenAIAdapter;
 use crate::adapters::{CompletionResponse, ProviderAdapter, RateLimitSnapshot, ToolDefinition};
 use crate::capabilities::{messages_require_image, protocol_sends_images, supports_image};
 use crate::compactor::compact_session_if_needed;
-use crate::config::{PoolEntry, RouterConfig};
+use crate::config::{CallerClass, PoolEntry, RouterConfig};
 use crate::error::ErrorAction;
 use crate::health::{load_router_state, save_router_state, RouterState};
 use crate::ledger::{estimate_tokens, Ledger, ProviderReportedQuota};
@@ -49,6 +49,35 @@ pub struct PoolRouter {
     ollama_adapter: Arc<OllamaAdapter>,
     pub ollama: Option<OllamaRouter>,
     pub pinned_entry: Option<String>,
+}
+
+/// Local-first resolution: per-request override > per-caller config >
+/// global `ollama_first` (default true, oz dec 16 2026).
+pub fn resolve_local_first(
+    config: &RouterConfig,
+    client_name: &str,
+    request_override: Option<bool>,
+) -> bool {
+    request_override
+        .or_else(|| config.routing.caller_local_first.get(client_name).copied())
+        .unwrap_or(config.routing.ollama_first)
+}
+
+/// Sort tier for an entry under local-first routing: local+up leads
+/// when local-first, local is fallback-only when cloud-first, cloud
+/// sits in the middle tier either way. Priority breaks ties.
+pub fn entry_tier(entry: &PoolEntry, local_first: bool, ollama_up: Option<bool>) -> u32 {
+    if entry.protocol == "ollama" {
+        if local_first && ollama_up == Some(true) {
+            0
+        } else if local_first {
+            1
+        } else {
+            2
+        }
+    } else {
+        1
+    }
 }
 
 impl PoolRouter {
@@ -161,6 +190,13 @@ impl PoolRouter {
             .collect()
     }
 
+    /// Resolve local-first for a caller: per-request override >
+    /// per-caller config > global `ollama_first` (default true).
+    pub fn resolve_local_first(&self, client_name: &str, request_override: Option<bool>) -> bool {
+        resolve_local_first(&self.config, client_name, request_override)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn select_candidate(
         &self,
         force_entry: Option<&str>,
@@ -168,7 +204,10 @@ impl PoolRouter {
         requires_image: bool,
         tried: &HashSet<String>,
         ollama_up: Option<bool>,
+        class: CallerClass,
+        local_first: bool,
     ) -> Result<&PoolEntry> {
+        let requires_tools = requires_tools || class.requires_tools();
         let now = Utc::now().timestamp() as u64;
 
         if let Some(target) = force_entry.or(self.pinned_entry.as_deref()) {
@@ -191,8 +230,21 @@ impl PoolRouter {
                 if tried.contains(&entry.name) {
                     return false;
                 }
-                if requires_tools && !entry.supports_tools {
-                    return false;
+                if requires_tools {
+                    if !entry.supports_tools {
+                        return false;
+                    }
+                    // A pinned model must itself be tool-capable; an
+                    // auto entry is filtered again at negotiation
+                    // (per-model supports_tools), and skipped there if
+                    // no tool-capable model exists on it.
+                    let pinned = entry.model.trim();
+                    if !pinned.is_empty()
+                        && !pinned.eq_ignore_ascii_case("auto")
+                        && !entry.model_supports_tools(pinned)
+                    {
+                        return false;
+                    }
                 }
                 if requires_image {
                     // The adapter must emit image parts at all, and a
@@ -234,19 +286,11 @@ impl PoolRouter {
             ));
         }
 
-        // Sort: if ollama_first and Ollama is confirmed up, prioritize Ollama entries first;
-        // otherwise sort strictly by configured priority ascending.
-        available.sort_by_key(|e| {
-            let ollama_boost = if self.config.routing.ollama_first
-                && ollama_up == Some(true)
-                && e.protocol == "ollama"
-            {
-                0u32
-            } else {
-                1u32
-            };
-            (ollama_boost, e.priority)
-        });
+        // Local-first within the caller class (oz, dec 16 2026): when
+        // local-first resolves true and ollama is confirmed up, ollama
+        // entries lead; when overridden cloud-first, ollama entries are
+        // fallback only (after every cloud entry). Otherwise priority.
+        available.sort_by_key(|e| (entry_tier(e, local_first, ollama_up), e.priority));
 
         Ok(available[0])
     }
@@ -259,7 +303,7 @@ impl PoolRouter {
         force_entry: Option<&str>,
     ) -> Result<(CompletionResponse, String)> {
         let routed = self
-            .complete_with_meta(session, tools, force_entry, None, "cli", "local")
+            .complete_with_meta(session, tools, force_entry, None, "cli", "local", CallerClass::Chat, None)
             .await?;
         Ok((routed.response, routed.provider_entry))
     }
@@ -274,6 +318,8 @@ impl PoolRouter {
         tools: &[ToolDefinition],
         client_name: &str,
         user_name: &str,
+        class: CallerClass,
+        local_first_override: Option<bool>,
     ) -> Result<RoutedCompletion> {
         // Computed before `messages` moves into the session below.
         let requires_image = messages_require_image(&messages);
@@ -327,6 +373,8 @@ impl PoolRouter {
             model_override.as_deref(),
             client_name,
             user_name,
+            class,
+            local_first_override,
         )
         .await
     }
@@ -340,7 +388,10 @@ impl PoolRouter {
         model_override: Option<&str>,
         client_name: &str,
         user_name: &str,
+        class: CallerClass,
+        local_first_override: Option<bool>,
     ) -> Result<RoutedCompletion> {
+        let local_first = self.resolve_local_first(client_name, local_first_override);
         let mut tried_entries = HashSet::new();
         let mut force_entry = force_entry;
         let mut model_override = model_override;
@@ -406,6 +457,8 @@ impl PoolRouter {
                 requires_image,
                 &tried_entries,
                 ollama_up,
+                class,
+                local_first,
             ) {
                 Ok(c) => c.clone(),
                 Err(e) => {
@@ -417,6 +470,20 @@ impl PoolRouter {
             };
 
             tried_entries.insert(candidate.name.clone());
+
+            // Decision class on a local entry: pin the configured
+            // decision model (classifier-style prompting, no separate
+            // decision service) unless the caller named a model.
+            let decision_pin: Option<String> = if class == CallerClass::Decision
+                && candidate.protocol == "ollama"
+                && model_override.is_none()
+                && !self.config.routing.decision_model.trim().is_empty()
+            {
+                Some(self.config.routing.decision_model.trim().to_string())
+            } else {
+                None
+            };
+            let model_override = decision_pin.as_deref().or(model_override);
 
             // 1. Resolve model dynamically if not explicitly pinned, carrying negotiated pricing through
             let requested_model_opt: Option<String> = model_override
@@ -445,7 +512,7 @@ impl PoolRouter {
                     .resolve_model_with_pricing(
                         &self.client,
                         &candidate,
-                        !tools.is_empty(),
+                        !tools.is_empty() || class.requires_tools(),
                         requires_image,
                     )
                     .await
@@ -766,6 +833,58 @@ pub fn parse_openrouter_key_quota(json: &Value) -> Option<ProviderReportedQuota>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::generate_sample_config;
+
+    fn entry(name: &str, protocol: &str, priority: u32) -> PoolEntry {
+        let mut e = generate_sample_config().pool.remove(0);
+        e.name = name.to_string();
+        e.protocol = protocol.to_string();
+        e.priority = priority;
+        e
+    }
+
+    #[test]
+    fn test_routing_matrix_tiers() {
+        let local = entry("local-ollama", "ollama", 5);
+        let cloud = entry("gemini", "gemini", 10);
+        // local-first + up: local leads every class.
+        assert!(entry_tier(&local, true, Some(true)) < entry_tier(&cloud, true, Some(true)));
+        // local-first + down/unknown: no boost, priority decides among
+        // available (down ollama is filtered before ranking).
+        assert_eq!(entry_tier(&local, true, Some(false)), entry_tier(&cloud, true, Some(false)));
+        assert_eq!(entry_tier(&local, true, None), 1);
+        // cloud-first override: local is fallback after all cloud.
+        assert!(entry_tier(&local, false, Some(true)) > entry_tier(&cloud, false, Some(true)));
+    }
+
+    #[test]
+    fn test_resolve_local_first_precedence() {
+        let mut cfg = generate_sample_config();
+        assert!(resolve_local_first(&cfg, "casu-deck", None)); // global default
+        cfg.routing.caller_local_first.insert("tcpbot".into(), false);
+        assert!(!resolve_local_first(&cfg, "tcpbot", None)); // per-caller
+        assert!(resolve_local_first(&cfg, "tcpbot", Some(true))); // header wins
+        cfg.routing.ollama_first = false;
+        assert!(!resolve_local_first(&cfg, "casu-deck", None));
+        assert!(resolve_local_first(&cfg, "casu-deck", Some(true)));
+    }
+
+    #[test]
+    fn test_caller_class_and_tool_capability() {
+        assert_eq!(CallerClass::parse("decision"), Some(CallerClass::Decision));
+        assert_eq!(CallerClass::parse("TOOL"), Some(CallerClass::Tool));
+        assert_eq!(CallerClass::parse("bogus"), None);
+        assert!(CallerClass::Tool.requires_tools());
+        assert!(!CallerClass::Decision.requires_tools());
+        let mut local = entry("local-ollama", "ollama", 5);
+        assert!(local.model_supports_tools("llama3.1:8b"));
+        assert!(!local.model_supports_tools("phi3:mini"));
+        local.tool_capable_models = vec!["phi3".into()];
+        assert!(local.model_supports_tools("phi3:mini")); // config override
+        assert!(!local.model_supports_tools("llama3.1:8b")); // exact set
+        let cloud = entry("gemini", "gemini", 10);
+        assert!(cloud.model_supports_tools("anything"));
+    }
 
     #[test]
     fn test_parse_openrouter_key_quota() {

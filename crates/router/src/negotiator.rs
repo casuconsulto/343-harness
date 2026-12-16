@@ -460,6 +460,9 @@ impl ModelNegotiator {
             .into_iter()
             .map(|id| {
                 let vision = supports_image(&id);
+                // Per-model tool capability: entry config override or
+                // seeded family table, never entry-blanket true.
+                let tools = entry.model_supports_tools(&id);
                 NegotiatedModel {
                     id,
                     provider: entry.name.clone(),
@@ -467,7 +470,7 @@ impl ModelNegotiator {
                     input_cost_per_m: Some(0.0),
                     output_cost_per_m: Some(0.0),
                     context_length: Some(entry.context_window),
-                    supports_tools: entry.supports_tools,
+                    supports_tools: tools,
                     supports_vision: vision,
                     pricing_source: "local_free".to_string(),
                 }
