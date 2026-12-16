@@ -83,50 +83,6 @@ pub struct RoutingConfig {
     /// `ollama_first`; the `x-harness-routing` request header wins over both.
     #[serde(default)]
     pub caller_local_first: HashMap<String, bool>,
-    /// Local model pinned for decision-class requests (classifier-style
-    /// prompting against a chosen local model; no separate decision
-    /// service). Empty = negotiate from ollama `/api/tags` as usual.
-    #[serde(default)]
-    pub decision_model: String,
-}
-
-/// Caller class: what shape of work a request is. Declared per request
-/// (`x-harness-class` header or `harness_class` body field), default
-/// `chat`. Routing is local-first within the class:
-/// - `decision`: classifier/decision prompting; prefers the configured
-///   local decision model, falls back to cloud when local is down.
-/// - `chat`: ordinary completion; local-first unless overridden.
-/// - `tool`: needs tool calls; only tool-capable models are eligible
-///   (local if a tool-capable local model is up, else cloud).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CallerClass {
-    Decision,
-    #[default]
-    Chat,
-    Tool,
-}
-
-impl CallerClass {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "decision" | "classify" | "classifier" => Some(Self::Decision),
-            "chat" => Some(Self::Chat),
-            "tool" | "tools" | "tool_call" | "tool_calls" => Some(Self::Tool),
-            _ => None,
-        }
-    }
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Decision => "decision",
-            Self::Chat => "chat",
-            Self::Tool => "tool",
-        }
-    }
-    /// Tool-class requests require tool-capable models even when the
-    /// caller sent no tool definitions yet.
-    pub fn requires_tools(&self) -> bool {
-        matches!(self, Self::Tool)
-    }
 }
 
 fn default_cooldown_secs() -> u64 {
@@ -151,7 +107,6 @@ impl Default for RoutingConfig {
             keep_recent_messages: default_keep_recent_messages(),
             ollama_first: true,
             caller_local_first: HashMap::new(),
-            decision_model: String::new(),
         }
     }
 }

@@ -5,7 +5,7 @@ use crate::adapters::openai::OpenAIAdapter;
 use crate::adapters::{CompletionResponse, ProviderAdapter, RateLimitSnapshot, ToolDefinition};
 use crate::capabilities::{messages_require_image, protocol_sends_images, supports_image};
 use crate::compactor::compact_session_if_needed;
-use crate::config::{CallerClass, PoolEntry, RouterConfig};
+use crate::config::{PoolEntry, RouterConfig};
 use crate::error::ErrorAction;
 use crate::health::{load_router_state, save_router_state, RouterState};
 use crate::ledger::{estimate_tokens, Ledger, ProviderReportedQuota};
@@ -204,10 +204,8 @@ impl PoolRouter {
         requires_image: bool,
         tried: &HashSet<String>,
         ollama_up: Option<bool>,
-        class: CallerClass,
         local_first: bool,
     ) -> Result<&PoolEntry> {
-        let requires_tools = requires_tools || class.requires_tools();
         let now = Utc::now().timestamp() as u64;
 
         if let Some(target) = force_entry.or(self.pinned_entry.as_deref()) {
@@ -303,7 +301,7 @@ impl PoolRouter {
         force_entry: Option<&str>,
     ) -> Result<(CompletionResponse, String)> {
         let routed = self
-            .complete_with_meta(session, tools, force_entry, None, "cli", "local", CallerClass::Chat, None)
+            .complete_with_meta(session, tools, force_entry, None, "cli", "local", None)
             .await?;
         Ok((routed.response, routed.provider_entry))
     }
@@ -318,7 +316,6 @@ impl PoolRouter {
         tools: &[ToolDefinition],
         client_name: &str,
         user_name: &str,
-        class: CallerClass,
         local_first_override: Option<bool>,
     ) -> Result<RoutedCompletion> {
         // Computed before `messages` moves into the session below.
@@ -373,7 +370,6 @@ impl PoolRouter {
             model_override.as_deref(),
             client_name,
             user_name,
-            class,
             local_first_override,
         )
         .await
@@ -388,7 +384,6 @@ impl PoolRouter {
         model_override: Option<&str>,
         client_name: &str,
         user_name: &str,
-        class: CallerClass,
         local_first_override: Option<bool>,
     ) -> Result<RoutedCompletion> {
         let local_first = self.resolve_local_first(client_name, local_first_override);
@@ -457,7 +452,6 @@ impl PoolRouter {
                 requires_image,
                 &tried_entries,
                 ollama_up,
-                class,
                 local_first,
             ) {
                 Ok(c) => c.clone(),
@@ -470,20 +464,6 @@ impl PoolRouter {
             };
 
             tried_entries.insert(candidate.name.clone());
-
-            // Decision class on a local entry: pin the configured
-            // decision model (classifier-style prompting, no separate
-            // decision service) unless the caller named a model.
-            let decision_pin: Option<String> = if class == CallerClass::Decision
-                && candidate.protocol == "ollama"
-                && model_override.is_none()
-                && !self.config.routing.decision_model.trim().is_empty()
-            {
-                Some(self.config.routing.decision_model.trim().to_string())
-            } else {
-                None
-            };
-            let model_override = decision_pin.as_deref().or(model_override);
 
             // 1. Resolve model dynamically if not explicitly pinned, carrying negotiated pricing through
             let requested_model_opt: Option<String> = model_override
@@ -512,7 +492,7 @@ impl PoolRouter {
                     .resolve_model_with_pricing(
                         &self.client,
                         &candidate,
-                        !tools.is_empty() || class.requires_tools(),
+                        !tools.is_empty(),
                         requires_image,
                     )
                     .await
@@ -870,12 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn test_caller_class_and_tool_capability() {
-        assert_eq!(CallerClass::parse("decision"), Some(CallerClass::Decision));
-        assert_eq!(CallerClass::parse("TOOL"), Some(CallerClass::Tool));
-        assert_eq!(CallerClass::parse("bogus"), None);
-        assert!(CallerClass::Tool.requires_tools());
-        assert!(!CallerClass::Decision.requires_tools());
+    fn test_tool_capability() {
         let mut local = entry("local-ollama", "ollama", 5);
         assert!(local.model_supports_tools("llama3.1:8b"));
         assert!(!local.model_supports_tools("phi3:mini"));

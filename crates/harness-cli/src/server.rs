@@ -17,7 +17,6 @@ use axum::{
 use chrono::Utc;
 use router::adapters::ToolDefinition;
 use router::ledger::UsagePeriod;
-use router::config::CallerClass;
 use router::pool::PoolRouter;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -77,10 +76,6 @@ struct ChatCompletionRequest {
     /// `x-harness-user` header is absent (see `resolve_caller_identity`).
     #[serde(default)]
     user: Option<String>,
-    /// Caller class fallback when `x-harness-class` header is absent:
-    /// "decision" | "chat" | "tool" (see `resolve_caller_class`).
-    #[serde(default)]
-    harness_class: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -267,34 +262,24 @@ fn normalize_identity(raw: Option<&str>, default: &str) -> String {
     trimmed.chars().take(MAX_IDENTITY_CHARS).collect()
 }
 
-/// Caller class + local-first override, resolved in exactly one place
-/// (`handle_chat_completions`). Contract for callers (casu-deck etc):
-/// - `x-harness-class: decision|chat|tool` header, or `harness_class`
-///   body field; header wins; absent/invalid = `chat`. casu-deck
-///   prompt dispatch defaults to `decision`.
-/// - `x-harness-routing: local-first|cloud-first` header overrides
-///   per-caller config and global `ollama_first` for this request.
-/// Accounting identity stays `x-harness-client`/`x-harness-user`;
-/// local-model ledger rows are zero-cost with that caller label.
-fn resolve_caller_class(
-    headers: &HeaderMap,
-    body_class: Option<&str>,
-) -> (CallerClass, Option<bool>) {
-    let class = headers
-        .get("x-harness-class")
-        .and_then(|v| v.to_str().ok())
-        .and_then(CallerClass::parse)
-        .or_else(|| body_class.and_then(CallerClass::parse))
-        .unwrap_or_default();
-    let local_first_override = headers
+/// Local-first override, resolved in exactly one place
+/// (`handle_chat_completions`). Contract: `x-harness-routing:
+/// local-first|cloud-first` header overrides per-caller config and
+/// global `ollama_first` for this request. Harness autopick is the
+/// mechanism; caller classes (decision/chat/tool) are parked
+/// (oz, dec 16 2026) — casu-deck auto-picks cloud or lets harness
+/// autopick. Accounting identity stays `x-harness-client`/
+/// `x-harness-user`; local-model ledger rows are zero-cost with
+/// that caller label.
+fn resolve_routing_override(headers: &HeaderMap) -> Option<bool> {
+    headers
         .get("x-harness-routing")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
             "local-first" | "local_first" | "local" => Some(true),
             "cloud-first" | "cloud_first" | "cloud" => Some(false),
             _ => None,
-        });
-    (class, local_first_override)
+        })
 }
 
 /// Caller identity, resolved in exactly one place (`handle_chat_completions`).
@@ -894,8 +879,7 @@ async fn handle_chat_completions(
     // Caller identity, resolved in exactly one place (see
     // `resolve_caller_identity`): header > body `user` > "anonymous".
     let (client_name, user_name) = resolve_caller_identity(&headers, req.user.as_deref());
-    let (caller_class, local_first_override) =
-        resolve_caller_class(&headers, req.harness_class.as_deref());
+    let local_first_override = resolve_routing_override(&headers);
 
     let mut system_parts = Vec::new();
     let mut canonical_msgs = Vec::new();
@@ -978,7 +962,6 @@ async fn handle_chat_completions(
             &tools,
             &client_name,
             &user_name,
-            caller_class,
             local_first_override,
         )
         .await

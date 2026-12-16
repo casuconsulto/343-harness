@@ -1,10 +1,11 @@
-# caller-class routing contract (dec 16 2026)
+# local-first routing contract (dec 16 2026)
 
 oz decisions dec 16 2026: local-first routing unless otherwise
-configured; casu-deck may use local models as a decision/classifier
-model rather than a full llm, unless the local model can tool-call.
-the decision model is just 343-harness routing to a chosen local
-model — no separate decision-model component or service.
+configured. decision model parked for down the line (16:32 cst):
+casu-deck auto-picks a cloud model, or calls 343-harness and lets
+harness autopick as it already does. no caller-class axis
+(decision/chat/tool) is built; when unparked, decision class =
+harness routing to a chosen local model, no separate component.
 
 ## request contract
 
@@ -14,26 +15,18 @@ model — no separate decision-model component or service.
   (e.g. `casu-deck`, `tcpbot`). local-model ledger rows are
   zero-cost with this label.
 - `x-harness-user: <user>` — accounting user label.
-- `x-harness-class: decision|chat|tool` — caller class. body field
-  `harness_class` is the fallback; header wins; absent/invalid =
-  `chat`. casu-deck prompt dispatch defaults to `decision`.
 - `x-harness-routing: local-first|cloud-first` — per-request
   override. precedence: header > `[routing.caller_local_first]`
   per-caller config > global `ollama_first` (default true).
+  cloud-first demotes local to fallback-only.
 
-## class semantics
+## tool guard
 
-- `decision`: classifier-style prompting. local-first; on a local
-  entry the configured `[routing] decision_model` is pinned unless
-  the caller named a model. local down = cloud fallback.
-- `chat`: ordinary completion, local-first unless overridden.
-  cloud-first override demotes local to fallback-only.
-- `tool`: requires tool calls. only tool-capable models eligible:
-  per-model capability from pool `tool_capable_models` override, else
-  seeded family table for ollama entries, entry `supports_tools` for
-  cloud. local serves only if a tool-capable local model is up and
-  negotiates; otherwise cloud. unknown local models are never
-  assumed tool-capable.
+requests carrying tools only land on tool-capable models:
+per-model capability from pool `tool_capable_models` override, else
+seeded family table for ollama entries, entry `supports_tools` for
+cloud. unknown local models are never assumed tool-capable; a local
+entry with no tool-capable model negotiated is skipped to cloud.
 
 ## local leg
 
@@ -47,7 +40,6 @@ providers.toml (box config, gitignored):
 ```toml
 [routing]
 ollama_first = true
-decision_model = "<local model id>"   # optional
 [routing.caller_local_first]
 # tcpbot = false   # example per-caller cloud-first
 
