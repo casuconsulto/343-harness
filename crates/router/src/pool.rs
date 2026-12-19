@@ -575,6 +575,7 @@ impl PoolRouter {
                     candidate.name, candidate.protocol, candidate.model, key_alias
                 );
 
+                let call_started = Instant::now();
                 let res = adapter
                     .complete(
                         &self.client,
@@ -584,6 +585,19 @@ impl PoolRouter {
                         tools,
                     )
                     .await;
+                let call_dur_ms = call_started.elapsed().as_millis() as i64;
+                match &res {
+                    Ok(r) => info!(
+                        "[provider] entry={} protocol={} model={} key={} outcome=ok dur_ms={} in_tokens={:?} out_tokens={:?}",
+                        candidate.name, candidate.protocol, candidate.model, key_alias,
+                        call_dur_ms, r.input_tokens, r.output_tokens
+                    ),
+                    Err(e) => warn!(
+                        "[provider] entry={} protocol={} model={} key={} outcome=error dur_ms={} error={}",
+                        candidate.name, candidate.protocol, candidate.model, key_alias,
+                        call_dur_ms, e
+                    ),
+                }
 
                 match res {
                     Ok(response) => {
@@ -644,6 +658,8 @@ impl PoolRouter {
                             } else {
                                 "http_chat"
                             },
+                            Some(call_dur_ms),
+                            None,
                         );
 
                         session.provider_events.push(ProviderEvent {
@@ -721,6 +737,8 @@ impl PoolRouter {
                                     } else {
                                         "http_chat"
                                     },
+                                    Some(call_dur_ms),
+                                    Some(&detail),
                                 );
 
                                 session.provider_events.push(ProviderEvent {
@@ -757,6 +775,8 @@ impl PoolRouter {
                                     } else {
                                         "http_chat"
                                     },
+                                    Some(call_dur_ms),
+                                    Some(&detail),
                                 );
                                 if requires_image {
                                     // A provider rejecting an image part

@@ -199,12 +199,29 @@ impl ModelNegotiator {
             }
         }
 
+        let fetch_started = Instant::now();
         let models = match entry.protocol.as_str() {
             "ollama" => self.fetch_ollama_models(entry).await,
             "gemini" => fetch_gemini_models_standalone(client, entry).await,
             "anthropic" => Vec::new(),
             _ => fetch_openai_models_standalone(client, entry).await,
         };
+        if models.is_empty() {
+            warn!(
+                "[negotiate] entry={} protocol={} models=0 dur_ms={} (fetch failed or empty; not cached)",
+                entry.name,
+                entry.protocol,
+                fetch_started.elapsed().as_millis()
+            );
+        } else {
+            tracing::info!(
+                "[negotiate] entry={} protocol={} models={} dur_ms={}",
+                entry.name,
+                entry.protocol,
+                models.len(),
+                fetch_started.elapsed().as_millis()
+            );
+        }
 
         if !models.is_empty() {
             self.cache.insert(

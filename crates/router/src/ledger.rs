@@ -341,7 +341,9 @@ const CREATE_SCHEMA_SQL: &str = "
         cost_usd REAL NOT NULL DEFAULT 0.0,
         pricing_source TEXT NOT NULL DEFAULT 'unknown',
         status TEXT NOT NULL DEFAULT 'success',
-        turn_type TEXT NOT NULL DEFAULT 'agent_step'
+        turn_type TEXT NOT NULL DEFAULT 'agent_step',
+        duration_ms INTEGER,
+        error TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_ledger_ts_prov
@@ -382,6 +384,18 @@ fn migrate_and_backfill(conn: &Connection) -> Result<()> {
             [],
         )?;
         migrated_now = true;
+    }
+
+    // dec 19 2026: duration + error, so a slow/failed provider call
+    // is visible in the ledger itself, not just the journal.
+    if !existing_cols.iter().any(|c| c == "duration_ms") {
+        conn.execute(
+            "ALTER TABLE ai_usage_ledger ADD COLUMN duration_ms INTEGER",
+            [],
+        )?;
+    }
+    if !existing_cols.iter().any(|c| c == "error") {
+        conn.execute("ALTER TABLE ai_usage_ledger ADD COLUMN error TEXT", [])?;
     }
 
     conn.execute_batch(
@@ -538,6 +552,8 @@ impl Ledger {
         pricing_source: &str,
         status: &str,
         turn_type: &str,
+        duration_ms: Option<i64>,
+        error: Option<&str>,
     ) {
         let prov = provider_entry.to_lowercase();
         let now = Utc::now().timestamp();
@@ -563,8 +579,8 @@ impl Ledger {
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute(
                 "INSERT INTO ai_usage_ledger
-                 (timestamp, client, user, provider, key_alias, model, requested_model, served_model, prompt_tokens, completion_tokens, total_tokens, cost_usd, pricing_source, status, turn_type)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 (timestamp, client, user, provider, key_alias, model, requested_model, served_model, prompt_tokens, completion_tokens, total_tokens, cost_usd, pricing_source, status, turn_type, duration_ms, error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     now,
                     client,
@@ -580,7 +596,9 @@ impl Ledger {
                     cost,
                     effective_pricing_source,
                     status,
-                    turn_type
+                    turn_type,
+                    duration_ms,
+                    error.map(|e| e.chars().take(500).collect::<String>())
                 ],
             );
         }
@@ -611,6 +629,8 @@ impl Ledger {
             "table",
             status,
             turn_type,
+            None,
+            None,
         );
     }
 
@@ -1343,6 +1363,8 @@ mod tests {
             "advertised",
             "success",
             "agent_step",
+            None,
+            None,
         );
         // 2. Second turn type for same user
         ledger.record_full(
@@ -1359,6 +1381,8 @@ mod tests {
             "advertised",
             "success",
             "http_chat",
+            None,
+            None,
         );
         // 3. Auto request
         ledger.record_full(
@@ -1375,6 +1399,8 @@ mod tests {
             "local_free",
             "success",
             "http_chat",
+            None,
+            None,
         );
 
         let stats = ledger.compute_stats_for_period(UsagePeriod::AllTime);
@@ -1423,6 +1449,8 @@ mod tests {
             "advertised",
             "success",
             "http_chat",
+            None,
+            None,
         );
         ledger.record_full(
             "http",
@@ -1438,6 +1466,8 @@ mod tests {
             "advertised",
             "success",
             "http_chat",
+            None,
+            None,
         );
 
         let stats = ledger.compute_stats_for_period(UsagePeriod::AllTime);

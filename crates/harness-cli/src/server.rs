@@ -5,8 +5,9 @@ use agy_session::models::{CanonicalMessage, CanonicalSession, ContentPart, PlanS
 use agy_session::rules::load_system_rules;
 use agy_session::storage::{load_session, save_session};
 use axum::{
-    extract::{Query, State},
+    extract::{Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
         Html, IntoResponse, Response,
@@ -1123,6 +1124,37 @@ fn attach_harness_headers(resp: &mut Response, provider: &str, model: &str, key_
     }
 }
 
+/// Request logging: one line at start, one at end (method, path,
+/// status, duration). The start line is the point — a request that
+/// never finishes (the dec 19 wedge) is visible as a start with no
+/// matching end. No headers, no bodies.
+async fn log_requests(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    info!("[http] -> {} {}", method, path);
+    let started = std::time::Instant::now();
+    let resp = next.run(req).await;
+    let dur_ms = started.elapsed().as_millis();
+    if resp.status().is_server_error() || resp.status().is_client_error() {
+        warn!(
+            "[http] <- {} {} {} dur_ms={}",
+            method,
+            path,
+            resp.status().as_u16(),
+            dur_ms
+        );
+    } else {
+        info!(
+            "[http] <- {} {} {} dur_ms={}",
+            method,
+            path,
+            resp.status().as_u16(),
+            dur_ms
+        );
+    }
+    resp
+}
+
 pub async fn run_server(
     router: PoolRouter,
     host: &str,
@@ -1156,6 +1188,7 @@ pub async fn run_server(
         .route("/api/agent/events", get(handle_agent_events))
         .route("/api/agent/approve", post(handle_agent_approve))
         .route("/api/agent/cancel", post(handle_agent_cancel))
+        .layer(middleware::from_fn(log_requests))
         .with_state(state);
 
     let addr: SocketAddr = format!("{}:{}", host, port).parse()?;
