@@ -1,12 +1,12 @@
-use agy_session::models::{CanonicalMessage, CanonicalSession, Role};
+use agy_session::models::{CanonicalMessage, CanonicalSession, ProviderEvent, Role};
 use agy_session::storage::save_session;
 use chrono::Utc;
-use router::pool::PoolRouter;
+use router::service::{
+    CancelToken, InferencePriority, InferenceRequest, RouterService, RoutingConstraints,
+};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use tokio::sync::mpsc;
 use tools::diff::preview_tool_diff;
 use tools::gate::ApprovalRequirement;
@@ -77,7 +77,16 @@ pub fn expand_file_mentions(input: &str, workspace_root: &Path) -> (String, Vec<
 
     for token in input.split_whitespace() {
         if let Some(raw) = token.strip_prefix('@') {
-            let cleaned = raw.trim_matches(|c: char| c == ',' || c == '.' || c == ';' || c == ':' || c == ')' || c == ']' || c == '"' || c == '\'');
+            let cleaned = raw.trim_matches(|c: char| {
+                c == ','
+                    || c == '.'
+                    || c == ';'
+                    || c == ':'
+                    || c == ')'
+                    || c == ']'
+                    || c == '"'
+                    || c == '\''
+            });
             if cleaned.is_empty() || cleaned.contains("://") {
                 continue;
             }
@@ -111,15 +120,32 @@ pub fn expand_file_mentions(input: &str, workspace_root: &Path) -> (String, Vec<
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TurnOptions {
+    pub pinned_entry: Option<String>,
+    pub client: String,
+    pub cancel: CancelToken,
+}
+
+impl Default for TurnOptions {
+    fn default() -> Self {
+        Self {
+            pinned_entry: None,
+            client: "cli".to_string(),
+            cancel: CancelToken::new(),
+        }
+    }
+}
+
 /// Runs one full agentic turn (user prompt -> LLM -> tool loop -> save) while emitting
 /// structured `AgentEvent`s. Shared by CLI, TUI (`ratatui`), and Web UI (`axum`).
 pub async fn run_turn<F, Fut>(
     session: &mut CanonicalSession,
-    router: &mut PoolRouter,
+    router: &RouterService,
     registry: &ToolRegistry,
     user_input: String,
     event_tx: mpsc::UnboundedSender<AgentEvent>,
-    cancel_flag: Arc<AtomicBool>,
+    options: TurnOptions,
     mut request_approval: F,
 ) where
     F: FnMut(String, String, Option<String>) -> Fut,
@@ -150,13 +176,13 @@ pub async fn run_turn<F, Fut>(
     let mut cancelled = false;
 
     while iteration < max_tool_iterations {
-        if cancel_flag.load(Ordering::Relaxed) {
+        if options.cancel.is_cancelled() {
             cancelled = true;
             break;
         }
         iteration += 1;
 
-        let provider_hint = router
+        let provider_hint = options
             .pinned_entry
             .clone()
             .unwrap_or_else(|| "auto-pool".to_string());
@@ -165,21 +191,74 @@ pub async fn run_turn<F, Fut>(
             iteration,
         });
 
-        let res = router.complete(session, &tools_def, None).await;
-        if cancel_flag.load(Ordering::Relaxed) {
+        let mut inference = InferenceRequest::new(
+            options.client.clone(),
+            session.system_prompt.clone(),
+            session.messages.clone(),
+        );
+        inference.tools = tools_def.clone();
+        inference.cancel = options.cancel.clone();
+        inference.constraints = RoutingConstraints {
+            pinned_entry: options.pinned_entry.clone(),
+            requires_tools: true,
+            priority: InferencePriority::Dev,
+            ..RoutingConstraints::default()
+        };
+        let res = router.infer(inference).await;
+        if options.cancel.is_cancelled() {
             cancelled = true;
             break;
         }
 
-        let (completion, used_entry) = match res {
-            Ok(pair) => pair,
+        let routed = match res {
+            Ok(routed) => routed,
             Err(e) => {
+                for attempt in &e.attempts {
+                    session.provider_events.push(ProviderEvent {
+                        timestamp: Utc::now().to_rfc3339(),
+                        entry_name: attempt.provider_entry.clone(),
+                        model: attempt.model.clone().unwrap_or_default(),
+                        event_kind: format!("{:?}", attempt.outcome),
+                        detail: attempt.detail.clone(),
+                    });
+                }
                 let _ = event_tx.send(AgentEvent::Error {
                     message: e.to_string(),
                 });
                 break;
             }
         };
+        for attempt in &routed.attempts {
+            session.provider_events.push(ProviderEvent {
+                timestamp: Utc::now().to_rfc3339(),
+                entry_name: attempt.provider_entry.clone(),
+                model: attempt.model.clone().unwrap_or_default(),
+                event_kind: if attempt.outcome == router::service::AttemptOutcome::Succeeded {
+                    "selected".to_string()
+                } else {
+                    format!("{:?}", attempt.outcome)
+                },
+                detail: attempt.detail.clone(),
+            });
+        }
+        if let Some(compaction) = &routed.compaction {
+            session.provider_events.push(ProviderEvent {
+                timestamp: Utc::now().to_rfc3339(),
+                entry_name: routed.provider_entry.clone(),
+                model: routed.model.clone(),
+                event_kind: "compacted".to_string(),
+                detail: format!(
+                    "derived compaction {} -> {} messages ({} -> {} est tokens, {})",
+                    compaction.original_message_count,
+                    compaction.derived_message_count,
+                    compaction.estimated_tokens_before,
+                    compaction.estimated_tokens_after,
+                    compaction.summary_source
+                ),
+            });
+        }
+        let used_entry = routed.provider_entry.clone();
+        let completion = routed.response;
 
         if !completion.content.is_empty() {
             let _ = event_tx.send(AgentEvent::AssistantMessage {
@@ -215,7 +294,7 @@ pub async fn run_turn<F, Fut>(
         });
 
         for tc in completion.tool_calls {
-            if cancel_flag.load(Ordering::Relaxed) {
+            if options.cancel.is_cancelled() {
                 cancelled = true;
                 break;
             }
@@ -244,11 +323,8 @@ pub async fn run_turn<F, Fut>(
 
             let diff_preview =
                 preview_tool_diff(&tc.name, &tc.arguments_json, &session.workspace_root);
-            let perm = registry.evaluate_permission(
-                &tc.name,
-                &tc.arguments_json,
-                &session.workspace_root,
-            );
+            let perm =
+                registry.evaluate_permission(&tc.name, &tc.arguments_json, &session.workspace_root);
 
             let (approved, summary) = match perm {
                 ApprovalRequirement::Allowed => {

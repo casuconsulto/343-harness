@@ -19,7 +19,6 @@ pub struct EntryHealth {
     pub last_status: Option<u16>,
 }
 
-
 pub fn default_state_path() -> PathBuf {
     if let Some(appdata) = dirs::config_dir() {
         appdata.join("harness").join("state.json")
@@ -31,7 +30,9 @@ pub fn default_state_path() -> PathBuf {
 }
 
 pub fn load_router_state(path: Option<&Path>) -> RouterState {
-    let target = path.map(|p| p.to_path_buf()).unwrap_or_else(default_state_path);
+    let target = path
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(default_state_path);
     if !target.exists() {
         return RouterState::default();
     }
@@ -46,7 +47,9 @@ pub fn load_router_state(path: Option<&Path>) -> RouterState {
 }
 
 pub fn save_router_state(state: &RouterState, path: Option<&Path>) -> Result<()> {
-    let target = path.map(|p| p.to_path_buf()).unwrap_or_else(default_state_path);
+    let target = path
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(default_state_path);
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create state directory at {:?}", parent))?;
@@ -150,5 +153,68 @@ impl RouterState {
             "Entry '{}' cooled down for {}s (failures: {}, status: {:?})",
             entry_name, total_cooldown, health.consecutive_failures, status
         );
+    }
+}
+
+/// One-time slice-0 migration: import legacy `state.json` health into the
+/// sqlite ledger, then rename the json file aside. On any parse/import
+/// failure the original file is left untouched and the error is returned.
+pub fn import_state_json_if_present(
+    ledger: &crate::ledger::Ledger,
+    path: &Path,
+) -> Result<Option<PathBuf>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read legacy router state from {:?}", path))?;
+    let state: RouterState = serde_json::from_str(&content)
+        .with_context(|| format!("Failed to parse legacy router state from {:?}", path))?;
+    ledger
+        .import_router_state(&state)
+        .with_context(|| format!("Failed to import legacy router state from {:?}", path))?;
+
+    let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    let mut migrated = path.with_file_name(format!("state.json.migrated-{}", stamp));
+    if migrated.exists() {
+        migrated = path.with_file_name(format!(
+            "state.json.migrated-{}-{}",
+            stamp,
+            chrono::Utc::now().timestamp_millis()
+        ));
+    }
+    std::fs::rename(path, &migrated).with_context(|| {
+        format!(
+            "Imported legacy router state but failed to rename {:?} to {:?}",
+            path, migrated
+        )
+    })?;
+    info!(
+        "[health] Imported legacy router state from {:?}; renamed to {:?}",
+        path, migrated
+    );
+    Ok(Some(migrated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_failure_leaves_state_json_untouched() {
+        let dir = std::env::temp_dir().join(format!(
+            "harness-health-import-fail-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let ledger = crate::ledger::Ledger::open(Some(std::path::Path::new(":memory:"))).unwrap();
+        let result = import_state_json_if_present(&ledger, &path);
+        assert!(result.is_err());
+        assert!(path.exists(), "failed import must leave file untouched");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

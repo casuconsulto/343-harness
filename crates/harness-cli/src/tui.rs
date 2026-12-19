@@ -1,10 +1,13 @@
-use crate::engine::{run_turn, AgentEvent, ApprovalDecision, PlanStep};
+use crate::engine::{run_turn, AgentEvent, ApprovalDecision, PlanStep, TurnOptions};
 use agy_session::discovery::{list_agy_sessions, DiscoveredSession};
 use agy_session::importer::import_agy_session;
 use agy_session::models::{CanonicalSession, Role};
 use agy_session::storage::{load_session, save_session};
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseEventKind,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -18,9 +21,8 @@ use ratatui::{
 };
 use router::compactor::compact_session_if_needed;
 use router::ledger::Ledger;
-use router::pool::PoolRouter;
+use router::service::{CancelToken, RouterService};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -73,16 +75,17 @@ impl Drop for TerminalGuard {
 }
 
 struct TurnHandle {
-    done_rx: oneshot::Receiver<(CanonicalSession, PoolRouter)>,
+    done_rx: oneshot::Receiver<CanonicalSession>,
     event_rx: mpsc::UnboundedReceiver<AgentEvent>,
     approval_rx: mpsc::UnboundedReceiver<PendingApproval>,
-    cancel_flag: Arc<AtomicBool>,
+    cancel: CancelToken,
 }
 
 pub async fn run_tui(
     session: CanonicalSession,
-    router: PoolRouter,
+    router: RouterService,
     registry: ToolRegistry,
+    initial_provider: Option<String>,
 ) -> anyhow::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -94,7 +97,7 @@ pub async fn run_tui(
     terminal.clear()?;
 
     let registry = Arc::new(registry);
-    let ledger = router.ledger.clone();
+    let ledger = router.ledger().clone();
     let provider_readiness = router.provider_readiness();
     let workspace_root = session.workspace_root.clone();
 
@@ -123,7 +126,10 @@ pub async fn run_tui(
             }),
             Role::Assistant => entries.push(ChatEntry {
                 kind: "assistant".to_string(),
-                header: m.provider_entry.clone().unwrap_or_else(|| "assistant".to_string()),
+                header: m
+                    .provider_entry
+                    .clone()
+                    .unwrap_or_else(|| "assistant".to_string()),
                 body: m.content.clone(),
             }),
             Role::Tool => {
@@ -160,13 +166,14 @@ pub async fn run_tui(
     let mut discovered_sessions: Vec<DiscoveredSession> = list_agy_sessions(Some(&workspace_root));
 
     let mut session_id_label = session.session_id.clone();
-    let mut active_provider_label = router
-        .pinned_entry
+    // Session-local provider pin: /provider affects only this TUI session.
+    let mut pinned_entry: Option<String> = initial_provider;
+    let mut active_provider_label = pinned_entry
         .clone()
         .unwrap_or_else(|| "auto-pool".to_string());
     let mut focus_label = "Idle — ready for prompt".to_string();
 
-    let mut idle_state: Option<(CanonicalSession, PoolRouter)> = Some((session, router));
+    let mut idle_state: Option<CanonicalSession> = Some(session);
     let mut active_turn: Option<TurnHandle> = None;
     let mut pending_approval: Option<PendingApproval> = None;
 
@@ -199,7 +206,8 @@ pub async fn run_tui(
                         provider_hint,
                         iteration,
                     } => {
-                        focus_label = format!("Thinking via {} (step {})...", provider_hint, iteration);
+                        focus_label =
+                            format!("Thinking via {} (step {})...", provider_hint, iteration);
                     }
                     AgentEvent::FocusUpdated { focus } => {
                         focus_label = focus;
@@ -284,28 +292,27 @@ pub async fn run_tui(
             }
 
             if turn_finished {
-                if let Ok((s, r)) = turn.done_rx.try_recv() {
+                if let Ok(s) = turn.done_rx.try_recv() {
                     touched_files = s
                         .plan_state
                         .touched_files
                         .iter()
                         .map(|p| p.display().to_string())
                         .collect();
-                    active_provider_label = r
-                        .pinned_entry
+                    active_provider_label = pinned_entry
                         .clone()
                         .unwrap_or_else(|| "auto-pool".to_string());
-                    idle_state = Some((s, r));
+                    idle_state = Some(s);
                     active_turn = None;
                 }
-            } else if let Ok((s, r)) = turn.done_rx.try_recv() {
+            } else if let Ok(s) = turn.done_rx.try_recv() {
                 touched_files = s
                     .plan_state
                     .touched_files
                     .iter()
                     .map(|p| p.display().to_string())
                     .collect();
-                idle_state = Some((s, r));
+                idle_state = Some(s);
                 active_turn = None;
                 focus_label = "Idle — ready for prompt".to_string();
             }
@@ -349,7 +356,8 @@ pub async fn run_tui(
                             }
                             KeyCode::Char('a') | KeyCode::Char('A') => {
                                 if let Some(req) = pending_approval.take() {
-                                    let _ = req.responder.send(ApprovalDecision::ApproveAlwaysSession);
+                                    let _ =
+                                        req.responder.send(ApprovalDecision::ApproveAlwaysSession);
                                 }
                             }
                             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -366,7 +374,7 @@ pub async fn run_tui(
                     if key.modifiers.contains(KeyModifiers::CONTROL) {
                         match key.code {
                             KeyCode::Char('c') | KeyCode::Char('q') => {
-                                if let Some((ref s, _)) = idle_state {
+                                if let Some(ref s) = idle_state {
                                     let _ = save_session(s);
                                 }
                                 should_quit = true;
@@ -391,7 +399,7 @@ pub async fn run_tui(
                     match key.code {
                         KeyCode::Esc => {
                             if let Some(ref turn) = active_turn {
-                                turn.cancel_flag.store(true, Ordering::Relaxed);
+                                turn.cancel.cancel();
                                 focus_label = "Cancelling turn...".to_string();
                             }
                         }
@@ -441,7 +449,7 @@ pub async fn run_tui(
                                 let parts: Vec<&str> = trimmed.split_whitespace().collect();
                                 match parts[0] {
                                     "/exit" | "/quit" => {
-                                        if let Some((ref s, _)) = idle_state {
+                                        if let Some(ref s) = idle_state {
                                             let _ = save_session(s);
                                         }
                                         should_quit = true;
@@ -459,41 +467,54 @@ pub async fn run_tui(
                                         show_sidebar = true;
                                     }
                                     "/sessions" => {
-                                        discovered_sessions = list_agy_sessions(Some(&workspace_root));
+                                        discovered_sessions =
+                                            list_agy_sessions(Some(&workspace_root));
                                         sidebar_tab = SidebarTab::Sessions;
                                         show_sidebar = true;
                                     }
                                     "/provider" => {
-                                        if let Some((_, ref mut r)) = idle_state {
+                                        if idle_state.is_some() {
                                             if let Some(name) = parts.get(1) {
-                                                if r.config.pool.iter().any(|e| e.name == *name) {
-                                                    r.pinned_entry = Some((*name).to_string());
+                                                if router
+                                                    .config()
+                                                    .pool
+                                                    .iter()
+                                                    .any(|e| e.name == *name)
+                                                {
+                                                    pinned_entry = Some((*name).to_string());
                                                     active_provider_label = (*name).to_string();
                                                     entries.push(ChatEntry {
                                                         kind: "system".to_string(),
                                                         header: "provider".to_string(),
-                                                        body: format!("Pinned active provider to '{}'", name),
+                                                        body: format!(
+                                                            "Pinned active provider to '{}'",
+                                                            name
+                                                        ),
                                                     });
                                                 } else {
                                                     entries.push(ChatEntry {
                                                         kind: "error".to_string(),
                                                         header: "provider".to_string(),
-                                                        body: format!("Provider '{}' not found in pool", name),
+                                                        body: format!(
+                                                            "Provider '{}' not found in pool",
+                                                            name
+                                                        ),
                                                     });
                                                 }
                                             } else {
-                                                r.pinned_entry = None;
+                                                pinned_entry = None;
                                                 active_provider_label = "auto-pool".to_string();
                                                 entries.push(ChatEntry {
                                                     kind: "system".to_string(),
                                                     header: "provider".to_string(),
-                                                    body: "Reset to automatic pool routing.".to_string(),
+                                                    body: "Reset to automatic pool routing."
+                                                        .to_string(),
                                                 });
                                             }
                                         }
                                     }
                                     "/resume" => {
-                                        if let (Some(target_id), Some((ref mut s, _))) =
+                                        if let (Some(target_id), Some(ref mut s)) =
                                             (parts.get(1), idle_state.as_mut())
                                         {
                                             let _ = save_session(s);
@@ -514,20 +535,27 @@ pub async fn run_tui(
                                                             loaded.messages.len()
                                                         ),
                                                     });
-                                                    let start = loaded.messages.len().saturating_sub(25);
+                                                    let start =
+                                                        loaded.messages.len().saturating_sub(25);
                                                     for m in &loaded.messages[start..] {
                                                         if m.content.trim().is_empty() {
                                                             continue;
                                                         }
                                                         let (k, h) = match m.role {
-                                                            Role::User => ("user", "you".to_string()),
+                                                            Role::User => {
+                                                                ("user", "you".to_string())
+                                                            }
                                                             Role::Assistant => (
                                                                 "assistant",
                                                                 m.provider_entry
                                                                     .clone()
-                                                                    .unwrap_or_else(|| "assistant".to_string()),
+                                                                    .unwrap_or_else(|| {
+                                                                        "assistant".to_string()
+                                                                    }),
                                                             ),
-                                                            Role::Tool => ("tool", "tool".to_string()),
+                                                            Role::Tool => {
+                                                                ("tool", "tool".to_string())
+                                                            }
                                                             Role::System => continue,
                                                         };
                                                         entries.push(ChatEntry {
@@ -536,7 +564,7 @@ pub async fn run_tui(
                                                             body: m.content.clone(),
                                                         });
                                                     }
-                                                    *s = loaded;
+                                                    **s = loaded;
                                                     scroll_from_bottom = 0;
                                                 }
                                                 Err(e) => {
@@ -550,12 +578,12 @@ pub async fn run_tui(
                                         }
                                     }
                                     "/compact" => {
-                                        if let Some((ref mut s, ref r)) = idle_state {
+                                        if let Some(ref mut s) = idle_state {
                                             let compacted = compact_session_if_needed(
                                                 s,
                                                 128000,
-                                                &r.config.routing,
-                                                r.ollama.as_ref(),
+                                                &router.config().routing,
+                                                router.ollama_router(),
                                             )
                                             .await;
                                             entries.push(ChatEntry {
@@ -565,7 +593,8 @@ pub async fn run_tui(
                                                     let _ = save_session(s);
                                                     "Session history compacted.".to_string()
                                                 } else {
-                                                    "Session does not require compaction.".to_string()
+                                                    "Session does not require compaction."
+                                                        .to_string()
                                                 },
                                             });
                                         }
@@ -582,7 +611,7 @@ pub async fn run_tui(
                             }
 
                             // Normal prompt: launch background AgentEngine turn if idle
-                            if let Some((mut s, mut r)) = idle_state.take() {
+                            if let Some(mut s) = idle_state.take() {
                                 entries.push(ChatEntry {
                                     kind: "user".to_string(),
                                     header: "you".to_string(),
@@ -593,18 +622,24 @@ pub async fn run_tui(
                                 let (ev_tx, ev_rx) = mpsc::unbounded_channel();
                                 let (app_tx, app_rx) = mpsc::unbounded_channel();
                                 let (done_tx, done_rx) = oneshot::channel();
-                                let cancel_flag = Arc::new(AtomicBool::new(false));
-                                let cancel_clone = cancel_flag.clone();
+                                let cancel = CancelToken::new();
+                                let cancel_clone = cancel.clone();
                                 let reg_clone = registry.clone();
+                                let router_clone = router.clone();
+                                let turn_pin = pinned_entry.clone();
 
                                 tokio::spawn(async move {
                                     run_turn(
                                         &mut s,
-                                        &mut r,
+                                        &router_clone,
                                         &reg_clone,
                                         trimmed,
                                         ev_tx,
-                                        cancel_clone,
+                                        TurnOptions {
+                                            pinned_entry: turn_pin,
+                                            client: "tui".to_string(),
+                                            cancel: cancel_clone,
+                                        },
                                         move |tool_name, summary, diff_preview| {
                                             let app_tx = app_tx.clone();
                                             async move {
@@ -620,20 +655,21 @@ pub async fn run_tui(
                                         },
                                     )
                                     .await;
-                                    let _ = done_tx.send((s, r));
+                                    let _ = done_tx.send(s);
                                 });
 
                                 active_turn = Some(TurnHandle {
                                     done_rx,
                                     event_rx: ev_rx,
                                     approval_rx: app_rx,
-                                    cancel_flag,
+                                    cancel,
                                 });
                             } else {
                                 entries.push(ChatEntry {
                                     kind: "system".to_string(),
                                     header: "busy".to_string(),
-                                    body: "A turn is currently running. Press Esc to cancel.".to_string(),
+                                    body: "A turn is currently running. Press Esc to cancel."
+                                        .to_string(),
                                 });
                             }
                         }
@@ -703,16 +739,40 @@ fn draw_ui(
     };
 
     let top_line = Line::from(vec![
-        Span::styled(" 343-HARNESS ", Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            " 343-HARNESS ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::raw(" "),
-        Span::styled(format!("sess:{}", short_sid), Style::default().fg(Color::DarkGray)),
-        Span::raw(" | "),
-        Span::styled(format!("pool:{}", active_provider), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Span::raw(" | "),
-        Span::styled(format!("{}{}", spinner, focus_label), Style::default().fg(if is_busy { Color::LightMagenta } else { Color::Green })),
+        Span::styled(
+            format!("sess:{}", short_sid),
+            Style::default().fg(Color::DarkGray),
+        ),
         Span::raw(" | "),
         Span::styled(
-            format!("Today: {} reqs / {} tok / ${:.4}", stats.calls_today, stats.tokens_today, stats.cost_today),
+            format!("pool:{}", active_provider),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" | "),
+        Span::styled(
+            format!("{}{}", spinner, focus_label),
+            Style::default().fg(if is_busy {
+                Color::LightMagenta
+            } else {
+                Color::Green
+            }),
+        ),
+        Span::raw(" | "),
+        Span::styled(
+            format!(
+                "Today: {} reqs / {} tok / ${:.4}",
+                stats.calls_today, stats.tokens_today, stats.cost_today
+            ),
             Style::default().fg(Color::LightCyan),
         ),
     ]);
@@ -749,12 +809,10 @@ fn draw_ui(
             _ => (Color::DarkGray, "# "),
         };
 
-        chat_lines.push(Line::from(vec![
-            Span::styled(
-                format!("{}[{}]", prefix, entry.header),
-                Style::default().fg(hdr_color).add_modifier(Modifier::BOLD),
-            ),
-        ]));
+        chat_lines.push(Line::from(vec![Span::styled(
+            format!("{}[{}]", prefix, entry.header),
+            Style::default().fg(hdr_color).add_modifier(Modifier::BOLD),
+        )]));
 
         for raw_line in entry.body.lines() {
             let style = if entry.kind == "diff" {
@@ -802,15 +860,23 @@ fn draw_ui(
             SidebarTab::Ledger => {
                 let quotas = ledger.quota_statuses(provider_readiness);
                 side_lines.push(Line::from(Span::styled(
-                    format!("Total: {} reqs | {} tok | ${:.4}", stats.total_calls, stats.total_tokens, stats.total_estimated_cost_usd),
-                    Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD),
+                    format!(
+                        "Total: {} reqs | {} tok | ${:.4}",
+                        stats.total_calls, stats.total_tokens, stats.total_estimated_cost_usd
+                    ),
+                    Style::default()
+                        .fg(Color::LightCyan)
+                        .add_modifier(Modifier::BOLD),
                 )));
                 side_lines.push(Line::from(""));
                 for q in quotas {
                     let badge = if q.paused {
                         Span::styled("PAUSED", Style::default().fg(Color::Yellow))
                     } else if q.cooling_down {
-                        Span::styled(format!("CD {}s", q.cooldown_remaining_secs), Style::default().fg(Color::Red))
+                        Span::styled(
+                            format!("CD {}s", q.cooldown_remaining_secs),
+                            Style::default().fg(Color::Red),
+                        )
                     } else if q.exhausted {
                         Span::styled("EXHAUSTED", Style::default().fg(Color::Red))
                     } else if q.in_rotation {
@@ -824,7 +890,12 @@ fn draw_ui(
                         .map(|p| format!(" ({:.0}%)", p))
                         .unwrap_or_default();
                     side_lines.push(Line::from(vec![
-                        Span::styled(format!("{} ", q.provider), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            format!("{} ", q.provider),
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                         badge,
                     ]));
                     side_lines.push(Line::from(Span::styled(
@@ -834,9 +905,16 @@ fn draw_ui(
                     // Per-key breakdown from stats
                     if let Some(p_sum) = stats.by_provider.get(&q.provider.to_lowercase()) {
                         for (alias, k) in &p_sum.key_breakdown {
-                            let k_color = if k.rate_limit_429_calls > 0 { Color::Yellow } else { Color::DarkGray };
+                            let k_color = if k.rate_limit_429_calls > 0 {
+                                Color::Yellow
+                            } else {
+                                Color::DarkGray
+                            };
                             side_lines.push(Line::from(Span::styled(
-                                format!("   key {}: {} req / {} tok ({} 429)", alias, k.total_calls, k.total_tokens, k.rate_limit_429_calls),
+                                format!(
+                                    "   key {}: {} req / {} tok ({} 429)",
+                                    alias, k.total_calls, k.total_tokens, k.rate_limit_429_calls
+                                ),
                                 Style::default().fg(k_color),
                             )));
                         }
@@ -859,7 +937,10 @@ fn draw_ui(
                             _ => ("[ ]", Color::White),
                         };
                         side_lines.push(Line::from(vec![
-                            Span::styled(format!("{} ", icon), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                            Span::styled(
+                                format!("{} ", icon),
+                                Style::default().fg(color).add_modifier(Modifier::BOLD),
+                            ),
                             Span::raw(s.title.clone()),
                         ]));
                     }
@@ -868,7 +949,9 @@ fn draw_ui(
                     side_lines.push(Line::from(""));
                     side_lines.push(Line::from(Span::styled(
                         "Touched Files:",
-                        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
                     )));
                     for tf in touched_files {
                         side_lines.push(Line::from(Span::styled(
@@ -891,24 +974,29 @@ fn draw_ui(
                         &s.session_id
                     };
                     let title = s.title.as_deref().or(s.preview.as_deref()).unwrap_or("");
-                    let title_clip = if title.len() > 28 { &title[..28] } else { title };
+                    let title_clip = if title.len() > 28 {
+                        &title[..28]
+                    } else {
+                        title
+                    };
                     side_lines.push(Line::from(vec![
                         Span::styled(format!("{} ", short), Style::default().fg(Color::Cyan)),
-                        Span::styled(format!("({}m) ", s.message_count), Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            format!("({}m) ", s.message_count),
+                            Style::default().fg(Color::DarkGray),
+                        ),
                         Span::raw(title_clip.to_string()),
                     ]));
                 }
             }
         }
 
-        let side_widget = Paragraph::new(side_lines)
-            .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .title(format!(" {} ", sidebar_tab.title()))
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::DarkGray)),
-            );
+        let side_widget = Paragraph::new(side_lines).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .title(format!(" {} ", sidebar_tab.title()))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
         f.render_widget(side_widget, body_chunks[1]);
     }
 
@@ -917,9 +1005,17 @@ fn draw_ui(
         .wrap(Wrap { trim: false })
         .block(
             Block::default()
-                .title(if is_busy { " Input (busy — Esc to cancel) " } else { " Prompt (@file to attach, /help for commands) " })
+                .title(if is_busy {
+                    " Input (busy — Esc to cancel) "
+                } else {
+                    " Prompt (@file to attach, /help for commands) "
+                })
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(if is_busy { Color::Yellow } else { Color::Green })),
+                .border_style(Style::default().fg(if is_busy {
+                    Color::Yellow
+                } else {
+                    Color::Green
+                })),
         );
     f.render_widget(input_widget, root[2]);
 
@@ -938,9 +1034,14 @@ fn draw_ui(
         let mut modal_lines = vec![
             Line::from(Span::styled(
                 format!("Tool '{}' requests permission:", req.tool_name),
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
             )),
-            Line::from(Span::styled(req.summary.clone(), Style::default().fg(Color::White))),
+            Line::from(Span::styled(
+                req.summary.clone(),
+                Style::default().fg(Color::White),
+            )),
             Line::from(""),
         ];
 
@@ -953,17 +1054,38 @@ fn draw_ui(
                 } else {
                     Color::Gray
                 };
-                modal_lines.push(Line::from(Span::styled(line.to_string(), Style::default().fg(c))));
+                modal_lines.push(Line::from(Span::styled(
+                    line.to_string(),
+                    Style::default().fg(c),
+                )));
             }
             modal_lines.push(Line::from(""));
         }
 
         modal_lines.push(Line::from(vec![
-            Span::styled(" [Y] Approve ", Style::default().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " [Y] Approve ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw("   "),
-            Span::styled(" [A] Always allow session ", Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " [A] Always allow session ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw("   "),
-            Span::styled(" [N] Deny ", Style::default().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " [N] Deny ",
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]));
 
         let modal = Paragraph::new(modal_lines)

@@ -1,4 +1,4 @@
-use crate::engine::{run_turn, AgentEvent, ApprovalDecision};
+use crate::engine::{run_turn, AgentEvent, ApprovalDecision, TurnOptions};
 use crate::ui::{print_ledger_summary, print_pool_status};
 use agy_session::discovery::list_agy_sessions;
 use agy_session::importer::import_agy_session;
@@ -6,34 +6,47 @@ use agy_session::models::CanonicalSession;
 use agy_session::storage::{load_session, save_session};
 use colored::*;
 use router::compactor::compact_session_if_needed;
-use router::pool::PoolRouter;
+use router::service::{CancelToken, RouterService};
 use std::io::{self, Write};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 use tokio::sync::mpsc;
 use tools::registry::ToolRegistry;
 
 pub async fn run_interactive_loop(
     mut session: CanonicalSession,
-    mut router: PoolRouter,
+    router: RouterService,
     registry: ToolRegistry,
     initial_prompt: Option<String>,
+    initial_provider: Option<String>,
 ) -> anyhow::Result<()> {
-    println!("\n{} {}", "Session:".bold(), session.session_id.bright_cyan());
-    println!("{} {}", "Workspace:".bold(), session.workspace_root.display());
-    println!("{} {}\n", "System rules loaded:".bold(), session.system_prompt.lines().count());
+    println!(
+        "\n{} {}",
+        "Session:".bold(),
+        session.session_id.bright_cyan()
+    );
+    println!(
+        "{} {}",
+        "Workspace:".bold(),
+        session.workspace_root.display()
+    );
+    println!(
+        "{} {}\n",
+        "System rules loaded:".bold(),
+        session.system_prompt.lines().count()
+    );
 
     println!(
         "Type your instructions below (use @path/to/file to attach files).\nCommands: /provider <name>, /status, /ledger, /quota, /plan, /sessions, /resume <id>, /compact, /skills, /exit\n"
     );
 
     let mut next_prompt = initial_prompt;
+    // Session-local provider pin: /provider affects only this loop.
+    let mut pinned_entry: Option<String> = initial_provider;
 
     loop {
         let input = if let Some(p) = next_prompt.take() {
             p
         } else {
-            let active_provider = router.pinned_entry.as_deref().unwrap_or("auto-pool");
+            let active_provider = pinned_entry.as_deref().unwrap_or("auto-pool");
             print!(
                 "{}[{}]> ",
                 "harness".bright_green().bold(),
@@ -62,17 +75,21 @@ pub async fn run_interactive_loop(
                     break;
                 }
                 "/status" => {
-                    print_pool_status(&router.config, &router.state, router.pinned_entry.as_deref());
-                    print_ledger_summary(&router.ledger);
+                    print_pool_status(
+                        router.config(),
+                        &router.health_snapshot(),
+                        pinned_entry.as_deref(),
+                    );
+                    print_ledger_summary(router.ledger());
                     continue;
                 }
                 "/ledger" => {
-                    print_ledger_summary(&router.ledger);
+                    print_ledger_summary(router.ledger());
                     continue;
                 }
                 "/quota" => {
                     let readiness = router.provider_readiness();
-                    let statuses = router.ledger.quota_statuses(&readiness);
+                    let statuses = router.ledger().quota_statuses(&readiness);
                     println!("\n{}", "--- Provider Quotas & Rotation ---".bold());
                     for st in statuses {
                         let flag = if st.paused {
@@ -167,14 +184,14 @@ pub async fn run_interactive_loop(
                 "/provider" => {
                     if parts.len() > 1 {
                         let name = parts[1];
-                        if router.config.pool.iter().any(|e| e.name == name) {
-                            router.pinned_entry = Some(name.to_string());
+                        if router.config().pool.iter().any(|e| e.name == name) {
+                            pinned_entry = Some(name.to_string());
                             println!("Pinned active provider to: {}", name.bright_green());
                         } else {
                             println!("Provider '{}' not found in config pool.", name.red());
                         }
                     } else {
-                        router.pinned_entry = None;
+                        pinned_entry = None;
                         println!("Reset provider to automatic pool priority.");
                     }
                     continue;
@@ -184,8 +201,8 @@ pub async fn run_interactive_loop(
                     let compacted = compact_session_if_needed(
                         &mut session,
                         128000,
-                        &router.config.routing,
-                        router.ollama.as_ref(),
+                        &router.config().routing,
+                        router.ollama_router(),
                     )
                     .await;
                     if compacted {
@@ -216,7 +233,7 @@ pub async fn run_interactive_loop(
 
         // Run turn via shared event-driven AgentEngine
         let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel = CancelToken::new();
 
         let printer = tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
@@ -246,7 +263,11 @@ pub async fn run_interactive_loop(
                     }
                     AgentEvent::AssistantMessage { provider, content } => {
                         print!("\r                                        \r");
-                        println!("\n{}:\n{}", format!("[{}]", provider).bright_blue(), content);
+                        println!(
+                            "\n{}:\n{}",
+                            format!("[{}]", provider).bright_blue(),
+                            content
+                        );
                     }
                     AgentEvent::ToolProposed {
                         name,
@@ -300,11 +321,15 @@ pub async fn run_interactive_loop(
 
         run_turn(
             &mut session,
-            &mut router,
+            &router,
             &registry,
             input,
             tx,
-            cancel_flag,
+            TurnOptions {
+                pinned_entry: pinned_entry.clone(),
+                client: "cli".to_string(),
+                cancel,
+            },
             |tool_name, summary, diff_preview| async move {
                 println!(
                     "\n{} Agent wants to run {}:\n  {}",

@@ -7,12 +7,11 @@ use clap::{Parser, Subcommand};
 use colored::*;
 use loop_runner::run_interactive_loop;
 use router::config::load_router_config;
-use router::health::load_router_state;
-use router::pool::PoolRouter;
-use std::path::{Path, PathBuf};
+use router::service::RouterService;
+use std::path::PathBuf;
 use tools::gate::PermissionPolicy;
 use tools::registry::ToolRegistry;
-use ui::{print_banner, print_pool_status, print_ledger_summary};
+use ui::{print_banner, print_ledger_summary, print_pool_status};
 use uuid::Uuid;
 
 mod engine;
@@ -22,7 +21,12 @@ mod tui;
 mod ui;
 
 #[derive(Parser, Debug)]
-#[command(name = "harness", author, version, about = "Local Multi-Provider Rust Coding Harness for Windows")]
+#[command(
+    name = "harness",
+    author,
+    version,
+    about = "Local Multi-Provider Rust Coding Harness for Windows"
+)]
 struct Cli {
     #[arg(short, long, global = true)]
     config: Option<PathBuf>,
@@ -133,24 +137,32 @@ async fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
 
-            println!("{:<38} {:<10} {:<10} {:<24} {}", "SESSION ID", "KIND", "MESSAGES", "UPDATED", "TITLE / PREVIEW");
+            println!(
+                "{:<38} {:<10} {:<10} {:<24} {}",
+                "SESSION ID", "KIND", "MESSAGES", "UPDATED", "TITLE / PREVIEW"
+            );
             println!("{}", "-".repeat(110));
 
             for s in sessions {
                 let kind_str = format!("{:?}", s.kind);
                 let updated = s.updated_at.as_deref().unwrap_or("unknown");
                 let preview = s.title.or(s.preview).unwrap_or_default();
-                println!("{:<38} {:<10} {:<10} {:<24} {}", s.session_id.bright_cyan(), kind_str, s.message_count, updated, preview.dimmed());
+                println!(
+                    "{:<38} {:<10} {:<10} {:<24} {}",
+                    s.session_id.bright_cyan(),
+                    kind_str,
+                    s.message_count,
+                    updated,
+                    preview.dimmed()
+                );
             }
             println!();
         }
 
         Commands::Status => {
-            let state = load_router_state(None);
-            print_pool_status(&router_config, &state, None);
-            let ledger_path = router::ledger::default_ledger_path(None);
-            let ledger = router::ledger::Ledger::load(Some(&ledger_path));
-            print_ledger_summary(&ledger);
+            let router = RouterService::try_new(router_config)?;
+            print_pool_status(router.config(), &router.health_snapshot(), None);
+            print_ledger_summary(router.ledger());
         }
 
         Commands::Ledger { workspace } => {
@@ -162,11 +174,15 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::Serve { host, port, token } => {
             let resolved_port = port
-                .or_else(|| std::env::var("HARNESS_PORT").ok().and_then(|v| v.parse().ok()))
+                .or_else(|| {
+                    std::env::var("HARNESS_PORT")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                })
                 .unwrap_or(8085);
             let resolved_token = token.or_else(|| std::env::var("HARNESS_API_TOKEN").ok());
             let ws = std::env::current_dir().unwrap_or_default();
-            let router = PoolRouter::new(router_config);
+            let router = RouterService::try_new(router_config)?;
             server::run_server(
                 router,
                 &host,
@@ -187,7 +203,11 @@ async fn main() -> anyhow::Result<()> {
             no_open,
         } => {
             let resolved_port = port
-                .or_else(|| std::env::var("HARNESS_PORT").ok().and_then(|v| v.parse().ok()))
+                .or_else(|| {
+                    std::env::var("HARNESS_PORT")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                })
                 .unwrap_or(8085);
             let resolved_token = token.or_else(|| std::env::var("HARNESS_API_TOKEN").ok());
             let ws = workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
@@ -215,7 +235,7 @@ async fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
 
-            let router = PoolRouter::new(router_config);
+            let router = RouterService::try_new(router_config)?;
             server::run_server(router, &host, resolved_port, resolved_token, ws, policy).await?;
         }
 
@@ -259,12 +279,9 @@ async fn main() -> anyhow::Result<()> {
             let mut registry = ToolRegistry::new(policy);
             registry.load_mcp_servers(&ws).await;
 
-            let mut router = PoolRouter::new(router_config);
-            if let Some(p) = provider {
-                router.pinned_entry = Some(p);
-            }
+            let router = RouterService::try_new(router_config)?;
 
-            tui::run_tui(session, router, registry).await?;
+            tui::run_tui(session, router, registry, provider).await?;
         }
 
         Commands::Resume {
@@ -285,16 +302,17 @@ async fn main() -> anyhow::Result<()> {
                 }
             };
 
-            let policy = if yes { PermissionPolicy::Auto } else { PermissionPolicy::Ask };
+            let policy = if yes {
+                PermissionPolicy::Auto
+            } else {
+                PermissionPolicy::Ask
+            };
             let mut registry = ToolRegistry::new(policy);
             registry.load_mcp_servers(&ws).await;
 
-            let mut router = PoolRouter::new(router_config);
-            if let Some(p) = provider {
-                router.pinned_entry = Some(p);
-            }
+            let router = RouterService::try_new(router_config)?;
 
-            run_interactive_loop(session, router, registry, None).await?;
+            run_interactive_loop(session, router, registry, None, provider).await?;
         }
 
         Commands::Run {
@@ -320,16 +338,17 @@ async fn main() -> anyhow::Result<()> {
                 provider_events: Vec::new(),
             };
 
-            let policy = if yes { PermissionPolicy::Auto } else { PermissionPolicy::Ask };
+            let policy = if yes {
+                PermissionPolicy::Auto
+            } else {
+                PermissionPolicy::Ask
+            };
             let mut registry = ToolRegistry::new(policy);
             registry.load_mcp_servers(&ws).await;
 
-            let mut router = PoolRouter::new(router_config);
-            if let Some(p) = provider {
-                router.pinned_entry = Some(p);
-            }
+            let router = RouterService::try_new(router_config)?;
 
-            run_interactive_loop(session, router, registry, prompt).await?;
+            run_interactive_loop(session, router, registry, prompt, provider).await?;
         }
     }
 

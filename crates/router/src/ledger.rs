@@ -1,5 +1,6 @@
 use crate::adapters::RateLimitSnapshot;
 use crate::config::{default_quota_caps, QuotaCapConfig};
+use crate::health::{EntryHealth, RouterState};
 use anyhow::{Context, Result};
 use chrono::{Datelike, TimeZone, Utc};
 use rusqlite::{params, Connection};
@@ -274,6 +275,27 @@ pub struct QuotaStatus {
     pub provider_reported: Option<ProviderReportedQuota>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaSnapshot {
+    pub provider: String,
+    pub daily_token_cap: u64,
+    pub daily_request_cap: u64,
+    pub monthly_token_cap: u64,
+    pub daily_tokens_used: u64,
+    pub daily_requests_used: u64,
+    pub monthly_tokens_used: u64,
+    pub paused: bool,
+    pub cooldown_until_unix: Option<u64>,
+}
+
+impl QuotaSnapshot {
+    pub fn is_cooling_down(&self, now_unix: u64) -> bool {
+        self.cooldown_until_unix
+            .map(|until| until > now_unix)
+            .unwrap_or(false)
+    }
+}
+
 /// SQLite-backed usage ledger & quota tracker ported from tcpbot's `TokenLedger.rb`
 /// and extended for multi-client, multi-key, per-model, and per-caller tracking.
 #[derive(Clone)]
@@ -343,7 +365,10 @@ const CREATE_SCHEMA_SQL: &str = "
         status TEXT NOT NULL DEFAULT 'success',
         turn_type TEXT NOT NULL DEFAULT 'agent_step',
         duration_ms INTEGER,
-        error TEXT
+        error TEXT,
+        request_id TEXT,
+        task_id TEXT,
+        run_id TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_ledger_ts_prov
@@ -356,6 +381,26 @@ const CREATE_SCHEMA_SQL: &str = "
         monthly_tokens INTEGER NOT NULL DEFAULT 0,
         paused INTEGER NOT NULL DEFAULT 0,
         cooldown_until INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS provider_health (
+        provider_entry TEXT PRIMARY KEY,
+        cooldown_until_unix INTEGER,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        last_status INTEGER,
+        updated_at_ms INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS key_health (
+        provider_entry TEXT NOT NULL,
+        key_alias TEXT NOT NULL,
+        cooldown_until_unix INTEGER,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        last_status INTEGER,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (provider_entry, key_alias)
     );
 ";
 
@@ -371,11 +416,17 @@ fn migrate_and_backfill(conn: &Connection) -> Result<()> {
 
     let mut migrated_now = false;
     if !existing_cols.iter().any(|c| c == "requested_model") {
-        conn.execute("ALTER TABLE ai_usage_ledger ADD COLUMN requested_model TEXT", [])?;
+        conn.execute(
+            "ALTER TABLE ai_usage_ledger ADD COLUMN requested_model TEXT",
+            [],
+        )?;
         migrated_now = true;
     }
     if !existing_cols.iter().any(|c| c == "served_model") {
-        conn.execute("ALTER TABLE ai_usage_ledger ADD COLUMN served_model TEXT", [])?;
+        conn.execute(
+            "ALTER TABLE ai_usage_ledger ADD COLUMN served_model TEXT",
+            [],
+        )?;
         migrated_now = true;
     }
     if !existing_cols.iter().any(|c| c == "pricing_source") {
@@ -398,8 +449,21 @@ fn migrate_and_backfill(conn: &Connection) -> Result<()> {
         conn.execute("ALTER TABLE ai_usage_ledger ADD COLUMN error TEXT", [])?;
     }
 
+    for col in ["request_id", "task_id", "run_id"] {
+        if !existing_cols.iter().any(|c| c == col) {
+            conn.execute(
+                &format!("ALTER TABLE ai_usage_ledger ADD COLUMN {col} TEXT"),
+                [],
+            )?;
+        }
+    }
+
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_ledger_model_pair
+        "CREATE INDEX IF NOT EXISTS idx_ledger_request
+            ON ai_usage_ledger (request_id);
+         CREATE INDEX IF NOT EXISTS idx_ledger_run
+            ON ai_usage_ledger (run_id);
+         CREATE INDEX IF NOT EXISTS idx_ledger_model_pair
             ON ai_usage_ledger (requested_model, served_model);
          CREATE INDEX IF NOT EXISTS idx_ledger_user
             ON ai_usage_ledger (user);",
@@ -430,8 +494,9 @@ impl Ledger {
 
         if let Some(parent) = target.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("Failed to create ledger directory at {:?}", parent))?;
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("Failed to create ledger directory at {:?}", parent)
+                })?;
             }
         }
 
@@ -462,7 +527,10 @@ impl Ledger {
         match Self::open(path) {
             Ok(l) => l,
             Err(e) => {
-                debug!("Failed to open SQLite ledger ({}), using in-memory fallback", e);
+                debug!(
+                    "Failed to open SQLite ledger ({}), using in-memory fallback",
+                    e
+                );
                 let conn = Connection::open_in_memory().expect("in-memory sqlite");
                 let _ = conn.execute_batch(CREATE_SCHEMA_SQL);
                 let _ = migrate_and_backfill(&conn);
@@ -555,6 +623,50 @@ impl Ledger {
         duration_ms: Option<i64>,
         error: Option<&str>,
     ) {
+        self.record_full_with_ids(
+            client,
+            user,
+            provider_entry,
+            model,
+            requested_model,
+            served_model,
+            key_alias,
+            prompt_tokens,
+            completion_tokens,
+            cost_override_usd,
+            pricing_source,
+            status,
+            turn_type,
+            duration_ms,
+            error,
+            None,
+            None,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_full_with_ids(
+        &self,
+        client: &str,
+        user: &str,
+        provider_entry: &str,
+        model: &str,
+        requested_model: Option<&str>,
+        served_model: Option<&str>,
+        key_alias: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cost_override_usd: Option<f64>,
+        pricing_source: &str,
+        status: &str,
+        turn_type: &str,
+        duration_ms: Option<i64>,
+        error: Option<&str>,
+        request_id: Option<&str>,
+        task_id: Option<&str>,
+        run_id: Option<&str>,
+    ) {
         let prov = provider_entry.to_lowercase();
         let now = Utc::now().timestamp();
         let total_tokens = prompt_tokens + completion_tokens;
@@ -563,7 +675,11 @@ impl Ledger {
             Some(c) => (c, pricing_source),
             None => (
                 estimate_cost(pricing_target, prompt_tokens, completion_tokens),
-                if pricing_source == "unknown" { "table" } else { pricing_source },
+                if pricing_source == "unknown" {
+                    "table"
+                } else {
+                    pricing_source
+                },
             ),
         };
 
@@ -579,8 +695,8 @@ impl Ledger {
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute(
                 "INSERT INTO ai_usage_ledger
-                 (timestamp, client, user, provider, key_alias, model, requested_model, served_model, prompt_tokens, completion_tokens, total_tokens, cost_usd, pricing_source, status, turn_type, duration_ms, error)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                 (timestamp, client, user, provider, key_alias, model, requested_model, served_model, prompt_tokens, completion_tokens, total_tokens, cost_usd, pricing_source, status, turn_type, duration_ms, error, request_id, task_id, run_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                 params![
                     now,
                     client,
@@ -598,7 +714,10 @@ impl Ledger {
                     status,
                     turn_type,
                     duration_ms,
-                    error.map(|e| e.chars().take(500).collect::<String>())
+                    error.map(|e| e.chars().take(500).collect::<String>()),
+                    request_id,
+                    task_id,
+                    run_id
                 ],
             );
         }
@@ -634,80 +753,376 @@ impl Ledger {
         );
     }
 
+    pub fn router_state_snapshot(&self) -> RouterState {
+        let mut state = RouterState::default();
+        let Ok(conn) = self.conn.lock() else {
+            return state;
+        };
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT provider_entry, cooldown_until_unix, consecutive_failures, last_error, last_status FROM provider_health",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    EntryHealth {
+                        cooldown_until_unix: r.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as u64),
+                        consecutive_failures: r.get::<_, i64>(2)?.max(0) as u32,
+                        last_error: r.get(3)?,
+                        last_status: r.get::<_, Option<i64>>(4)?.map(|v| v.clamp(0, u16::MAX as i64) as u16),
+                    },
+                ))
+            }) {
+                for (entry, health) in rows.flatten() {
+                    state.entries.insert(entry, health);
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT provider_entry, key_alias, cooldown_until_unix, consecutive_failures, last_error, last_status FROM key_health",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    format!("{}:{}", r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                    EntryHealth {
+                        cooldown_until_unix: r.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as u64),
+                        consecutive_failures: r.get::<_, i64>(3)?.max(0) as u32,
+                        last_error: r.get(4)?,
+                        last_status: r.get::<_, Option<i64>>(5)?.map(|v| v.clamp(0, u16::MAX as i64) as u16),
+                    },
+                ))
+            }) {
+                for (key, health) in rows.flatten() {
+                    state.keys.insert(key, health);
+                }
+            }
+        }
+        state
+    }
+
+    pub fn import_router_state(&self, state: &RouterState) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger lock poisoned"))?;
+        let tx = conn.transaction()?;
+        let now_ms = Utc::now().timestamp_millis();
+        for (entry, health) in &state.entries {
+            tx.execute(
+                "INSERT INTO provider_health
+                 (provider_entry, cooldown_until_unix, consecutive_failures, last_error, last_status, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(provider_entry) DO UPDATE SET
+                   cooldown_until_unix = excluded.cooldown_until_unix,
+                   consecutive_failures = excluded.consecutive_failures,
+                   last_error = excluded.last_error,
+                   last_status = excluded.last_status,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    entry,
+                    health.cooldown_until_unix.map(|v| v as i64),
+                    health.consecutive_failures as i64,
+                    health.last_error,
+                    health.last_status.map(|v| v as i64),
+                    now_ms
+                ],
+            )?;
+        }
+        for (key_id, health) in &state.keys {
+            let Some((entry, alias)) = key_id.split_once(':') else {
+                return Err(anyhow::anyhow!(
+                    "invalid key health id '{}': expected entry:alias",
+                    key_id
+                ));
+            };
+            tx.execute(
+                "INSERT INTO key_health
+                 (provider_entry, key_alias, cooldown_until_unix, consecutive_failures, last_error, last_status, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(provider_entry, key_alias) DO UPDATE SET
+                   cooldown_until_unix = excluded.cooldown_until_unix,
+                   consecutive_failures = excluded.consecutive_failures,
+                   last_error = excluded.last_error,
+                   last_status = excluded.last_status,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    entry,
+                    alias,
+                    health.cooldown_until_unix.map(|v| v as i64),
+                    health.consecutive_failures as i64,
+                    health.last_error,
+                    health.last_status.map(|v| v as i64),
+                    now_ms
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn provider_health(&self, provider_entry: &str) -> Option<EntryHealth> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT cooldown_until_unix, consecutive_failures, last_error, last_status FROM provider_health WHERE provider_entry = ?1",
+            params![provider_entry],
+            |r| {
+                Ok(EntryHealth {
+                    cooldown_until_unix: r.get::<_, Option<i64>>(0)?.map(|v| v.max(0) as u64),
+                    consecutive_failures: r.get::<_, i64>(1)?.max(0) as u32,
+                    last_error: r.get(2)?,
+                    last_status: r.get::<_, Option<i64>>(3)?.map(|v| v.clamp(0, u16::MAX as i64) as u16),
+                })
+            },
+        )
+        .ok()
+    }
+
+    pub fn is_provider_available(&self, provider_entry: &str, now_unix: u64) -> bool {
+        self.provider_health(provider_entry)
+            .and_then(|h| h.cooldown_until_unix)
+            .map(|until| now_unix >= until)
+            .unwrap_or(true)
+    }
+
+    pub fn remaining_provider_cooldown_secs(&self, provider_entry: &str, now_unix: u64) -> u64 {
+        self.provider_health(provider_entry)
+            .and_then(|h| h.cooldown_until_unix)
+            .filter(|until| *until > now_unix)
+            .map(|until| until - now_unix)
+            .unwrap_or(0)
+    }
+
+    pub fn is_key_cooling_down(&self, provider_entry: &str, key_alias: &str) -> bool {
+        let now = Utc::now().timestamp().max(0) as u64;
+        self.key_cooldown_until(provider_entry, key_alias)
+            .map(|until| now < until)
+            .unwrap_or(false)
+    }
+
+    pub fn key_cooldown_until(&self, provider_entry: &str, key_alias: &str) -> Option<u64> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT cooldown_until_unix FROM key_health WHERE provider_entry = ?1 AND key_alias = ?2",
+            params![provider_entry, key_alias],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
+        .map(|v| v.max(0) as u64)
+    }
+
+    pub fn record_provider_success(&self, provider_entry: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO provider_health
+                 (provider_entry, cooldown_until_unix, consecutive_failures, last_error, last_status, updated_at_ms)
+                 VALUES (?1, NULL, 0, NULL, 200, ?2)
+                 ON CONFLICT(provider_entry) DO UPDATE SET
+                   cooldown_until_unix = NULL,
+                   consecutive_failures = 0,
+                   last_error = NULL,
+                   last_status = 200,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![provider_entry, Utc::now().timestamp_millis()],
+            );
+        }
+    }
+
+    pub fn record_provider_failure(
+        &self,
+        provider_entry: &str,
+        status: Option<u16>,
+        error: &str,
+        cooldown_secs: u64,
+        now_unix: u64,
+    ) {
+        if let Ok(conn) = self.conn.lock() {
+            let failures: i64 = conn
+                .query_row(
+                    "SELECT consecutive_failures FROM provider_health WHERE provider_entry = ?1",
+                    params![provider_entry],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+                + 1;
+            let multiplier = 2u64.pow((failures.max(1) as u32).min(5));
+            let total_cooldown = cooldown_secs.saturating_mul(multiplier);
+            let until = now_unix.saturating_add(total_cooldown);
+            let _ = conn.execute(
+                "INSERT INTO provider_health
+                 (provider_entry, cooldown_until_unix, consecutive_failures, last_error, last_status, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(provider_entry) DO UPDATE SET
+                   cooldown_until_unix = excluded.cooldown_until_unix,
+                   consecutive_failures = excluded.consecutive_failures,
+                   last_error = excluded.last_error,
+                   last_status = excluded.last_status,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    provider_entry,
+                    until as i64,
+                    failures,
+                    error,
+                    status.map(|v| v as i64),
+                    Utc::now().timestamp_millis()
+                ],
+            );
+            info!(
+                "[health] Entry '{}' cooled down for {}s (failures: {}, status: {:?})",
+                provider_entry, total_cooldown, failures, status
+            );
+        }
+    }
+
+    pub fn record_key_success(&self, provider_entry: &str, key_alias: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO key_health
+                 (provider_entry, key_alias, cooldown_until_unix, consecutive_failures, last_error, last_status, updated_at_ms)
+                 VALUES (?1, ?2, NULL, 0, NULL, 200, ?3)
+                 ON CONFLICT(provider_entry, key_alias) DO UPDATE SET
+                   cooldown_until_unix = NULL,
+                   consecutive_failures = 0,
+                   last_error = NULL,
+                   last_status = 200,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![provider_entry, key_alias, Utc::now().timestamp_millis()],
+            );
+        }
+    }
+
+    pub fn record_key_failure(
+        &self,
+        provider_entry: &str,
+        key_alias: &str,
+        cooldown_secs: u64,
+        error: &str,
+        status: Option<u16>,
+    ) {
+        if let Ok(conn) = self.conn.lock() {
+            let failures: i64 = conn
+                .query_row(
+                    "SELECT consecutive_failures FROM key_health WHERE provider_entry = ?1 AND key_alias = ?2",
+                    params![provider_entry, key_alias],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+                + 1;
+            let exponent = ((failures.max(1) as u32).min(5)).saturating_sub(1);
+            let effective_cooldown = cooldown_secs.saturating_mul(1u64 << exponent);
+            let until = (Utc::now().timestamp().max(0) as u64).saturating_add(effective_cooldown);
+            let _ = conn.execute(
+                "INSERT INTO key_health
+                 (provider_entry, key_alias, cooldown_until_unix, consecutive_failures, last_error, last_status, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(provider_entry, key_alias) DO UPDATE SET
+                   cooldown_until_unix = excluded.cooldown_until_unix,
+                   consecutive_failures = excluded.consecutive_failures,
+                   last_error = excluded.last_error,
+                   last_status = excluded.last_status,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    provider_entry,
+                    key_alias,
+                    until as i64,
+                    failures,
+                    error,
+                    status.map(|v| v as i64),
+                    Utc::now().timestamp_millis()
+                ],
+            );
+            info!(
+                "[health] Key '{}' ({}) cooled down for {}s (failures: {})",
+                key_alias, provider_entry, effective_cooldown, failures
+            );
+        }
+    }
+
+    pub fn quota_snapshot(&self, provider: &str) -> QuotaSnapshot {
+        let prov = provider.to_lowercase();
+        let mut snapshot = QuotaSnapshot {
+            provider: prov.clone(),
+            daily_token_cap: 0,
+            daily_request_cap: 0,
+            monthly_token_cap: 0,
+            daily_tokens_used: 0,
+            daily_requests_used: 0,
+            monthly_tokens_used: 0,
+            paused: false,
+            cooldown_until_unix: None,
+        };
+        let Ok(conn) = self.conn.lock() else {
+            return snapshot;
+        };
+        if let Ok((daily_tokens, daily_requests, monthly_tokens, paused, cooldown_until)) = conn.query_row(
+            "SELECT daily_tokens, daily_requests, monthly_tokens, paused, cooldown_until FROM ai_quotas WHERE provider = ?1",
+            params![prov],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)),
+        ) {
+            snapshot.daily_token_cap = daily_tokens.max(0) as u64;
+            snapshot.daily_request_cap = daily_requests.max(0) as u64;
+            snapshot.monthly_token_cap = monthly_tokens.max(0) as u64;
+            snapshot.paused = paused == 1;
+            if cooldown_until > 0 {
+                snapshot.cooldown_until_unix = Some(cooldown_until as u64);
+            }
+        }
+        if let Ok(health_until) = conn.query_row(
+            "SELECT cooldown_until_unix FROM provider_health WHERE provider_entry = ?1",
+            params![provider],
+            |r| r.get::<_, Option<i64>>(0),
+        ) {
+            if let Some(until) = health_until.filter(|v| *v > 0).map(|v| v as u64) {
+                snapshot.cooldown_until_unix = Some(
+                    snapshot
+                        .cooldown_until_unix
+                        .map(|existing| existing.max(until))
+                        .unwrap_or(until),
+                );
+            }
+        }
+        let day_start = start_of_utc_day();
+        let month_start = start_of_utc_month();
+        if let Ok((requests, tokens)) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(total_tokens), 0) FROM ai_usage_ledger WHERE provider = ?1 AND timestamp >= ?2",
+            params![prov, day_start],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        ) {
+            snapshot.daily_requests_used = requests.max(0) as u64;
+            snapshot.daily_tokens_used = tokens.max(0) as u64;
+        }
+        if let Ok(tokens) = conn.query_row(
+            "SELECT COALESCE(SUM(total_tokens), 0) FROM ai_usage_ledger WHERE provider = ?1 AND timestamp >= ?2",
+            params![prov, month_start],
+            |r| r.get::<_, i64>(0),
+        ) {
+            snapshot.monthly_tokens_used = tokens.max(0) as u64;
+        }
+        snapshot
+    }
+
     /// Check whether a provider is eligible for rotation based on pause, cooldown, daily/monthly quotas.
     pub fn available_for_rotation(&self, provider: &str) -> bool {
         let prov = provider.to_lowercase();
         if prov == "ollama" || prov.starts_with("local-ollama") {
             return true;
         }
-
-        let conn = match self.conn.lock() {
-            Ok(c) => c,
-            Err(_) => return true,
-        };
-
-        let quota_row: Option<(i64, i64, i64, i64, i64)> = conn
-            .query_row(
-                "SELECT daily_tokens, daily_requests, monthly_tokens, paused, cooldown_until FROM ai_quotas WHERE provider = ?1",
-                params![prov],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .ok();
-
-        let Some((daily_tok_limit, daily_req_limit, monthly_tok_limit, paused, cooldown_until)) = quota_row else {
-            return true;
-        };
-
-        if paused == 1 {
+        let snapshot = self.quota_snapshot(provider);
+        if snapshot.paused || snapshot.is_cooling_down(Utc::now().timestamp().max(0) as u64) {
             return false;
         }
-
-        let now = Utc::now().timestamp();
-        if cooldown_until > now {
+        if snapshot.daily_token_cap > 0 && snapshot.daily_tokens_used >= snapshot.daily_token_cap {
             return false;
         }
-
-        let day_start = start_of_utc_day();
-        if daily_tok_limit > 0 {
-            let used: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(SUM(total_tokens), 0) FROM ai_usage_ledger WHERE provider = ?1 AND timestamp >= ?2",
-                    params![prov, day_start],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            if used >= daily_tok_limit {
-                return false;
-            }
+        if snapshot.daily_request_cap > 0
+            && snapshot.daily_requests_used >= snapshot.daily_request_cap
+        {
+            return false;
         }
-
-        if daily_req_limit > 0 {
-            let reqs: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM ai_usage_ledger WHERE provider = ?1 AND timestamp >= ?2",
-                    params![prov, day_start],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            if reqs >= daily_req_limit {
-                return false;
-            }
+        if snapshot.monthly_token_cap > 0
+            && snapshot.monthly_tokens_used >= snapshot.monthly_token_cap
+        {
+            return false;
         }
-
-        if monthly_tok_limit > 0 {
-            let month_start = start_of_utc_month();
-            let used: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(SUM(total_tokens), 0) FROM ai_usage_ledger WHERE provider = ?1 AND timestamp >= ?2",
-                    params![prov, month_start],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            if used >= monthly_tok_limit {
-                return false;
-            }
-        }
-
         true
     }
 
@@ -734,6 +1149,10 @@ impl Ledger {
                 "UPDATE ai_quotas SET cooldown_until = 0 WHERE provider = ?1",
                 params![prov],
             );
+            let _ = conn.execute(
+                "UPDATE provider_health SET cooldown_until_unix = NULL, updated_at_ms = ?2 WHERE provider_entry = ?1",
+                params![provider, Utc::now().timestamp_millis()],
+            );
         }
     }
 
@@ -754,6 +1173,10 @@ impl Ledger {
             let _ = conn.execute(
                 "UPDATE ai_quotas SET paused = 0, cooldown_until = 0 WHERE provider = ?1",
                 params![prov],
+            );
+            let _ = conn.execute(
+                "UPDATE provider_health SET cooldown_until_unix = NULL, updated_at_ms = ?2 WHERE provider_entry = ?1",
+                params![provider, Utc::now().timestamp_millis()],
             );
         }
     }
@@ -812,14 +1235,30 @@ impl Ledger {
 
         let rows: Vec<(String, i64, i64, i64, i64, f64, i64)> = if let Some(p) = provider_filter {
             stmt.query_map(params![day_start, p.to_lowercase()], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
             })
             .ok()
             .map(|it| it.flatten().collect())
             .unwrap_or_default()
         } else {
             stmt.query_map(params![day_start], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
             })
             .ok()
             .map(|it| it.flatten().collect())
@@ -836,6 +1275,16 @@ impl Ledger {
                     )
                     .unwrap_or((0, 0, 0, 0));
 
+                let health_cd_until: i64 = conn
+                    .query_row(
+                        "SELECT cooldown_until_unix FROM provider_health WHERE provider_entry = ?1",
+                        params![prov],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                let cd_until = cd_until.max(health_cd_until);
                 let pct_tokens = if tok_q > 0 {
                     Some(((t_tok as f64 / tok_q as f64) * 1000.0).round() / 10.0)
                 } else {
@@ -935,7 +1384,18 @@ impl Ledger {
                     )
                     .ok();
                 let has_db_row = q_row.is_some();
-                let (tok_q, req_q, month_q, paused, cd_until) = q_row.unwrap_or((0, 0, 0, 0, 0));
+                let (tok_q, req_q, month_q, paused, quota_cd_until) =
+                    q_row.unwrap_or((0, 0, 0, 0, 0));
+                let health_cd_until: i64 = conn
+                    .query_row(
+                        "SELECT cooldown_until_unix FROM provider_health WHERE provider_entry = ?1",
+                        params![prov_name],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                let cd_until = quota_cd_until.max(health_cd_until);
 
                 let (daily_reqs, daily_toks): (i64, i64) = conn
                     .query_row(
@@ -1158,13 +1618,16 @@ impl Ledger {
                     && served_model_opt.is_some()
                     && req_label != srv_label;
 
-                let pair = stats.by_model.entry(pair_key).or_insert_with(|| ModelPairSummary {
-                    requested_model: req_label.clone(),
-                    served_model: srv_label.clone(),
-                    provider: provider.clone(),
-                    pricing_source: pricing_source.clone(),
-                    ..Default::default()
-                });
+                let pair = stats
+                    .by_model
+                    .entry(pair_key)
+                    .or_insert_with(|| ModelPairSummary {
+                        requested_model: req_label.clone(),
+                        served_model: srv_label.clone(),
+                        provider: provider.clone(),
+                        pricing_source: pricing_source.clone(),
+                        ..Default::default()
+                    });
                 pair.provider = provider;
                 pair.total_calls += 1;
                 if is_success {
@@ -1416,9 +1879,19 @@ mod tests {
 
         let caller = stats.by_caller.get("discord:729398719027478638").unwrap();
         assert_eq!(caller.total_calls, 2);
-        assert_eq!(caller.by_turn_type.get("agent_step").unwrap().total_calls, 1);
+        assert_eq!(
+            caller.by_turn_type.get("agent_step").unwrap().total_calls,
+            1
+        );
         assert_eq!(caller.by_turn_type.get("http_chat").unwrap().total_calls, 1);
-        assert_eq!(caller.by_model.get("openai/gpt-oss-20b").unwrap().total_calls, 2);
+        assert_eq!(
+            caller
+                .by_model
+                .get("openai/gpt-oss-20b")
+                .unwrap()
+                .total_calls,
+            2
+        );
 
         // Sum of by_model costs == sum of by_caller costs == totals
         let sum_model: f64 = stats.by_model.values().map(|v| v.estimated_cost_usd).sum();
@@ -1738,5 +2211,97 @@ mod tests {
             "harness_default (config.rs::default_quota_caps)"
         );
         assert_eq!(statuses[1].request_quota, 200);
+    }
+    #[test]
+    fn test_health_persistence_import_and_concurrent_updates() {
+        let dir = std::env::temp_dir().join(format!(
+            "harness-ledger-health-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ledger.sqlite3");
+        let state_path = dir.join("state.json");
+        std::fs::write(
+            &state_path,
+            r#"{"entries":{"groq":{"cooldown_until_unix":9999999999,"consecutive_failures":2,"last_error":"old","last_status":429}},"keys":{"groq:key-a":{"cooldown_until_unix":9999999999,"consecutive_failures":1,"last_error":"old","last_status":429}}}"#,
+        )
+        .unwrap();
+
+        {
+            let ledger = Ledger::open(Some(&db)).unwrap();
+            let migrated =
+                crate::health::import_state_json_if_present(&ledger, &state_path).unwrap();
+            assert!(migrated.is_some());
+            assert!(!state_path.exists());
+            assert!(migrated.unwrap().exists());
+            assert_eq!(
+                ledger.provider_health("groq").unwrap().consecutive_failures,
+                2
+            );
+            assert!(ledger.is_key_cooling_down("groq", "key-a"));
+
+            // Concurrent failure updates must not lose increments.
+            let mut handles = Vec::new();
+            for _ in 0..16 {
+                let clone = ledger.clone();
+                handles.push(std::thread::spawn(move || {
+                    clone.record_key_failure("groq", "key-b", 1, "boom", Some(500));
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            let snapshot = ledger.router_state_snapshot();
+            assert_eq!(snapshot.keys["groq:key-b"].consecutive_failures, 16);
+
+            ledger.record_full_with_ids(
+                "test",
+                "local",
+                "groq",
+                "model",
+                Some("model"),
+                Some("model"),
+                "key-a",
+                10,
+                5,
+                Some(0.0),
+                "table",
+                "success",
+                "http_chat",
+                Some(1),
+                None,
+                Some("req-1"),
+                Some("task-1"),
+                Some("run-1"),
+            );
+        }
+
+        let reopened = Ledger::open(Some(&db)).unwrap();
+        assert_eq!(
+            reopened
+                .provider_health("groq")
+                .unwrap()
+                .consecutive_failures,
+            2
+        );
+        let conn = reopened.conn.lock().unwrap();
+        let ids: (Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT request_id, task_id, run_id FROM ai_usage_ledger WHERE request_id = 'req-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            ids,
+            (
+                Some("req-1".to_string()),
+                Some("task-1".to_string()),
+                Some("run-1".to_string())
+            )
+        );
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

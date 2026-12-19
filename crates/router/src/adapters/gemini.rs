@@ -1,7 +1,7 @@
-use super::{CompletionResponse, ProviderAdapter, RateLimitSnapshot, ToolDefinition};
+use super::{CompletionResponse, ProviderAdapter, ProviderRequest, RateLimitSnapshot};
 use crate::config::PoolEntry;
 use crate::error::ProviderError;
-use agy_session::models::{CanonicalMessage, CanonicalSession, ContentPart, Role, ToolCall};
+use agy_session::models::{CanonicalMessage, ContentPart, Role, ToolCall};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tracing::{debug, warn};
@@ -49,20 +49,23 @@ fn gemini_parts(msg: &CanonicalMessage) -> Vec<Value> {
 
 #[async_trait]
 impl ProviderAdapter for GeminiAdapter {
+    fn protocol(&self) -> &str {
+        "gemini"
+    }
+
     async fn complete(
         &self,
         client: &reqwest::Client,
         entry: &PoolEntry,
         api_key: Option<&str>,
-        session: &CanonicalSession,
-        tools: &[ToolDefinition],
+        request: &ProviderRequest<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
         let base = entry.base_url.trim_end_matches('/');
-        let url = format!("{}/models/{}:generateContent", base, entry.model);
+        let url = format!("{}/models/{}:generateContent", base, request.model);
 
         let mut contents = Vec::new();
 
-        for msg in &session.messages {
+        for msg in request.messages {
             match msg.role {
                 Role::System => {}
                 Role::User => {
@@ -115,14 +118,15 @@ impl ProviderAdapter for GeminiAdapter {
             "contents": contents,
         });
 
-        if !session.system_prompt.is_empty() {
+        if !request.system_prompt.is_empty() {
             body["systemInstruction"] = json!({
-                "parts": [{ "text": session.system_prompt }]
+                "parts": [{ "text": request.system_prompt }]
             });
         }
 
-        if entry.supports_tools && !tools.is_empty() {
-            let decls: Vec<Value> = tools
+        if entry.supports_tools && !request.tools.is_empty() {
+            let decls: Vec<Value> = request
+                .tools
                 .iter()
                 .map(|t| {
                     json!({
@@ -158,7 +162,10 @@ impl ProviderAdapter for GeminiAdapter {
                 .and_then(|h| h.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
 
-            if status == 429 || text.contains("RESOURCE_EXHAUSTED") || text.to_lowercase().contains("quota") {
+            if status == 429
+                || text.contains("RESOURCE_EXHAUSTED")
+                || text.to_lowercase().contains("quota")
+            {
                 return Err(ProviderError::RateLimitOrQuota {
                     status,
                     retry_after,
@@ -180,15 +187,15 @@ impl ProviderAdapter for GeminiAdapter {
                     message: text,
                 });
             } else {
-                return Err(ProviderError::Other(format!(
-                    "HTTP {}: {}",
-                    status, text
-                )));
+                return Err(ProviderError::Other(format!("HTTP {}: {}", status, text)));
             }
         }
 
         let rate_limit = extract_gemini_rate_limits(&headers);
-        let res_json: Value = res.json().await.map_err(|e| ProviderError::Other(e.to_string()))?;
+        let res_json: Value = res
+            .json()
+            .await
+            .map_err(|e| ProviderError::Other(e.to_string()))?;
 
         let served_model = res_json
             .get("modelVersion")
@@ -215,7 +222,11 @@ impl ProviderAdapter for GeminiAdapter {
                     text_parts.push(txt);
                 }
                 if let Some(fc) = part.get("functionCall") {
-                    let name = fc.get("name").and_then(|n| n.as_str()).unwrap_or("unknown").to_string();
+                    let name = fc
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
                     let args = fc.get("args").cloned().unwrap_or(Value::Null);
                     tool_calls.push(ToolCall {
                         id: format!("call_gem_{}", idx),
@@ -334,7 +345,9 @@ mod tests {
             role: Role::User,
             content: "what is this?".to_string(),
             parts: vec![
-                ContentPart::Text { text: "what is this?".to_string() },
+                ContentPart::Text {
+                    text: "what is this?".to_string(),
+                },
                 ContentPart::ImageUrl {
                     url: "data:image/png;base64,abcd".to_string(),
                 },

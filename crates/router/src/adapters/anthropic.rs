@@ -1,22 +1,25 @@
-use super::{CompletionResponse, ProviderAdapter, RateLimitSnapshot, ToolDefinition};
+use super::{CompletionResponse, ProviderAdapter, ProviderRequest, RateLimitSnapshot};
 use crate::config::PoolEntry;
 use crate::error::ProviderError;
-use agy_session::models::{CanonicalMessage, CanonicalSession, Role, ToolCall};
+use agy_session::models::{Role, ToolCall};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use tracing::{debug, warn};
+use tracing::debug;
 
 pub struct AnthropicAdapter;
 
 #[async_trait]
 impl ProviderAdapter for AnthropicAdapter {
+    fn protocol(&self) -> &str {
+        "anthropic"
+    }
+
     async fn complete(
         &self,
         client: &reqwest::Client,
         entry: &PoolEntry,
         api_key: Option<&str>,
-        session: &CanonicalSession,
-        tools: &[ToolDefinition],
+        request: &ProviderRequest<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
         let base = entry.base_url.trim_end_matches('/');
         let url = if base.ends_with("/messages") {
@@ -30,7 +33,7 @@ impl ProviderAdapter for AnthropicAdapter {
 
         // Anthropic requires strictly alternating user and assistant messages.
         // Tool results are packaged inside a user message.
-        for msg in &session.messages {
+        for msg in request.messages {
             match msg.role {
                 Role::System => {
                     // System prompt is handled top-level in Anthropic
@@ -103,17 +106,18 @@ impl ProviderAdapter for AnthropicAdapter {
         }
 
         let mut body = json!({
-            "model": entry.model,
+            "model": request.model,
             "max_tokens": 8192,
             "messages": req_messages,
         });
 
-        if !session.system_prompt.is_empty() {
-            body["system"] = json!(session.system_prompt);
+        if !request.system_prompt.is_empty() {
+            body["system"] = json!(request.system_prompt);
         }
 
-        if entry.supports_tools && !tools.is_empty() {
-            let tools_json: Vec<Value> = tools
+        if entry.supports_tools && !request.tools.is_empty() {
+            let tools_json: Vec<Value> = request
+                .tools
                 .iter()
                 .map(|t| {
                     json!({
@@ -151,7 +155,11 @@ impl ProviderAdapter for AnthropicAdapter {
                 .and_then(|h| h.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
 
-            if status == 429 || status == 529 || text.contains("rate_limit_error") || text.contains("overloaded_error") {
+            if status == 429
+                || status == 529
+                || text.contains("rate_limit_error")
+                || text.contains("overloaded_error")
+            {
                 return Err(ProviderError::RateLimitOrQuota {
                     status,
                     retry_after,
@@ -173,15 +181,15 @@ impl ProviderAdapter for AnthropicAdapter {
                     message: text,
                 });
             } else {
-                return Err(ProviderError::Other(format!(
-                    "HTTP {}: {}",
-                    status, text
-                )));
+                return Err(ProviderError::Other(format!("HTTP {}: {}", status, text)));
             }
         }
 
         let rate_limit = extract_anthropic_rate_limits(&headers);
-        let res_json: Value = res.json().await.map_err(|e| ProviderError::Other(e.to_string()))?;
+        let res_json: Value = res
+            .json()
+            .await
+            .map_err(|e| ProviderError::Other(e.to_string()))?;
 
         let served_model = res_json
             .get("model")
@@ -200,8 +208,16 @@ impl ProviderAdapter for AnthropicAdapter {
                         text_parts.push(t);
                     }
                 } else if block_type == "tool_use" {
-                    let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("call_gen").to_string();
-                    let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
+                    let id = block
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("call_gen")
+                        .to_string();
+                    let name = block
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
                     let input = block.get("input").cloned().unwrap_or(Value::Null);
 
                     tool_calls.push(ToolCall {
@@ -236,7 +252,9 @@ impl ProviderAdapter for AnthropicAdapter {
     }
 }
 
-fn extract_anthropic_rate_limits(headers: &reqwest::header::HeaderMap) -> Option<RateLimitSnapshot> {
+fn extract_anthropic_rate_limits(
+    headers: &reqwest::header::HeaderMap,
+) -> Option<RateLimitSnapshot> {
     let parse_u64 = |name: &str| -> Option<u64> {
         headers
             .get(name)

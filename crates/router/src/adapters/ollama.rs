@@ -1,8 +1,8 @@
-use super::{CompletionResponse, ProviderAdapter, ToolDefinition};
+use super::{CompletionResponse, ProviderAdapter, ProviderRequest};
 use crate::config::PoolEntry;
 use crate::error::ProviderError;
 use crate::negotiator::normalize_ollama_base;
-use agy_session::models::{CanonicalSession, Role, ToolCall};
+use agy_session::models::{Role, ToolCall};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -19,22 +19,25 @@ pub struct OllamaAdapter;
 
 #[async_trait]
 impl ProviderAdapter for OllamaAdapter {
+    fn protocol(&self) -> &str {
+        "ollama"
+    }
+
     async fn complete(
         &self,
         _client: &reqwest::Client,
         entry: &PoolEntry,
         _api_key: Option<&str>,
-        session: &CanonicalSession,
-        tools: &[ToolDefinition],
+        request: &ProviderRequest<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
         let mut req_messages = Vec::new();
-        if !session.system_prompt.is_empty() {
+        if !request.system_prompt.is_empty() {
             req_messages.push(json!({
                 "role": "system",
-                "content": session.system_prompt
+                "content": request.system_prompt
             }));
         }
-        for msg in &session.messages {
+        for msg in request.messages {
             let role_str = match msg.role {
                 Role::System => "system",
                 Role::User => "user",
@@ -47,9 +50,10 @@ impl ProviderAdapter for OllamaAdapter {
             }));
         }
 
-        let tools_json: Option<Vec<Value>> = if entry.supports_tools && !tools.is_empty() {
+        let tools_json: Option<Vec<Value>> = if entry.supports_tools && !request.tools.is_empty() {
             Some(
-                tools
+                request
+                    .tools
                     .iter()
                     .map(|t| {
                         json!({
@@ -69,7 +73,7 @@ impl ProviderAdapter for OllamaAdapter {
 
         chat_ollama_raw_with_timeout(
             &entry.base_url,
-            &entry.model,
+            &request.model,
             &req_messages,
             tools_json.as_deref(),
             None,
@@ -408,7 +412,14 @@ mod tests {
             "timeout must classify failover so pool cascades"
         );
         assert!(elapsed < Duration::from_secs(2), "elapsed {:?}", elapsed);
-        // No /api/generate retry after a chat timeout.
+        // No /api/generate retry after a chat timeout. Wait briefly for
+        // the accept task to be scheduled before sampling the counter.
+        for _ in 0..50 {
+            if accepts.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

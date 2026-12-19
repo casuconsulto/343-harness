@@ -1,10 +1,13 @@
 use crate::capabilities::supports_image;
 use crate::config::PoolEntry;
+use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, warn};
 
 /// Pricing metadata resolved by the negotiator for a model.
@@ -76,11 +79,131 @@ pub struct OllamaLiveness {
     pub checked_at_unix: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedModel {
+    pub id: String,
+    pub pricing: ModelPricing,
+    pub context_length: Option<usize>,
+    pub supports_tools: bool,
+    pub supports_vision: bool,
+    pub stale_metadata: bool,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelListResult {
+    pub models: Vec<NegotiatedModel>,
+    pub stale: bool,
+    pub detail: Option<String>,
+}
+
+#[async_trait]
+pub trait ModelFetcher: Send + Sync {
+    async fn fetch_models(&self, client: &Client, entry: &PoolEntry) -> Vec<NegotiatedModel>;
+    async fn check_ollama_liveness(&self, base_url: &str) -> OllamaLiveness;
+}
+
+pub struct ProductionModelFetcher;
+
+#[async_trait]
+impl ModelFetcher for ProductionModelFetcher {
+    async fn fetch_models(&self, client: &Client, entry: &PoolEntry) -> Vec<NegotiatedModel> {
+        match entry.protocol.as_str() {
+            "ollama" => {
+                let live = probe_ollama_liveness(&entry.base_url).await;
+                ollama_models_from_liveness(entry, &live)
+            }
+            "gemini" => fetch_gemini_models_standalone(client, entry).await,
+            "openai" => fetch_openai_models_standalone(client, entry).await,
+            // Anthropic has no model-list call in this harness; unknown
+            // protocols must not silently use the OpenAI fetcher.
+            _ => Vec::new(),
+        }
+    }
+
+    async fn check_ollama_liveness(&self, base_url: &str) -> OllamaLiveness {
+        probe_ollama_liveness(base_url).await
+    }
+}
+
+fn ollama_models_from_liveness(entry: &PoolEntry, live: &OllamaLiveness) -> Vec<NegotiatedModel> {
+    if !live.up {
+        return Vec::new();
+    }
+    live.models
+        .iter()
+        .map(|id| NegotiatedModel {
+            id: id.clone(),
+            provider: entry.name.clone(),
+            protocol: "ollama".to_string(),
+            input_cost_per_m: Some(0.0),
+            output_cost_per_m: Some(0.0),
+            context_length: Some(entry.context_window),
+            supports_tools: entry.model_supports_tools(id),
+            supports_vision: supports_image(id),
+            pricing_source: "local_free".to_string(),
+        })
+        .collect()
+}
+
+async fn probe_ollama_liveness(base_url: &str) -> OllamaLiveness {
+    let normalized = normalize_ollama_base(base_url);
+    let probe_client = Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap_or_default();
+    let tags_url = format!("{}/api/tags", normalized);
+    let now_unix = chrono::Utc::now().timestamp();
+    match probe_client.get(&tags_url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let mut models = Vec::new();
+            if let Ok(json) = resp.json::<Value>().await {
+                if let Some(arr) = json.get("models").and_then(|v| v.as_array()) {
+                    for m in arr {
+                        if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
+                            if !is_excluded_non_chat_model(name) {
+                                models.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            OllamaLiveness {
+                up: true,
+                base_url: normalized,
+                models,
+                checked_at_unix: now_unix,
+            }
+        }
+        Ok(resp) => {
+            debug!("Ollama probe {} returned HTTP {}", tags_url, resp.status());
+            OllamaLiveness {
+                up: false,
+                base_url: normalized,
+                models: Vec::new(),
+                checked_at_unix: now_unix,
+            }
+        }
+        Err(e) => {
+            debug!("Ollama probe {} unreachable: {}", tags_url, e);
+            OllamaLiveness {
+                up: false,
+                base_url: normalized,
+                models: Vec::new(),
+                checked_at_unix: now_unix,
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 struct CachedProviderModels {
     fetched_at: Instant,
     models: Vec<NegotiatedModel>,
 }
 
+#[derive(Clone)]
 struct CachedLiveness {
     checked_at: Instant,
     status: OllamaLiveness,
@@ -88,10 +211,18 @@ struct CachedLiveness {
 
 /// Discovers live models from providers, caches them with a TTL, and selects the
 /// cheapest capable model when a request or config omits an explicit model name.
+///
+/// Cloneable and `&self` throughout: cache reads use `RwLock`, refresh is
+/// singleflight per entry, and different entries refresh in parallel.
+#[derive(Clone)]
 pub struct ModelNegotiator {
-    cache: HashMap<String, CachedProviderModels>,
-    ollama_liveness: HashMap<String, CachedLiveness>,
+    cache: Arc<RwLock<HashMap<String, CachedProviderModels>>>,
+    ollama_liveness: Arc<RwLock<HashMap<String, CachedLiveness>>>,
+    refresh_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    liveness_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    fetcher: Arc<dyn ModelFetcher>,
     model_ttl: Duration,
+    stale_ttl: Duration,
     liveness_up_ttl: Duration,
     liveness_down_ttl: Duration,
 }
@@ -104,80 +235,44 @@ impl Default for ModelNegotiator {
 
 impl ModelNegotiator {
     pub fn new() -> Self {
+        Self::with_fetcher(Arc::new(ProductionModelFetcher))
+    }
+
+    pub fn with_fetcher(fetcher: Arc<dyn ModelFetcher>) -> Self {
         Self {
-            cache: HashMap::new(),
-            ollama_liveness: HashMap::new(),
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            ollama_liveness: Arc::new(RwLock::new(HashMap::new())),
+            refresh_locks: Arc::new(Mutex::new(HashMap::new())),
+            liveness_locks: Arc::new(Mutex::new(HashMap::new())),
+            fetcher,
             model_ttl: Duration::from_secs(15 * 60),
+            stale_ttl: Duration::from_secs(60 * 60),
             liveness_up_ttl: Duration::from_secs(60),
             liveness_down_ttl: Duration::from_secs(30),
         }
     }
 
-    /// Cached fast liveness probe against an Ollama endpoint (`/api/tags`, 2s connect timeout).
-    pub async fn check_ollama_liveness(&mut self, base_url: &str) -> OllamaLiveness {
+    async fn lock_for(locks: &Mutex<HashMap<String, Arc<Mutex<()>>>>, key: &str) -> Arc<Mutex<()>> {
+        let mut guard = locks.lock().await;
+        guard
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Cached fast liveness probe against an Ollama endpoint.
+    pub async fn check_ollama_liveness(&self, base_url: &str) -> OllamaLiveness {
         let normalized = normalize_ollama_base(base_url);
-        if let Some(cached) = self.ollama_liveness.get(&normalized) {
-            let ttl = if cached.status.up {
-                self.liveness_up_ttl
-            } else {
-                self.liveness_down_ttl
-            };
-            if cached.checked_at.elapsed() < ttl {
-                return cached.status.clone();
-            }
+        if let Some(status) = self.cached_liveness(&normalized).await {
+            return status;
         }
-
-        let probe_client = Client::builder()
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(3))
-            .build()
-            .unwrap_or_default();
-
-        let tags_url = format!("{}/api/tags", normalized);
-        let now_unix = chrono::Utc::now().timestamp();
-
-        let status = match probe_client.get(&tags_url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let mut models = Vec::new();
-                if let Ok(json) = resp.json::<Value>().await {
-                    if let Some(arr) = json.get("models").and_then(|v| v.as_array()) {
-                        for m in arr {
-                            if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
-                                if !is_excluded_non_chat_model(name) {
-                                    models.push(name.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-                OllamaLiveness {
-                    up: true,
-                    base_url: normalized.clone(),
-                    models,
-                    checked_at_unix: now_unix,
-                }
-            }
-            Ok(resp) => {
-                debug!("Ollama probe {} returned HTTP {}", tags_url, resp.status());
-                OllamaLiveness {
-                    up: false,
-                    base_url: normalized.clone(),
-                    models: Vec::new(),
-                    checked_at_unix: now_unix,
-                }
-            }
-            Err(e) => {
-                debug!("Ollama probe {} unreachable: {}", tags_url, e);
-                OllamaLiveness {
-                    up: false,
-                    base_url: normalized.clone(),
-                    models: Vec::new(),
-                    checked_at_unix: now_unix,
-                }
-            }
-        };
-
-        self.ollama_liveness.insert(
+        let lock = Self::lock_for(&self.liveness_locks, &normalized).await;
+        let _guard = lock.lock().await;
+        if let Some(status) = self.cached_liveness(&normalized).await {
+            return status;
+        }
+        let status = self.fetcher.check_ollama_liveness(&normalized).await;
+        self.ollama_liveness.write().await.insert(
             normalized,
             CachedLiveness {
                 checked_at: Instant::now(),
@@ -187,24 +282,59 @@ impl ModelNegotiator {
         status
     }
 
-    /// Returns cached or freshly negotiated models for a single pool entry.
+    async fn cached_liveness(&self, normalized: &str) -> Option<OllamaLiveness> {
+        let cache = self.ollama_liveness.read().await;
+        let cached = cache.get(normalized)?;
+        let ttl = if cached.status.up {
+            self.liveness_up_ttl
+        } else {
+            self.liveness_down_ttl
+        };
+        if cached.checked_at.elapsed() < ttl {
+            Some(cached.status.clone())
+        } else {
+            None
+        }
+    }
+
     pub async fn models_for_entry(
-        &mut self,
+        &self,
         client: &Client,
         entry: &PoolEntry,
     ) -> Vec<NegotiatedModel> {
-        if let Some(cached) = self.cache.get(&entry.name) {
-            if cached.fetched_at.elapsed() < self.model_ttl {
-                return cached.models.clone();
-            }
+        self.models_for_entry_with_status(client, entry)
+            .await
+            .models
+    }
+
+    pub async fn models_for_entry_with_status(
+        &self,
+        client: &Client,
+        entry: &PoolEntry,
+    ) -> ModelListResult {
+        if let Some(cached) = self.fresh_cached_models(&entry.name).await {
+            return ModelListResult {
+                models: cached,
+                stale: false,
+                detail: None,
+            };
+        }
+
+        let lock = Self::lock_for(&self.refresh_locks, &entry.name).await;
+        let _guard = lock.lock().await;
+        if let Some(cached) = self.fresh_cached_models(&entry.name).await {
+            return ModelListResult {
+                models: cached,
+                stale: false,
+                detail: None,
+            };
         }
 
         let fetch_started = Instant::now();
-        let models = match entry.protocol.as_str() {
-            "ollama" => self.fetch_ollama_models(entry).await,
-            "gemini" => fetch_gemini_models_standalone(client, entry).await,
-            "anthropic" => Vec::new(),
-            _ => fetch_openai_models_standalone(client, entry).await,
+        let models = if entry.protocol == "ollama" {
+            self.fetch_ollama_models(entry).await
+        } else {
+            self.fetcher.fetch_models(client, entry).await
         };
         if models.is_empty() {
             warn!(
@@ -213,87 +343,158 @@ impl ModelNegotiator {
                 entry.protocol,
                 fetch_started.elapsed().as_millis()
             );
-        } else {
-            tracing::info!(
-                "[negotiate] entry={} protocol={} models={} dur_ms={}",
-                entry.name,
-                entry.protocol,
-                models.len(),
-                fetch_started.elapsed().as_millis()
-            );
+            if let Some(stale) = self.stale_cached_models(&entry.name).await {
+                return ModelListResult {
+                    models: stale,
+                    stale: true,
+                    detail: Some(format!(
+                        "using stale model metadata for entry '{}' after refresh returned no models",
+                        entry.name
+                    )),
+                };
+            }
+            return ModelListResult {
+                models: Vec::new(),
+                stale: false,
+                detail: Some(format!(
+                    "model negotiation returned no models for entry '{}'",
+                    entry.name
+                )),
+            };
         }
 
-        if !models.is_empty() {
-            self.cache.insert(
-                entry.name.clone(),
-                CachedProviderModels {
-                    fetched_at: Instant::now(),
-                    models: models.clone(),
-                },
-            );
+        tracing::info!(
+            "[negotiate] entry={} protocol={} models={} dur_ms={}",
+            entry.name,
+            entry.protocol,
+            models.len(),
+            fetch_started.elapsed().as_millis()
+        );
+        self.cache.write().await.insert(
+            entry.name.clone(),
+            CachedProviderModels {
+                fetched_at: Instant::now(),
+                models: models.clone(),
+            },
+        );
+        ModelListResult {
+            models,
+            stale: false,
+            detail: None,
         }
-        models
     }
 
-    /// Negotiates the cheapest capable model for `entry` and carries its pricing through.
-    /// If `entry.model` is explicitly non-empty and not `"auto"`, returns it with its cached or table pricing.
-    pub async fn resolve_model_with_pricing(
-        &mut self,
+    async fn fresh_cached_models(&self, entry_name: &str) -> Option<Vec<NegotiatedModel>> {
+        let cache = self.cache.read().await;
+        let cached = cache.get(entry_name)?;
+        if cached.fetched_at.elapsed() < self.model_ttl {
+            Some(cached.models.clone())
+        } else {
+            None
+        }
+    }
+
+    async fn stale_cached_models(&self, entry_name: &str) -> Option<Vec<NegotiatedModel>> {
+        let cache = self.cache.read().await;
+        let cached = cache.get(entry_name)?;
+        if cached.fetched_at.elapsed() < self.stale_ttl && !cached.models.is_empty() {
+            Some(cached.models.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Resolve a model for an entry, carrying pricing and capability
+    /// metadata. A config-pinned model bypasses autopick filters except
+    /// the vision check the old router applied.
+    pub async fn resolve_model(
+        &self,
         client: &Client,
         entry: &PoolEntry,
         requires_tools: bool,
         requires_image: bool,
-    ) -> Option<(String, ModelPricing)> {
+    ) -> Option<ResolvedModel> {
         let configured = entry.model.trim();
         if !configured.is_empty() && !configured.eq_ignore_ascii_case("auto") {
-            // Pinned model: it is the only model this entry can serve, so
-            // an image request it cannot do means the entry cannot serve
-            // this request at all — return None and let the router move on.
             if requires_image {
                 let capable = self
                     .cached_supports_vision(&entry.name, configured)
+                    .await
                     .unwrap_or_else(|| supports_image(configured));
                 if !capable {
                     return None;
                 }
             }
-            let pricing = self.pricing_for_cached_model(&entry.name, &entry.protocol, configured);
-            return Some((configured.to_string(), pricing));
+            let cached = self.cached_model(&entry.name, configured).await;
+            return Some(ResolvedModel {
+                id: configured.to_string(),
+                pricing: self
+                    .pricing_for_cached_model(&entry.name, &entry.protocol, configured)
+                    .await,
+                context_length: cached
+                    .as_ref()
+                    .and_then(|m| m.context_length)
+                    .or(Some(entry.context_window)),
+                supports_tools: cached
+                    .as_ref()
+                    .map(|m| m.supports_tools)
+                    .unwrap_or_else(|| entry.model_supports_tools(configured)),
+                supports_vision: cached
+                    .as_ref()
+                    .map(|m| m.supports_vision)
+                    .unwrap_or_else(|| supports_image(configured)),
+                stale_metadata: false,
+                detail: None,
+            });
         }
 
-        let models = self.models_for_entry(client, entry).await;
-        let picked = select_autopick(models, entry, requires_tools, requires_image)?;
+        let list = self.models_for_entry_with_status(client, entry).await;
+        let picked = select_autopick(list.models, entry, requires_tools, requires_image)?;
         debug!(
             "[negotiator] Selected model '{}' for entry '{}' (pricing_source={})",
             picked.id, entry.name, picked.pricing_source
         );
-        Some((
-            picked.id.clone(),
-            ModelPricing {
+        Some(ResolvedModel {
+            id: picked.id.clone(),
+            pricing: ModelPricing {
                 input_cost_per_m: picked.input_cost_per_m,
                 output_cost_per_m: picked.output_cost_per_m,
                 pricing_source: picked.pricing_source.clone(),
             },
-        ))
-    }
-
-    /// Look up a cached model's vision flag (no network call): `Some` when
-    /// this entry's negotiated list already contains the model id,
-    /// `None` when the cache has nothing to say — callers fall back to
-    /// the capability table then.
-    pub fn cached_supports_vision(&self, entry_name: &str, model_id: &str) -> Option<bool> {
-        self.cache.get(entry_name).and_then(|cached| {
-            cached
-                .models
-                .iter()
-                .find(|m| m.id == model_id)
-                .map(|m| m.supports_vision)
+            context_length: picked.context_length.or(Some(entry.context_window)),
+            supports_tools: picked.supports_tools,
+            supports_vision: picked.supports_vision,
+            stale_metadata: list.stale,
+            detail: list.detail,
         })
     }
 
-    /// Look up pricing for `model_id` in the already-populated in-memory cache (no network call),
-    /// falling back to the provider pricing table.
-    pub fn pricing_for_cached_model(
+    pub async fn resolve_model_with_pricing(
+        &self,
+        client: &Client,
+        entry: &PoolEntry,
+        requires_tools: bool,
+        requires_image: bool,
+    ) -> Option<(String, ModelPricing)> {
+        self.resolve_model(client, entry, requires_tools, requires_image)
+            .await
+            .map(|resolved| (resolved.id, resolved.pricing))
+    }
+
+    async fn cached_model(&self, entry_name: &str, model_id: &str) -> Option<NegotiatedModel> {
+        let cache = self.cache.read().await;
+        cache
+            .get(entry_name)
+            .and_then(|cached| cached.models.iter().find(|m| m.id == model_id).cloned())
+    }
+
+    pub async fn cached_supports_vision(&self, entry_name: &str, model_id: &str) -> Option<bool> {
+        self.cached_model(entry_name, model_id)
+            .await
+            .map(|m| m.supports_vision)
+    }
+
+    pub async fn pricing_for_cached_model(
         &self,
         entry_name: &str,
         protocol: &str,
@@ -306,23 +507,23 @@ impl ModelNegotiator {
                 pricing_source: "local_free".to_string(),
             };
         }
-        if let Some(cached) = self.cache.get(entry_name) {
-            // Exact match first, then the `~`-canonicalised id: a provider
-            // may echo `~x` where `/v1/models` advertised `x` (or vice
-            // versa), and that must not silently drop advertised pricing
-            // to the table fallback. See `ledger::canonical_model_id`.
-            let canonical = crate::ledger::canonical_model_id(model_id);
-            if let Some(found) = cached
-                .models
-                .iter()
-                .find(|m| m.id == model_id || m.id == canonical)
-            {
-                return ModelPricing {
-                    input_cost_per_m: found.input_cost_per_m,
-                    output_cost_per_m: found.output_cost_per_m,
-                    pricing_source: found.pricing_source.clone(),
-                };
-            }
+        let canonical = crate::ledger::canonical_model_id(model_id);
+        let cached = {
+            let cache = self.cache.read().await;
+            cache.get(entry_name).and_then(|cached| {
+                cached
+                    .models
+                    .iter()
+                    .find(|m| m.id == model_id || m.id == canonical)
+                    .cloned()
+            })
+        };
+        if let Some(found) = cached {
+            return ModelPricing {
+                input_cost_per_m: found.input_cost_per_m,
+                output_cost_per_m: found.output_cost_per_m,
+                pricing_source: found.pricing_source.clone(),
+            };
         }
         let (in_c, out_c, src) = pricing_for_provider_model(protocol, model_id);
         ModelPricing {
@@ -332,132 +533,92 @@ impl ModelNegotiator {
         }
     }
 
-    /// Negotiates the cheapest capable model for `entry`.
-    /// If `entry.model` is explicitly non-empty and not `"auto"`, returns it directly.
     pub async fn resolve_model_for_entry(
-        &mut self,
+        &self,
         client: &Client,
         entry: &PoolEntry,
         requires_tools: bool,
         requires_image: bool,
     ) -> Option<String> {
-        self.resolve_model_with_pricing(client, entry, requires_tools, requires_image)
+        self.resolve_model(client, entry, requires_tools, requires_image)
             .await
-            .map(|(m, _)| m)
+            .map(|resolved| resolved.id)
     }
 
-    /// Aggregates live negotiated models across all configured pool entries for `GET /v1/models`
-    /// using parallel per-provider fetches (4s timeout each) so slow providers never stall the list.
+    /// Aggregates negotiated models across configured entries. Entries
+    /// refresh in parallel; same-entry refreshes are singleflight.
     pub async fn list_all_models(
-        &mut self,
+        &self,
         client: &Client,
         pool: &[PoolEntry],
     ) -> Vec<NegotiatedModel> {
-        let mut all = Vec::new();
-        let mut to_fetch = Vec::new();
-
+        let mut join_set = tokio::task::JoinSet::new();
         for entry in pool {
-            if let Some(cached) = self.cache.get(&entry.name) {
-                if cached.fetched_at.elapsed() < self.model_ttl {
-                    all.extend(cached.models.clone());
-                    continue;
-                }
+            if entry.protocol != "ollama" && !entry.is_configured() {
+                continue;
             }
-            if entry.protocol == "ollama" {
-                let models = self.fetch_ollama_models(entry).await;
-                if !models.is_empty() {
-                    self.cache.insert(
-                        entry.name.clone(),
-                        CachedProviderModels {
-                            fetched_at: Instant::now(),
-                            models: models.clone(),
-                        },
-                    );
-                    all.extend(models);
+            let negotiator = self.clone();
+            let client = client.clone();
+            let entry = entry.clone();
+            join_set.spawn(async move {
+                let mut models = negotiator.models_for_entry(&client, &entry).await;
+                if models.is_empty()
+                    && !entry.model.trim().is_empty()
+                    && !entry.model.eq_ignore_ascii_case("auto")
+                {
+                    let (in_c, out_c, src) =
+                        pricing_for_provider_model(&entry.protocol, &entry.model);
+                    models.push(NegotiatedModel {
+                        id: entry.model.clone(),
+                        provider: entry.name.clone(),
+                        protocol: entry.protocol.clone(),
+                        input_cost_per_m: in_c,
+                        output_cost_per_m: out_c,
+                        context_length: Some(entry.context_window),
+                        supports_tools: entry.supports_tools,
+                        supports_vision: supports_image(&entry.model),
+                        pricing_source: src.to_string(),
+                    });
                 }
-            } else if entry.is_configured() {
-                to_fetch.push(entry.clone());
-            }
+                models
+            });
         }
 
-        if !to_fetch.is_empty() {
-            let mut join_set = tokio::task::JoinSet::new();
-            for entry in to_fetch {
-                let c = client.clone();
-                join_set.spawn(async move {
-                    let models = match entry.protocol.as_str() {
-                        "gemini" => fetch_gemini_models_standalone(&c, &entry).await,
-                        "anthropic" => Vec::new(),
-                        _ => fetch_openai_models_standalone(&c, &entry).await,
-                    };
-                    (entry, models)
-                });
-            }
-
-            while let Some(res) = join_set.join_next().await {
-                if let Ok((entry, mut models)) = res {
-                    if !models.is_empty() {
-                        self.cache.insert(
-                            entry.name.clone(),
-                            CachedProviderModels {
-                                fetched_at: Instant::now(),
-                                models: models.clone(),
-                            },
-                        );
-                    } else if !entry.model.trim().is_empty() && entry.model != "auto" {
-                        let (in_c, out_c, src) =
-                            pricing_for_provider_model(&entry.protocol, &entry.model);
-                        models.push(NegotiatedModel {
-                            id: entry.model.clone(),
-                            provider: entry.name.clone(),
-                            protocol: entry.protocol.clone(),
-                            input_cost_per_m: in_c,
-                            output_cost_per_m: out_c,
-                            context_length: Some(entry.context_window),
-                            supports_tools: entry.supports_tools,
-                            supports_vision: supports_image(&entry.model),
-                            pricing_source: src.to_string(),
-                        });
-                    }
-                    all.extend(models);
-                }
+        let mut all = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(models) = res {
+                all.extend(models);
             }
         }
-
         all.sort_by(|a, b| {
             a.sort_cost()
                 .partial_cmp(&b.sort_cost())
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.provider.cmp(&b.provider))
+                .then_with(|| a.id.cmp(&b.id))
         });
         all
     }
 
-    async fn fetch_ollama_models(&mut self, entry: &PoolEntry) -> Vec<NegotiatedModel> {
+    async fn fetch_ollama_models(&self, entry: &PoolEntry) -> Vec<NegotiatedModel> {
         let live = self.check_ollama_liveness(&entry.base_url).await;
-        if !live.up {
-            return Vec::new();
-        }
-        live.models
-            .into_iter()
-            .map(|id| {
-                let vision = supports_image(&id);
-                // Per-model tool capability: entry config override or
-                // seeded family table, never entry-blanket true.
-                let tools = entry.model_supports_tools(&id);
-                NegotiatedModel {
-                    id,
-                    provider: entry.name.clone(),
-                    protocol: "ollama".to_string(),
-                    input_cost_per_m: Some(0.0),
-                    output_cost_per_m: Some(0.0),
-                    context_length: Some(entry.context_window),
-                    supports_tools: tools,
-                    supports_vision: vision,
-                    pricing_source: "local_free".to_string(),
-                }
-            })
-            .collect()
+        ollama_models_from_liveness(entry, &live)
+    }
+
+    #[cfg(test)]
+    async fn seed_cache_for_test(
+        &self,
+        entry_name: &str,
+        models: Vec<NegotiatedModel>,
+        age: Duration,
+    ) {
+        self.cache.write().await.insert(
+            entry_name.to_string(),
+            CachedProviderModels {
+                fetched_at: Instant::now() - age,
+                models,
+            },
+        );
     }
 }
 
@@ -471,7 +632,7 @@ impl ModelNegotiator {
 /// sort is stable, so unlisted equal-cost models keep discovery
 /// (`/api/tags`) order. Explicitly requested/pinned models never
 /// reach here — `resolve_model_with_pricing` returns them first.
-pub fn select_autopick(
+pub(crate) fn select_autopick(
     models: Vec<NegotiatedModel>,
     entry: &PoolEntry,
     requires_tools: bool,
@@ -891,7 +1052,7 @@ mod tests {
         // Pinned/named model bypasses autopick filters entirely.
         let mut e = local_entry();
         e.model = "phi4-mini:latest".to_string();
-        let mut neg = ModelNegotiator::new();
+        let neg = ModelNegotiator::new();
         let client = Client::new();
         let (picked, _) = neg
             .resolve_model_with_pricing(&client, &e, true, false)
@@ -910,5 +1071,151 @@ mod tests {
         assert!(!is_excluded_non_chat_model(
             "meta-llama/llama-3.3-70b-instruct:free"
         ));
+    }
+    struct FakeFetcher {
+        calls: std::sync::atomic::AtomicUsize,
+        barrier: Option<Arc<tokio::sync::Barrier>>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl ModelFetcher for FakeFetcher {
+        async fn fetch_models(&self, _client: &Client, entry: &PoolEntry) -> Vec<NegotiatedModel> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(barrier) = &self.barrier {
+                barrier.wait().await;
+            }
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Vec::new();
+            }
+            vec![NegotiatedModel {
+                id: format!("{}-model", entry.name),
+                provider: entry.name.clone(),
+                protocol: entry.protocol.clone(),
+                input_cost_per_m: Some(0.0),
+                output_cost_per_m: Some(0.0),
+                context_length: Some(128_000),
+                supports_tools: true,
+                supports_vision: false,
+                pricing_source: "advertised".to_string(),
+            }]
+        }
+
+        async fn check_ollama_liveness(&self, base_url: &str) -> OllamaLiveness {
+            OllamaLiveness {
+                up: true,
+                base_url: normalize_ollama_base(base_url),
+                models: vec!["llama3.1:8b".to_string()],
+                checked_at_unix: 0,
+            }
+        }
+    }
+
+    fn cloud_entry(name: &str) -> PoolEntry {
+        let mut e = generate_sample_config().pool.remove(2);
+        e.name = name.to_string();
+        e.model = String::new();
+        e
+    }
+
+    #[tokio::test]
+    async fn test_negotiator_singleflight_same_entry() {
+        let fetcher = Arc::new(FakeFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            barrier: Some(Arc::new(tokio::sync::Barrier::new(2))),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let neg = ModelNegotiator::with_fetcher(fetcher.clone());
+        let entry = cloud_entry("entry-a");
+        let client = Client::new();
+        let first = {
+            let neg = neg.clone();
+            let entry = entry.clone();
+            let client = client.clone();
+            tokio::spawn(async move { neg.models_for_entry(&client, &entry).await })
+        };
+        // Let the first caller enter the fetcher, then join with a second
+        // caller and release the barrier from the test task. If refresh
+        // were not singleflight, the second caller would fetch too.
+        tokio::task::yield_now().await;
+        let second = {
+            let neg = neg.clone();
+            let entry = entry.clone();
+            let client = client.clone();
+            tokio::spawn(async move { neg.models_for_entry(&client, &entry).await })
+        };
+        tokio::task::yield_now().await;
+        fetcher.barrier.as_ref().unwrap().wait().await;
+        assert_eq!(first.await.unwrap().len(), 1);
+        assert_eq!(second.await.unwrap().len(), 1);
+        assert_eq!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_negotiator_parallel_different_entries() {
+        let fetcher = Arc::new(FakeFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            barrier: Some(Arc::new(tokio::sync::Barrier::new(2))),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let neg = ModelNegotiator::with_fetcher(fetcher.clone());
+        let client = Client::new();
+        let a = {
+            let neg = neg.clone();
+            let client = client.clone();
+            tokio::spawn(
+                async move { neg.models_for_entry(&client, &cloud_entry("entry-a")).await },
+            )
+        };
+        let b = {
+            let neg = neg.clone();
+            let client = client.clone();
+            tokio::spawn(
+                async move { neg.models_for_entry(&client, &cloud_entry("entry-b")).await },
+            )
+        };
+        // Both fetches must arrive at the barrier; a global refresh lock
+        // would deadlock here.
+        let (ra, rb) = tokio::time::timeout(Duration::from_secs(5), async {
+            (a.await.unwrap(), b.await.unwrap())
+        })
+        .await
+        .unwrap();
+        assert_eq!(ra[0].provider, "entry-a");
+        assert_eq!(rb[0].provider, "entry-b");
+        assert_eq!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_negotiator_stale_if_error() {
+        let fetcher = Arc::new(FakeFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            barrier: None,
+            fail: std::sync::atomic::AtomicBool::new(true),
+        });
+        let neg = ModelNegotiator::with_fetcher(fetcher);
+        let entry = cloud_entry("entry-a");
+        neg.seed_cache_for_test(
+            "entry-a",
+            vec![NegotiatedModel {
+                id: "cached-model".to_string(),
+                provider: "entry-a".to_string(),
+                protocol: "openai".to_string(),
+                input_cost_per_m: Some(0.0),
+                output_cost_per_m: Some(0.0),
+                context_length: Some(128_000),
+                supports_tools: true,
+                supports_vision: false,
+                pricing_source: "advertised".to_string(),
+            }],
+            Duration::from_secs(20 * 60),
+        )
+        .await;
+        let result = neg
+            .models_for_entry_with_status(&Client::new(), &entry)
+            .await;
+        assert!(result.stale);
+        assert_eq!(result.models[0].id, "cached-model");
+        assert!(result.detail.unwrap().contains("stale model metadata"));
     }
 }

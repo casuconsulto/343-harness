@@ -1,7 +1,9 @@
-use crate::engine::{run_turn, AgentEvent, ApprovalDecision};
+use crate::engine::{run_turn, AgentEvent, ApprovalDecision, TurnOptions};
 use agy_session::discovery::list_agy_sessions;
 use agy_session::importer::import_agy_session;
-use agy_session::models::{CanonicalMessage, CanonicalSession, ContentPart, PlanState, Role, SessionSource, ToolCall};
+use agy_session::models::{
+    CanonicalMessage, CanonicalSession, ContentPart, PlanState, Role, SessionSource, ToolCall,
+};
 use agy_session::rules::load_system_rules;
 use agy_session::storage::{load_session, save_session};
 use axum::{
@@ -18,7 +20,7 @@ use axum::{
 use chrono::Utc;
 use router::adapters::ToolDefinition;
 use router::ledger::UsagePeriod;
-use router::pool::PoolRouter;
+use router::service::{CancelToken, RouterService};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -38,17 +40,17 @@ struct TurnControl {
     events: Mutex<Vec<AgentEvent>>,
     notify: Notify,
     finished: AtomicBool,
-    cancel_flag: Arc<AtomicBool>,
+    cancel: CancelToken,
     pending_approval: Mutex<Option<oneshot::Sender<ApprovalDecision>>>,
 }
 
 impl TurnControl {
-    fn new(cancel_flag: Arc<AtomicBool>) -> Self {
+    fn new(cancel: CancelToken) -> Self {
         Self {
             events: Mutex::new(Vec::new()),
             notify: Notify::new(),
             finished: AtomicBool::new(false),
-            cancel_flag,
+            cancel,
             pending_approval: Mutex::new(None),
         }
     }
@@ -56,7 +58,7 @@ impl TurnControl {
 
 #[derive(Clone)]
 struct AppState {
-    router: Arc<Mutex<PoolRouter>>,
+    router: RouterService,
     api_token: Option<String>,
     default_workspace: PathBuf,
     default_policy: PermissionPolicy,
@@ -132,6 +134,9 @@ struct ProviderPinRequest {
 struct AgentTurnRequest {
     session_id: String,
     prompt: String,
+    /// Per-turn provider pin. Absent = auto-pool; never stored globally.
+    #[serde(default)]
+    provider: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -204,7 +209,9 @@ fn extract_content_string(val: &Value) -> String {
             .iter()
             .filter_map(|p| {
                 if p.get("type").and_then(|t| t.as_str()) == Some("text") {
-                    p.get("text").and_then(|t| t.as_str()).map(|s| s.to_string())
+                    p.get("text")
+                        .and_then(|t| t.as_str())
+                        .map(|s| s.to_string())
                 } else {
                     p.as_str().map(|s| s.to_string())
                 }
@@ -237,7 +244,9 @@ fn extract_content_parts(val: &Value) -> Vec<ContentPart> {
                 Some("text") => p
                     .get("text")
                     .and_then(|t| t.as_str())
-                    .map(|s| ContentPart::Text { text: s.to_string() }),
+                    .map(|s| ContentPart::Text {
+                        text: s.to_string(),
+                    }),
                 Some("image_url") => p
                     .get("image_url")
                     .and_then(|u| u.get("url"))
@@ -338,16 +347,16 @@ async fn handle_index() -> Html<&'static str> {
 }
 
 async fn handle_health(State(state): State<AppState>) -> Response {
-    let mut r = state.router.lock().await;
+    let r = &state.router;
     let ollama = r.ollama_liveness().await;
     let readiness = r.provider_readiness();
     let reported = r.reported_quotas();
     let quotas = r
-        .ledger
+        .ledger()
         .quota_statuses_with_reported(&readiness, &reported);
 
     let providers: Vec<Value> = r
-        .config
+        .config()
         .pool
         .iter()
         .map(|entry| {
@@ -368,7 +377,8 @@ async fn handle_health(State(state): State<AppState>) -> Response {
     Json(json!({
         "status": "ok",
         "service": "343-harness",
-        "ollama_first": r.config.routing.ollama_first,
+        "ollama_first": r.config().routing.ollama_first,
+        "active_inferences": r.active_inferences(),
         "ollama": ollama,
         "providers": providers,
     }))
@@ -380,8 +390,7 @@ async fn handle_models(State(state): State<AppState>, headers: HeaderMap) -> Res
         return resp;
     }
 
-    let mut r = state.router.lock().await;
-    let models = r.list_models().await;
+    let models = state.router.list_models().await;
     let now = Utc::now().timestamp();
 
     let data: Vec<Value> = models
@@ -421,7 +430,7 @@ async fn handle_usage(
         return resp;
     }
 
-    let r = state.router.lock().await;
+    let r = &state.router;
     let period = match UsagePeriod::parse(q.period.as_deref()) {
         Ok(p) => p,
         Err(msg) => {
@@ -435,9 +444,9 @@ async fn handle_usage(
                 .into_response();
         }
     };
-    let daily = r.ledger.daily_summary(q.provider.as_deref());
-    let monthly = r.ledger.monthly_summary();
-    let stats = r.ledger.compute_stats_for_period(period);
+    let daily = r.ledger().daily_summary(q.provider.as_deref());
+    let monthly = r.ledger().monthly_summary();
+    let stats = r.ledger().compute_stats_for_period(period);
 
     Json(json!({
         "period": period.as_str(),
@@ -464,7 +473,7 @@ async fn handle_quota(State(state): State<AppState>, headers: HeaderMap) -> Resp
         return resp;
     }
 
-    let mut r = state.router.lock().await;
+    let r = &state.router;
     let readiness = r.provider_readiness();
     // The partial build collected rate-limit snapshots in
     // `last_rate_limits` but /quota called `quota_statuses()` (empty map),
@@ -475,7 +484,7 @@ async fn handle_quota(State(state): State<AppState>, headers: HeaderMap) -> Resp
         reported.insert("openrouter".to_string(), or_quota);
     }
     let statuses = r
-        .ledger
+        .ledger()
         .quota_statuses_with_reported(&readiness, &reported);
 
     Json(json!({
@@ -493,25 +502,27 @@ async fn handle_quota_action(
         return resp;
     }
 
-    let r = state.router.lock().await;
+    let r = &state.router;
     match req.action.as_str() {
         "pause" => {
-            r.ledger.pause(&req.provider);
-            Json(json!({ "ok": true, "provider": req.provider, "action": "paused" })).into_response()
+            r.ledger().pause(&req.provider);
+            Json(json!({ "ok": true, "provider": req.provider, "action": "paused" }))
+                .into_response()
         }
         "resume" => {
-            r.ledger.resume(&req.provider);
-            Json(json!({ "ok": true, "provider": req.provider, "action": "resumed" })).into_response()
+            r.ledger().resume(&req.provider);
+            Json(json!({ "ok": true, "provider": req.provider, "action": "resumed" }))
+                .into_response()
         }
         "reset" => {
-            r.ledger.reset_cooldown(&req.provider);
+            r.ledger().reset_cooldown(&req.provider);
             Json(json!({ "ok": true, "provider": req.provider, "action": "cooldown_reset" }))
                 .into_response()
         }
         "set_quota" => {
             let qt = req.quota_type.as_deref().unwrap_or("daily_tokens");
             let lim = req.limit.unwrap_or(0);
-            let ok = r.ledger.set_quota(&req.provider, qt, lim);
+            let ok = r.ledger().set_quota(&req.provider, qt, lim);
             Json(json!({ "ok": ok, "provider": req.provider, "quota_type": qt, "limit": lim }))
                 .into_response()
         }
@@ -670,9 +681,15 @@ async fn handle_pin_provider(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    let mut r = state.router.lock().await;
-    r.pinned_entry = req.provider.filter(|s| !s.trim().is_empty());
-    Json(json!({ "ok": true, "pinned": r.pinned_entry })).into_response()
+    let pin = req.provider.filter(|s| !s.trim().is_empty());
+    state.router.set_stateless_pin(pin.clone());
+    Json(json!({
+        "ok": true,
+        "pinned": pin,
+        "scope": "stateless_chat",
+        "message": "pin applies only to stateless /v1/chat/completions requests; agent turns take a per-turn provider and are unaffected"
+    }))
+    .into_response()
 }
 
 async fn handle_agent_turn(
@@ -694,13 +711,18 @@ async fn handle_agent_turn(
     };
 
     let turn_id = format!("turn_{}", uuid::Uuid::new_v4());
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let ctrl = Arc::new(TurnControl::new(cancel_flag.clone()));
-    state.turns.lock().await.insert(turn_id.clone(), ctrl.clone());
+    let cancel = CancelToken::new();
+    let ctrl = Arc::new(TurnControl::new(cancel.clone()));
+    state
+        .turns
+        .lock()
+        .await
+        .insert(turn_id.clone(), ctrl.clone());
 
     let state_clone = state.clone();
     let prompt = req.prompt;
     let sid = req.session_id;
+    let provider_pin = req.provider.filter(|s| !s.trim().is_empty());
 
     tokio::spawn(async move {
         let mut registry = ToolRegistry::new(state_clone.default_policy);
@@ -715,16 +737,20 @@ async fn handle_agent_turn(
             }
         });
 
-        let mut router_guard = state_clone.router.lock().await;
         let ctrl_app = ctrl.clone();
+        let router = state_clone.router.clone();
 
         run_turn(
             &mut session,
-            &mut router_guard,
+            &router,
             &registry,
             prompt,
             ev_tx,
-            cancel_flag,
+            TurnOptions {
+                pinned_entry: provider_pin,
+                client: "web".to_string(),
+                cancel,
+            },
             move |_tool_name, _summary, _diff| {
                 let ctrl_app = ctrl_app.clone();
                 async move {
@@ -736,7 +762,6 @@ async fn handle_agent_turn(
         )
         .await;
 
-        drop(router_guard);
         let _ = forwarder.await;
         state_clone.sessions.lock().await.insert(sid, session);
         ctrl.finished.store(true, Ordering::Release);
@@ -830,7 +855,11 @@ async fn handle_agent_approve(
 
     let ctrl_opt = state.turns.lock().await.get(&req.turn_id).cloned();
     let Some(ctrl) = ctrl_opt else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Turn not found" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Turn not found" })),
+        )
+            .into_response();
     };
 
     let decision = match req.decision.to_lowercase().as_str() {
@@ -858,13 +887,17 @@ async fn handle_agent_cancel(
     }
 
     if let Some(ctrl) = state.turns.lock().await.get(&req.turn_id).cloned() {
-        ctrl.cancel_flag.store(true, Ordering::Relaxed);
+        ctrl.cancel.cancel();
         if let Some(tx) = ctrl.pending_approval.lock().await.take() {
             let _ = tx.send(ApprovalDecision::Deny);
         }
         Json(json!({ "ok": true })).into_response()
     } else {
-        (StatusCode::NOT_FOUND, Json(json!({ "error": "Turn not found" }))).into_response()
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Turn not found" })),
+        )
+            .into_response()
     }
 }
 
@@ -915,7 +948,9 @@ async fn handle_chat_completions(
                         let func = tc.get("function")?;
                         let name = func.get("name")?.as_str()?.to_string();
                         let args_val = match func.get("arguments") {
-                            Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::Null),
+                            Some(Value::String(s)) => {
+                                serde_json::from_str(s).unwrap_or(Value::Null)
+                            }
                             Some(other) => other.clone(),
                             None => Value::Null,
                         };
@@ -954,19 +989,18 @@ async fn handle_chat_completions(
     let system_prompt = system_parts.join("\n\n");
     let tools = convert_tools(req.tools);
 
-    let result = {
-        let mut r = state.router.lock().await;
-        r.chat_completion(
-            canonical_msgs,
-            system_prompt,
+    let result = state
+        .router
+        .complete_stateless_chat(
             req.model.as_deref(),
-            &tools,
+            &system_prompt,
+            canonical_msgs,
+            tools,
             &client_name,
             &user_name,
             local_first_override,
         )
-        .await
-    };
+        .await;
 
     match result {
         Ok(routed) => {
@@ -1051,8 +1085,10 @@ async fn handle_chat_completions(
 
                 let sse_body = format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", chunk1, chunk2);
                 let mut resp = (StatusCode::OK, sse_body).into_response();
-                resp.headers_mut()
-                    .insert("content-type", HeaderValue::from_static("text/event-stream"));
+                resp.headers_mut().insert(
+                    "content-type",
+                    HeaderValue::from_static("text/event-stream"),
+                );
                 attach_harness_headers(
                     &mut resp,
                     &routed.provider_entry,
@@ -1156,7 +1192,7 @@ async fn log_requests(req: Request, next: Next) -> Response {
 }
 
 pub async fn run_server(
-    router: PoolRouter,
+    router: RouterService,
     host: &str,
     port: u16,
     api_token: Option<String>,
@@ -1164,7 +1200,7 @@ pub async fn run_server(
     default_policy: PermissionPolicy,
 ) -> anyhow::Result<()> {
     let state = AppState {
-        router: Arc::new(Mutex::new(router)),
+        router,
         api_token: api_token.filter(|t| !t.trim().is_empty()),
         default_workspace,
         default_policy,
@@ -1302,11 +1338,15 @@ mod tests {
         assert_eq!(parts.len(), 2);
         assert_eq!(
             parts[0],
-            ContentPart::Text { text: "what is this?".to_string() }
+            ContentPart::Text {
+                text: "what is this?".to_string()
+            }
         );
         assert_eq!(
             parts[1],
-            ContentPart::ImageUrl { url: "data:image/png;base64,abcd".to_string() }
+            ContentPart::ImageUrl {
+                url: "data:image/png;base64,abcd".to_string()
+            }
         );
         // The text view used by every other consumer stays text-only.
         assert_eq!(extract_content_string(&val), "what is this?");
@@ -1317,8 +1357,244 @@ mod tests {
         let val: Value = serde_json::json!("hello");
         assert_eq!(
             extract_content_parts(&val),
-            vec![ContentPart::Text { text: "hello".to_string() }]
+            vec![ContentPart::Text {
+                text: "hello".to_string()
+            }]
         );
         assert_eq!(extract_content_parts(&Value::Null), Vec::new());
+    }
+    struct FakeAdapter;
+
+    #[router::async_trait]
+    impl router::adapters::ProviderAdapter for FakeAdapter {
+        fn protocol(&self) -> &str {
+            "fake"
+        }
+
+        async fn complete(
+            &self,
+            _client: &router::adapters::HttpClient,
+            entry: &router::config::PoolEntry,
+            _api_key: Option<&str>,
+            request: &router::adapters::ProviderRequest<'_>,
+        ) -> Result<router::adapters::CompletionResponse, router::ProviderError> {
+            Ok(router::adapters::CompletionResponse {
+                content: format!("hello from {}", entry.name),
+                tool_calls: Vec::new(),
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                served_model: Some(request.model.to_string()),
+                rate_limit: None,
+            })
+        }
+    }
+
+    struct FakeFetcher;
+
+    #[router::async_trait]
+    impl router::negotiator::ModelFetcher for FakeFetcher {
+        async fn fetch_models(
+            &self,
+            _client: &router::adapters::HttpClient,
+            entry: &router::config::PoolEntry,
+        ) -> Vec<router::negotiator::NegotiatedModel> {
+            vec![router::negotiator::NegotiatedModel {
+                id: format!("{}-model", entry.name),
+                provider: entry.name.clone(),
+                protocol: entry.protocol.clone(),
+                input_cost_per_m: Some(1.0),
+                output_cost_per_m: Some(2.0),
+                context_length: Some(128_000),
+                supports_tools: true,
+                supports_vision: true,
+                pricing_source: "advertised".to_string(),
+            }]
+        }
+
+        async fn check_ollama_liveness(
+            &self,
+            base_url: &str,
+        ) -> router::negotiator::OllamaLiveness {
+            router::negotiator::OllamaLiveness {
+                up: true,
+                base_url: base_url.to_string(),
+                models: vec!["llama3.1:8b".to_string()],
+                checked_at_unix: 0,
+            }
+        }
+    }
+
+    fn fake_state() -> AppState {
+        let mut entry = router::config::generate_sample_config()
+            .pool
+            .into_iter()
+            .next()
+            .unwrap();
+        entry.name = "entry-a".to_string();
+        entry.protocol = "fake".to_string();
+        entry.base_url = "http://localhost".to_string();
+        entry.api_key = None;
+        entry.api_keys = vec!["key-a-value".to_string()];
+        entry.api_key_env = None;
+        entry.api_key_envs = Vec::new();
+        entry.key_aliases = [("key-a-value".to_string(), "key-a".to_string())]
+            .into_iter()
+            .collect();
+        entry.model = String::new();
+        let mut config = router::RouterConfig {
+            routing: router::RoutingConfig::default(),
+            pool: vec![entry],
+            local_classifier: None,
+            quotas: std::collections::HashMap::new(),
+            quotas_from_file: std::collections::HashSet::new(),
+        };
+        config.routing.ollama_first = false;
+        let service = RouterService::builder(config)
+            .ledger(router::ledger::Ledger::open(Some(std::path::Path::new(":memory:"))).unwrap())
+            .negotiator(router::ModelNegotiator::with_fetcher(std::sync::Arc::new(
+                FakeFetcher,
+            )))
+            .adapters(router::AdapterRegistry::new().with_adapter(std::sync::Arc::new(FakeAdapter)))
+            .state_json_path(None)
+            .build()
+            .unwrap();
+        AppState {
+            router: service,
+            api_token: None,
+            default_workspace: PathBuf::from("."),
+            default_policy: PermissionPolicy::Ask,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            turns: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    async fn response_json(resp: Response) -> (StatusCode, HeaderMap, Value) {
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, headers, value)
+    }
+
+    #[tokio::test]
+    async fn s0_15_compatibility_shapes() {
+        let state = fake_state();
+
+        // Chat completion shape + served model + harness headers.
+        let resp = handle_chat_completions(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(ChatCompletionRequest {
+                model: Some("entry-a-model".to_string()),
+                messages: vec![OpenAiMessage {
+                    role: "user".to_string(),
+                    content: json!("hi"),
+                    tool_call_id: None,
+                    tool_calls: None,
+                }],
+                tools: None,
+                stream: None,
+                user: None,
+            }),
+        )
+        .await;
+        let (status, headers, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["object"], "chat.completion");
+        assert_eq!(body["model"], "entry-a-model");
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            "hello from entry-a"
+        );
+        assert_eq!(body["usage"]["total_tokens"], 15);
+        assert_eq!(headers["x-harness-provider"], "entry-a");
+        assert_eq!(headers["x-harness-model"], "entry-a-model");
+        assert_eq!(headers["x-harness-key"], "key-a");
+
+        // Models shape.
+        let resp = handle_models(State(state.clone()), HeaderMap::new()).await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["object"], "list");
+        assert_eq!(body["data"][0]["id"], "entry-a-model");
+        assert_eq!(body["data"][0]["owned_by"], "entry-a");
+
+        // Usage shape.
+        let resp = handle_usage(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(UsageQuery {
+                period: None,
+                provider: None,
+            }),
+        )
+        .await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["totals"]["total_calls"].as_u64().unwrap() >= 1);
+        assert!(body["daily"].is_object() || body["daily"].is_array());
+        assert!(body["by_provider"].is_array() || body["by_provider"].is_object());
+
+        // Quota + quota action shapes.
+        let resp = handle_quota(State(state.clone()), HeaderMap::new()).await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["quotas"][0]["provider"], "entry-a");
+
+        let resp = handle_quota_action(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(QuotaActionRequest {
+                provider: "entry-a".to_string(),
+                action: "pause".to_string(),
+                quota_type: None,
+                limit: None,
+            }),
+        )
+        .await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["action"], "paused");
+
+        let resp = handle_quota_action(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(QuotaActionRequest {
+                provider: "entry-a".to_string(),
+                action: "resume".to_string(),
+                quota_type: None,
+                limit: None,
+            }),
+        )
+        .await;
+        let (_, _, body) = response_json(resp).await;
+        assert_eq!(body["action"], "resumed");
+
+        // Health shape.
+        let resp = handle_health(State(state.clone())).await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["service"], "343-harness");
+        assert_eq!(body["providers"][0]["name"], "entry-a");
+
+        // /api/provider is stateless-chat scope only and says so.
+        let resp = handle_pin_provider(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(ProviderPinRequest {
+                provider: Some("entry-a".to_string()),
+            }),
+        )
+        .await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["pinned"], "entry-a");
+        assert_eq!(body["scope"], "stateless_chat");
+        assert!(body["message"].as_str().unwrap().contains("stateless"));
     }
 }

@@ -88,3 +88,47 @@ base_url = "http://<lenovo-magicdns>:11434"
 model = ""
 purpose = "intent_routing"
 ```
+
+## concurrent router (slice 0, dec 19 2026)
+
+routing is a cloneable `RouterService`; there is no global router lock
+across turns or provider calls. provider calls run concurrently under
+global priority admission (interactive > dev > background, with aging),
+per-entry and per-key limits, and quota reservations that include
+active reservations. a busy or quota-reserved candidate never blocks a
+request that another candidate can serve.
+
+config additions (all optional, backwards-compatible defaults):
+
+```toml
+[routing.concurrency]
+global = 16
+per_entry = 4
+per_key = 2
+queue_timeout_secs = 120
+
+[[pool]]
+name = "example"
+protocol = "openai" # openai | anthropic | gemini | ollama
+capability_tier = "standard" # weak | standard | strong
+max_concurrent = 4
+max_concurrent_per_key = 2
+
+[[pool.model_tiers]]
+prefix = "big-"
+tier = "strong"
+```
+
+- ollama entries default to `capability_tier = "weak"` and
+  `max_concurrent = 1`; cloud entries default to standard tier.
+- unknown protocols fail at startup naming the entry and protocol.
+  there is no silent openai fallthrough: openai-compatible endpoints
+  (including cloudflare workers ai) must set `protocol = "openai"`.
+- provider/key health lives in the sqlite ledger db
+  (`provider_health` / `key_health`). a legacy `state.json` is imported
+  once at startup and renamed to `state.json.migrated-<timestamp>`;
+  if import fails the file is left untouched and the error is logged.
+- provider pins are per request/session. `POST /api/provider` now sets
+  only the stateless `/v1/chat/completions` default and says so in its
+  response (`scope: "stateless_chat"`); agent turns take an optional
+  per-turn `provider`, and cli/tui `/provider` is local to that session.

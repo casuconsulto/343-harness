@@ -1,22 +1,25 @@
-use super::{CompletionResponse, ProviderAdapter, RateLimitSnapshot, ToolDefinition};
+use super::{CompletionResponse, ProviderAdapter, ProviderRequest, RateLimitSnapshot};
 use crate::config::PoolEntry;
 use crate::error::ProviderError;
-use agy_session::models::{CanonicalMessage, CanonicalSession, ContentPart, Role, ToolCall};
+use agy_session::models::{CanonicalMessage, ContentPart, Role, ToolCall};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use tracing::{debug, warn};
+use tracing::debug;
 
 pub struct OpenAIAdapter;
 
 #[async_trait]
 impl ProviderAdapter for OpenAIAdapter {
+    fn protocol(&self) -> &str {
+        "openai"
+    }
+
     async fn complete(
         &self,
         client: &reqwest::Client,
         entry: &PoolEntry,
         api_key: Option<&str>,
-        session: &CanonicalSession,
-        tools: &[ToolDefinition],
+        request: &ProviderRequest<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
         let resolved = entry.resolved_base_url();
         let base = resolved.trim_end_matches('/');
@@ -31,15 +34,15 @@ impl ProviderAdapter for OpenAIAdapter {
         let mut req_messages = Vec::new();
 
         // System prompt
-        if !session.system_prompt.is_empty() {
+        if !request.system_prompt.is_empty() {
             req_messages.push(json!({
                 "role": "system",
-                "content": session.system_prompt
+                "content": request.system_prompt
             }));
         }
 
         // Canonical messages
-        for msg in &session.messages {
+        for msg in request.messages {
             match msg.role {
                 Role::System => {
                     req_messages.push(json!({
@@ -95,12 +98,13 @@ impl ProviderAdapter for OpenAIAdapter {
         }
 
         let mut body = json!({
-            "model": entry.model,
+            "model": request.model,
             "messages": req_messages,
         });
 
-        if entry.supports_tools && !tools.is_empty() {
-            let tools_json: Vec<Value> = tools
+        if entry.supports_tools && !request.tools.is_empty() {
+            let tools_json: Vec<Value> = request
+                .tools
                 .iter()
                 .map(|t| {
                     json!({
@@ -124,7 +128,10 @@ impl ProviderAdapter for OpenAIAdapter {
             req = req.header(h, v);
         }
 
-        debug!("Sending OpenAI request to {} (model: {})", url, entry.model);
+        debug!(
+            "Sending OpenAI request to {} (model: {})",
+            url, request.model
+        );
 
         let res = req.send().await.map_err(|e| ProviderError::Network {
             message: e.to_string(),
@@ -140,7 +147,10 @@ impl ProviderAdapter for OpenAIAdapter {
                 .and_then(|h| h.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
 
-            if status == 429 || text.to_lowercase().contains("quota") || text.to_lowercase().contains("rate limit") {
+            if status == 429
+                || text.to_lowercase().contains("quota")
+                || text.to_lowercase().contains("rate limit")
+            {
                 return Err(ProviderError::RateLimitOrQuota {
                     status,
                     retry_after,
@@ -162,15 +172,15 @@ impl ProviderAdapter for OpenAIAdapter {
                     message: text,
                 });
             } else {
-                return Err(ProviderError::Other(format!(
-                    "HTTP {}: {}",
-                    status, text
-                )));
+                return Err(ProviderError::Other(format!("HTTP {}: {}", status, text)));
             }
         }
 
         let rate_limit = extract_openai_rate_limits(&headers);
-        let res_json: Value = res.json().await.map_err(|e| ProviderError::Other(e.to_string()))?;
+        let res_json: Value = res
+            .json()
+            .await
+            .map_err(|e| ProviderError::Other(e.to_string()))?;
 
         let served_model = served_model_from_json(&res_json);
 
@@ -180,9 +190,9 @@ impl ProviderAdapter for OpenAIAdapter {
             .and_then(|arr| arr.first())
             .ok_or_else(|| ProviderError::Other("Empty choices in response".to_string()))?;
 
-        let message = choice.get("message").ok_or_else(|| {
-            ProviderError::Other("No message in choice".to_string())
-        })?;
+        let message = choice
+            .get("message")
+            .ok_or_else(|| ProviderError::Other("No message in choice".to_string()))?;
 
         let raw_content = message
             .get("content")
@@ -341,7 +351,9 @@ mod tests {
             role: Role::User,
             content: "what is this?".to_string(),
             parts: vec![
-                ContentPart::Text { text: "what is this?".to_string() },
+                ContentPart::Text {
+                    text: "what is this?".to_string(),
+                },
                 ContentPart::ImageUrl {
                     url: "data:image/png;base64,abcd".to_string(),
                 },
@@ -357,7 +369,10 @@ mod tests {
     fn test_openai_content_image_parts() {
         let content = openai_content(&vision_msg());
         assert!(content.is_array());
-        assert_eq!(content[0], json!({ "type": "text", "text": "what is this?" }));
+        assert_eq!(
+            content[0],
+            json!({ "type": "text", "text": "what is this?" })
+        );
         assert_eq!(
             content[1],
             json!({ "type": "image_url", "image_url": { "url": "data:image/png;base64,abcd" } })

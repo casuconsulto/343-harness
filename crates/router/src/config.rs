@@ -63,6 +63,67 @@ pub struct RouterConfig {
     pub quotas_from_file: HashSet<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CapabilityTier {
+    Weak,
+    #[default]
+    Standard,
+    Strong,
+}
+
+impl CapabilityTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CapabilityTier::Weak => "weak",
+            CapabilityTier::Standard => "standard",
+            CapabilityTier::Strong => "strong",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelTierRule {
+    pub prefix: String,
+    pub tier: CapabilityTier,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConcurrencyConfig {
+    #[serde(default = "default_global_concurrency")]
+    pub global: usize,
+    #[serde(default = "default_per_entry_concurrency")]
+    pub per_entry: usize,
+    #[serde(default = "default_per_key_concurrency")]
+    pub per_key: usize,
+    #[serde(default = "default_queue_timeout_secs")]
+    pub queue_timeout_secs: u64,
+}
+
+impl Default for ConcurrencyConfig {
+    fn default() -> Self {
+        Self {
+            global: default_global_concurrency(),
+            per_entry: default_per_entry_concurrency(),
+            per_key: default_per_key_concurrency(),
+            queue_timeout_secs: default_queue_timeout_secs(),
+        }
+    }
+}
+
+fn default_global_concurrency() -> usize {
+    16
+}
+fn default_per_entry_concurrency() -> usize {
+    4
+}
+fn default_per_key_concurrency() -> usize {
+    2
+}
+fn default_queue_timeout_secs() -> u64 {
+    120
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutingConfig {
     #[serde(default = "default_cooldown_secs")]
@@ -83,6 +144,8 @@ pub struct RoutingConfig {
     /// `ollama_first`; the `x-harness-routing` request header wins over both.
     #[serde(default)]
     pub caller_local_first: HashMap<String, bool>,
+    #[serde(default)]
+    pub concurrency: ConcurrencyConfig,
 }
 
 fn default_cooldown_secs() -> u64 {
@@ -107,6 +170,7 @@ impl Default for RoutingConfig {
             keep_recent_messages: default_keep_recent_messages(),
             ollama_first: true,
             caller_local_first: HashMap::new(),
+            concurrency: ConcurrencyConfig::default(),
         }
     }
 }
@@ -144,7 +208,7 @@ pub struct KeyConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolEntry {
     pub name: String,
-    pub protocol: String, // "openai" | "anthropic" | "gemini" | "ollama" | "cloudflare"
+    pub protocol: String, // "openai" | "anthropic" | "gemini" | "ollama" (OpenAI-compatible endpoints, incl. Cloudflare, use "openai")
     pub base_url: String,
     #[serde(default)]
     pub api_key: Option<String>,
@@ -206,9 +270,53 @@ pub struct PoolEntry {
     pub explicit_model: bool,
     #[serde(default = "default_priority")]
     pub priority: u32,
+    /// Capability tier for models on this entry. Defaults to weak for
+    /// ollama and standard for cloud entries when omitted.
+    #[serde(default)]
+    pub capability_tier: Option<CapabilityTier>,
+    /// Per-entry provider-call concurrency override.
+    #[serde(default)]
+    pub max_concurrent: Option<usize>,
+    /// Per-key provider-call concurrency override.
+    #[serde(default)]
+    pub max_concurrent_per_key: Option<usize>,
+    /// Model-prefix tier overrides, first match wins.
+    #[serde(default)]
+    pub model_tiers: Vec<ModelTierRule>,
 }
 
 impl PoolEntry {
+    pub fn capability_tier_for_model(&self, model: &str) -> CapabilityTier {
+        let model_lc = model.to_lowercase();
+        for rule in &self.model_tiers {
+            if model_lc.starts_with(&rule.prefix.to_lowercase()) {
+                return rule.tier;
+            }
+        }
+        self.capability_tier
+            .unwrap_or(if self.protocol == "ollama" {
+                CapabilityTier::Weak
+            } else {
+                CapabilityTier::Standard
+            })
+    }
+
+    pub fn effective_max_concurrent(&self, routing: &RoutingConfig) -> usize {
+        self.max_concurrent
+            .unwrap_or(if self.protocol == "ollama" {
+                1
+            } else {
+                routing.concurrency.per_entry
+            })
+            .max(1)
+    }
+
+    pub fn effective_max_concurrent_per_key(&self, routing: &RoutingConfig) -> usize {
+        self.max_concurrent_per_key
+            .unwrap_or(routing.concurrency.per_key)
+            .max(1)
+    }
+
     /// Is `model` on this entry known tool-call capable?
     pub fn model_supports_tools(&self, model: &str) -> bool {
         if !self.supports_tools {
@@ -447,6 +555,10 @@ pub fn generate_sample_config() -> RouterConfig {
                 explicit_timeout_secs: None,
                 explicit_model: false,
                 priority: 5,
+                capability_tier: None,
+                max_concurrent: None,
+                max_concurrent_per_key: None,
+                model_tiers: Vec::new(),
             },
             PoolEntry {
                 name: "gemini".to_string(),
@@ -470,6 +582,10 @@ pub fn generate_sample_config() -> RouterConfig {
                 explicit_timeout_secs: None,
                 explicit_model: false,
                 priority: 10,
+                capability_tier: None,
+                max_concurrent: None,
+                max_concurrent_per_key: None,
+                model_tiers: Vec::new(),
             },
             PoolEntry {
                 name: "openrouter".to_string(),
@@ -493,6 +609,10 @@ pub fn generate_sample_config() -> RouterConfig {
                 explicit_timeout_secs: None,
                 explicit_model: false,
                 priority: 20,
+                capability_tier: None,
+                max_concurrent: None,
+                max_concurrent_per_key: None,
+                model_tiers: Vec::new(),
             },
             PoolEntry {
                 name: "groq".to_string(),
@@ -516,6 +636,10 @@ pub fn generate_sample_config() -> RouterConfig {
                 explicit_timeout_secs: None,
                 explicit_model: false,
                 priority: 30,
+                capability_tier: None,
+                max_concurrent: None,
+                max_concurrent_per_key: None,
+                model_tiers: Vec::new(),
             },
         ],
     }
@@ -552,6 +676,62 @@ explicit_timeout_secs = 120
         assert_eq!(e.preference_rank("liquid-lfm:latest"), 1);
         assert_eq!(e.preference_rank("llama3.1:8b"), 2);
         assert!(e.preference_rank("unlisted:latest") > 2);
+    }
+
+    #[test]
+    fn test_slice0_config_defaults_and_overrides() {
+        let cfg: RouterConfig = toml::from_str(
+            r#"
+[routing.concurrency]
+global = 3
+per_entry = 2
+per_key = 1
+queue_timeout_secs = 9
+
+[[pool]]
+name = "cloud"
+protocol = "openai"
+base_url = "https://example.invalid/v1"
+capability_tier = "standard"
+max_concurrent = 7
+max_concurrent_per_key = 3
+
+[[pool.model_tiers]]
+prefix = "example-strong-"
+tier = "strong"
+
+[[pool]]
+name = "local-ollama"
+protocol = "ollama"
+base_url = "http://127.0.0.1:11434"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.routing.concurrency.global, 3);
+        assert_eq!(
+            cfg.pool[0].capability_tier_for_model("example-strong-1"),
+            CapabilityTier::Strong
+        );
+        assert_eq!(
+            cfg.pool[0].capability_tier_for_model("other"),
+            CapabilityTier::Standard
+        );
+        assert_eq!(cfg.pool[0].effective_max_concurrent(&cfg.routing), 7);
+        assert_eq!(
+            cfg.pool[0].effective_max_concurrent_per_key(&cfg.routing),
+            3
+        );
+        assert_eq!(
+            cfg.pool[1].capability_tier_for_model("llama3.1:8b"),
+            CapabilityTier::Weak
+        );
+        assert_eq!(cfg.pool[1].effective_max_concurrent(&cfg.routing), 1);
+
+        let defaults: RouterConfig = toml::from_str("").unwrap();
+        assert_eq!(defaults.routing.concurrency.global, 16);
+        assert_eq!(defaults.routing.concurrency.per_entry, 4);
+        assert_eq!(defaults.routing.concurrency.per_key, 2);
+        assert_eq!(defaults.routing.concurrency.queue_timeout_secs, 120);
     }
 
     #[test]
