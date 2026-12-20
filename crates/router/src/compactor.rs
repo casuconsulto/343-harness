@@ -79,13 +79,15 @@ pub async fn compact_messages_to_target(
     let threshold = target_tokens
         .map(|target| target.min(ratio_threshold.max(1)))
         .unwrap_or(ratio_threshold);
-    if estimated <= threshold || messages.len() <= routing_cfg.keep_recent_messages {
+    // keep_recent_messages = 0 is config-reachable; clamp to 1 so the
+    // split can never start at messages.len() and index out of bounds
+    // in the tool-tail walk-back below.
+    let keep_recent = routing_cfg.keep_recent_messages.max(1);
+    if estimated <= threshold || messages.len() <= keep_recent {
         return (messages.to_vec(), None);
     }
 
-    let mut split_index = messages
-        .len()
-        .saturating_sub(routing_cfg.keep_recent_messages);
+    let mut split_index = messages.len().saturating_sub(keep_recent);
 
     // Do not orphan tool results from the assistant message that called
     // the tools. Walk back over a trailing tool-result run.
@@ -310,5 +312,33 @@ mod tests {
         assert!(derived.iter().any(|m| m.id == "assistant-tools"));
         assert!(derived.iter().any(|m| m.id == "tool-result"));
         assert!(derived.len() < original.len());
+    }
+
+    #[tokio::test]
+    async fn compaction_with_zero_keep_recent_does_not_panic() {
+        // keep_recent_messages = 0 used to start the split at
+        // messages.len() and index out of bounds in the walk-back.
+        let mut messages = Vec::new();
+        for i in 0..20 {
+            messages.push(msg(
+                &format!("old-{i}"),
+                if i % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                "x".repeat(300),
+            ));
+        }
+        messages.push(msg("latest", Role::User, "latest instruction".to_string()));
+        let cfg = RoutingConfig {
+            keep_recent_messages: 0,
+            ..RoutingConfig::default()
+        };
+        let (derived, record) =
+            compact_messages_if_needed("system", &messages, 1_000, &cfg, None).await;
+        assert!(record.is_some());
+        assert!(derived.iter().any(|m| m.id == "latest"));
+        assert!(derived.len() < messages.len());
     }
 }

@@ -681,7 +681,40 @@ async fn handle_pin_provider(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    let pin = req.provider.filter(|s| !s.trim().is_empty());
+    let pin = req
+        .provider
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    // Validate against pool entry names (case-insensitive, matching
+    // infer's pin check): an unknown pin used to return ok:true and
+    // then 502 every stateless chat until unpinned.
+    let pin = match pin {
+        Some(name) => {
+            let known: Vec<String> = state
+                .router
+                .config()
+                .pool
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect();
+            match known.iter().find(|entry| entry.eq_ignore_ascii_case(&name)) {
+                Some(entry) => Some(entry.clone()),
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "ok": false,
+                            "error": format!("unknown provider '{}'", name),
+                            "known_providers": known,
+                            "scope": "stateless_chat",
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        None => None,
+    };
     state.router.set_stateless_pin(pin.clone());
     Json(json!({
         "ok": true,
@@ -1596,6 +1629,53 @@ mod tests {
         assert_eq!(body["pinned"], "entry-a");
         assert_eq!(body["scope"], "stateless_chat");
         assert!(body["message"].as_str().unwrap().contains("stateless"));
+    }
+
+    #[tokio::test]
+    async fn pin_provider_rejects_unknown_and_unpin_works() {
+        let state = fake_state();
+
+        // Unknown provider: 400 naming the known providers, pin unset.
+        let resp = handle_pin_provider(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(ProviderPinRequest {
+                provider: Some("nope".to_string()),
+            }),
+        )
+        .await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["known_providers"][0], "entry-a");
+        assert_eq!(state.router.stateless_pin(), None);
+
+        // Case-insensitive known provider pins the canonical name.
+        let resp = handle_pin_provider(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(ProviderPinRequest {
+                provider: Some("ENTRY-A".to_string()),
+            }),
+        )
+        .await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["pinned"], "entry-a");
+        assert_eq!(state.router.stateless_pin().as_deref(), Some("entry-a"));
+
+        // Unpin still works.
+        let resp = handle_pin_provider(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(ProviderPinRequest { provider: None }),
+        )
+        .await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert!(body["pinned"].is_null());
+        assert_eq!(state.router.stateless_pin(), None);
     }
 
     #[test]

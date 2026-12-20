@@ -714,32 +714,43 @@ pub(crate) fn select_autopick(
     models.into_iter().next()
 }
 
+/// Build the Gemini model-list request with the key in the
+/// `x-goog-api-key` header (same as the adapter), never in the URL:
+/// reqwest error display includes the full URL, so a `?key=` query
+/// param would write the live key to the journal on any DNS/TLS
+/// failure during model refresh.
+fn build_gemini_models_request(client: &Client, entry: &PoolEntry) -> Option<reqwest::Request> {
+    let keys = entry.resolved_keys();
+    let (key, _) = keys.first()?;
+    let base = entry.base_url.trim_end_matches('/');
+    let url = format!("{}/models", base);
+    client
+        .get(&url)
+        .header("x-goog-api-key", key)
+        .timeout(Duration::from_secs(4))
+        .build()
+        .ok()
+}
+
 async fn fetch_gemini_models_standalone(
     client: &Client,
     entry: &PoolEntry,
 ) -> Vec<NegotiatedModel> {
-    let keys = entry.resolved_keys();
-    let Some((key, _)) = keys.first() else {
+    let Some(request) = build_gemini_models_request(client, entry) else {
         return Vec::new();
     };
 
-    let base = entry.base_url.trim_end_matches('/');
-    let url = format!("{}/models?key={}", base, key);
-
     let fut = async {
-        let resp = match client
-            .get(&url)
-            .timeout(Duration::from_secs(4))
-            .send()
-            .await
-        {
+        let resp = match client.execute(request).await {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
                 warn!("Gemini /models returned HTTP {}", r.status());
                 return Vec::new();
             }
             Err(e) => {
-                debug!("Gemini /models error: {}", e);
+                // without_url: belt and braces so no URL (and therefore
+                // no key material, should one ever ride in it) is logged.
+                debug!("Gemini /models error: {}", e.without_url());
                 return Vec::new();
             }
         };
@@ -1168,6 +1179,32 @@ mod tests {
         e.name = name.to_string();
         e.model = String::new();
         e
+    }
+
+    #[test]
+    fn gemini_models_request_sends_key_in_header_not_url() {
+        let mut entry = cloud_entry("gemini");
+        entry.protocol = "gemini".to_string();
+        entry.base_url = "https://example.invalid/v1beta".to_string();
+        entry.api_key = None;
+        entry.api_keys = vec!["dummy-test-key".to_string()];
+        entry.api_key_env = None;
+        entry.api_key_envs = Vec::new();
+
+        let request = build_gemini_models_request(&Client::new(), &entry).unwrap();
+        let url = request.url().as_str();
+        assert_eq!(url, "https://example.invalid/v1beta/models");
+        assert!(
+            !url.contains("dummy-test-key"),
+            "key material must not ride in the request url: {url}"
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get("x-goog-api-key")
+                .and_then(|v| v.to_str().ok()),
+            Some("dummy-test-key")
+        );
     }
 
     #[tokio::test]
