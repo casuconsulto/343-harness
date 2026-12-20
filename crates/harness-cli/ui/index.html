@@ -628,7 +628,7 @@ function showApproval(turnId, name, summary, diffPreview) {
       ${diffPreview ? `<pre style="margin-top:8px; max-height:180px; overflow:auto; background:#090c10; padding:8px; border-radius:6px;">${formatDiff(diffPreview)}</pre>` : ''}
       <div class="approval-actions">
         <button class="btn primary" onclick="submitApproval('${turnId}','approve')">Approve</button>
-        <button class="btn" onclick="submitApproval('${turnId}','always')">Always Allow Session</button>
+        <button class="btn" onclick="submitApproval('${turnId}','always')">Always Allow For Task</button>
         <button class="btn danger" onclick="submitApproval('${turnId}','deny')">Deny</button>
       </div>
     </div>`;

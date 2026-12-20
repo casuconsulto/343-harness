@@ -14,7 +14,9 @@ use tools::registry::ToolRegistry;
 use ui::{print_banner, print_ledger_summary, print_pool_status};
 use uuid::Uuid;
 
+mod cli_kernel;
 mod engine;
+mod kernel_api;
 mod loop_runner;
 mod server;
 mod tui;
@@ -78,6 +80,8 @@ enum Commands {
         port: Option<u16>,
         #[arg(short, long)]
         token: Option<String>,
+        #[arg(long)]
+        allow_insecure_local_network: bool,
     },
     /// Launch interactive full-screen TUI coding partner (ratatui)
     Tui {
@@ -104,7 +108,70 @@ enum Commands {
         yes: bool,
         #[arg(long)]
         no_open: bool,
+        #[arg(long)]
+        allow_insecure_local_network: bool,
     },
+    /// Durable dev tasks (kernel; talks to the daemon)
+    Task {
+        #[command(subcommand)]
+        command: cli_kernel::TaskCommands,
+    },
+    /// Kernel runs (existing interactive `run` keeps its name)
+    Runs {
+        #[command(subcommand)]
+        command: cli_kernel::RunCommands,
+    },
+    /// Kernel approvals
+    Approval {
+        #[command(subcommand)]
+        command: cli_kernel::ApprovalCommands,
+    },
+    /// Kernel health/recovery
+    Kernel {
+        #[command(subcommand)]
+        command: cli_kernel::KernelCommands,
+    },
+}
+
+
+/// Build the durable kernel for serve/ui: state home resolution,
+/// [kernel] config from providers.toml, known secrets registered
+/// with the redactor (values never logged).
+fn build_kernel(
+    router: &RouterService,
+    router_config: &router::config::RouterConfig,
+    config_path: Option<&std::path::Path>,
+    api_token: &Option<String>,
+) -> anyhow::Result<kernel::Kernel> {
+    let mut known_secrets: Vec<String> = router_config
+        .pool
+        .iter()
+        .flat_map(|entry| entry.resolved_keys().into_iter().map(|(key, _)| key))
+        .collect();
+    if let Some(token) = api_token {
+        if !token.is_empty() {
+            known_secrets.push(token.clone());
+        }
+    }
+    let mut kernel_config = kernel::model::KernelConfig::default();
+    let candidates: Vec<PathBuf> = match config_path {
+        Some(path) => vec![path.to_path_buf()],
+        None => vec![
+            PathBuf::from(".harness/providers.toml"),
+            PathBuf::from("providers.toml"),
+            router::config::default_config_path(),
+        ],
+    };
+    for candidate in candidates {
+        if let Ok(text) = std::fs::read_to_string(&candidate) {
+            kernel_config = kernel::model::KernelConfig::from_toml_str(&text);
+            break;
+        }
+    }
+    Ok(kernel::Kernel::builder(router.clone())
+        .config(kernel_config)
+        .known_secrets(known_secrets)
+        .build()?)
 }
 
 #[tokio::main]
@@ -183,7 +250,12 @@ async fn main() -> anyhow::Result<()> {
             print_ledger_summary(&ledger);
         }
 
-        Commands::Serve { host, port, token } => {
+        Commands::Serve {
+            host,
+            port,
+            token,
+            allow_insecure_local_network,
+        } => {
             let resolved_port = port
                 .or_else(|| {
                     std::env::var("HARNESS_PORT")
@@ -193,14 +265,17 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or(8085);
             let resolved_token = token.or_else(|| std::env::var("HARNESS_API_TOKEN").ok());
             let ws = std::env::current_dir().unwrap_or_default();
-            let router = RouterService::try_new(router_config)?;
+            let router = RouterService::try_new(router_config.clone())?;
+            let kernel = build_kernel(&router, &router_config, cli.config.as_deref(), &resolved_token)?;
             server::run_server(
                 router,
+                kernel,
                 &host,
                 resolved_port,
                 resolved_token,
                 ws,
                 PermissionPolicy::Ask,
+                allow_insecure_local_network,
             )
             .await?;
         }
@@ -212,6 +287,7 @@ async fn main() -> anyhow::Result<()> {
             token,
             yes,
             no_open,
+            allow_insecure_local_network,
         } => {
             let resolved_port = port
                 .or_else(|| {
@@ -246,10 +322,33 @@ async fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
 
-            let router = RouterService::try_new(router_config)?;
-            server::run_server(router, &host, resolved_port, resolved_token, ws, policy).await?;
+            let router = RouterService::try_new(router_config.clone())?;
+            let kernel = build_kernel(&router, &router_config, cli.config.as_deref(), &resolved_token)?;
+            server::run_server(
+                router,
+                kernel,
+                &host,
+                resolved_port,
+                resolved_token,
+                ws,
+                policy,
+                allow_insecure_local_network,
+            )
+            .await?;
         }
 
+        Commands::Task { command } => {
+            cli_kernel::run_task_command(command).await?;
+        }
+        Commands::Runs { command } => {
+            cli_kernel::run_runs_command(command).await?;
+        }
+        Commands::Approval { command } => {
+            cli_kernel::run_approval_command(command).await?;
+        }
+        Commands::Kernel { command } => {
+            cli_kernel::run_kernel_command(command).await?;
+        }
         Commands::Tui {
             session_id,
             workspace,

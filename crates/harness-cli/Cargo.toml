@@ -12,6 +12,8 @@ uuid = { workspace = true }
 agy-session = { path = "../agy-session" }
 router = { path = "../router" }
 tools = { path = "../tools" }
+kernel = { path = "../kernel" }
+reqwest = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

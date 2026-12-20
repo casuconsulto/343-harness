@@ -759,6 +759,12 @@ fn routing_constraints(task: &TaskRow, budget: &Budget, usage: &Usage) -> Routin
             _ => None,
         };
     }
+    // Unknown pricing is rejected under a cost cap unless the
+    // task explicitly allows it (spec §7.4); never default-allow.
+    constraints.allow_unknown_cost = routing
+        .get("allow_unknown_cost")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     constraints.pinned_entry = routing
         .get("pinned_entry")
         .or_else(|| routing.get("provider"))

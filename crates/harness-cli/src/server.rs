@@ -1,4 +1,4 @@
-use crate::engine::{run_turn, AgentEvent, ApprovalDecision, TurnOptions};
+use crate::kernel_api;
 use agy_session::discovery::list_agy_sessions;
 use agy_session::importer::import_agy_session;
 use agy_session::models::{
@@ -10,60 +10,34 @@ use axum::{
     extract::{Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
-    response::{
-        sse::{Event as SseEvent, KeepAlive, Sse},
-        Html, IntoResponse, Response,
-    },
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use chrono::Utc;
 use router::adapters::ToolDefinition;
 use router::ledger::UsagePeriod;
-use router::service::{CancelToken, RouterService};
+use router::service::RouterService;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio::sync::Mutex;
 use tools::gate::PermissionPolicy;
-use tools::registry::ToolRegistry;
 use tracing::{info, warn};
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 
-struct TurnControl {
-    events: Mutex<Vec<AgentEvent>>,
-    notify: Notify,
-    finished: AtomicBool,
-    cancel: CancelToken,
-    pending_approval: Mutex<Option<oneshot::Sender<ApprovalDecision>>>,
-}
-
-impl TurnControl {
-    fn new(cancel: CancelToken) -> Self {
-        Self {
-            events: Mutex::new(Vec::new()),
-            notify: Notify::new(),
-            finished: AtomicBool::new(false),
-            cancel,
-            pending_approval: Mutex::new(None),
-        }
-    }
-}
-
 #[derive(Clone)]
-struct AppState {
+pub(crate) struct AppState {
     router: RouterService,
-    api_token: Option<String>,
+    pub(crate) kernel: kernel::Kernel,
+    pub(crate) api_token: Option<String>,
     default_workspace: PathBuf,
     default_policy: PermissionPolicy,
-    sessions: Arc<Mutex<HashMap<String, CanonicalSession>>>,
-    turns: Arc<Mutex<HashMap<String, Arc<TurnControl>>>>,
+    pub(crate) sessions: Arc<Mutex<HashMap<String, CanonicalSession>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,7 +131,7 @@ struct CancelRequest {
     turn_id: String,
 }
 
-fn check_auth_with_query(
+pub(crate) fn check_auth_with_query(
     headers: &HeaderMap,
     query_token: Option<&str>,
     expected: &Option<String>,
@@ -198,7 +172,7 @@ fn check_auth_with_query(
     }
 }
 
-fn check_auth(headers: &HeaderMap, expected: &Option<String>) -> Result<(), Response> {
+pub(crate) fn check_auth(headers: &HeaderMap, expected: &Option<String>) -> Result<(), Response> {
     check_auth_with_query(headers, None, expected)
 }
 
@@ -725,215 +699,6 @@ async fn handle_pin_provider(
     .into_response()
 }
 
-async fn handle_agent_turn(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<AgentTurnRequest>,
-) -> Response {
-    if let Err(resp) = check_auth(&headers, &state.api_token) {
-        return resp;
-    }
-
-    let session_opt = state.sessions.lock().await.get(&req.session_id).cloned();
-    let Some(mut session) = session_opt else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("Session '{}' not loaded", req.session_id) })),
-        )
-            .into_response();
-    };
-
-    let turn_id = format!("turn_{}", uuid::Uuid::new_v4());
-    let cancel = CancelToken::new();
-    let ctrl = Arc::new(TurnControl::new(cancel.clone()));
-    state
-        .turns
-        .lock()
-        .await
-        .insert(turn_id.clone(), ctrl.clone());
-
-    let state_clone = state.clone();
-    let prompt = req.prompt;
-    let sid = req.session_id;
-    let provider_pin = req.provider.filter(|s| !s.trim().is_empty());
-
-    tokio::spawn(async move {
-        let mut registry = ToolRegistry::new(state_clone.default_policy);
-        registry.load_mcp_servers(&session.workspace_root).await;
-
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
-        let ctrl_ev = ctrl.clone();
-        let forwarder = tokio::spawn(async move {
-            while let Some(ev) = ev_rx.recv().await {
-                ctrl_ev.events.lock().await.push(ev);
-                ctrl_ev.notify.notify_waiters();
-            }
-        });
-
-        let ctrl_app = ctrl.clone();
-        let router = state_clone.router.clone();
-
-        run_turn(
-            &mut session,
-            &router,
-            &registry,
-            prompt,
-            ev_tx,
-            TurnOptions {
-                pinned_entry: provider_pin,
-                client: "web".to_string(),
-                cancel,
-            },
-            move |_tool_name, _summary, _diff| {
-                let ctrl_app = ctrl_app.clone();
-                async move {
-                    let (tx, rx) = oneshot::channel();
-                    *ctrl_app.pending_approval.lock().await = Some(tx);
-                    rx.await.unwrap_or(ApprovalDecision::Deny)
-                }
-            },
-        )
-        .await;
-
-        let _ = forwarder.await;
-        state_clone.sessions.lock().await.insert(sid, session);
-        ctrl.finished.store(true, Ordering::Release);
-        ctrl.notify.notify_waiters();
-    });
-
-    Json(json!({ "turn_id": turn_id })).into_response()
-}
-
-async fn handle_agent_events(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<EventsQuery>,
-) -> Response {
-    if let Err(resp) = check_auth_with_query(&headers, q.token.as_deref(), &state.api_token) {
-        return resp;
-    }
-
-    let ctrl_opt = state.turns.lock().await.get(&q.turn_id).cloned();
-    let Some(ctrl) = ctrl_opt else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Turn not found" })),
-        )
-            .into_response();
-    };
-
-    let stream = async_stream_events(ctrl);
-    Sse::new(stream)
-        .keep_alive(KeepAlive::default())
-        .into_response()
-}
-
-fn async_stream_events(
-    ctrl: Arc<TurnControl>,
-) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> {
-    struct EventStream {
-        ctrl: Arc<TurnControl>,
-        cursor: usize,
-        done_sent: bool,
-    }
-
-    let state = EventStream {
-        ctrl,
-        cursor: 0,
-        done_sent: false,
-    };
-
-    futures_util::stream::unfold(state, |mut st| async move {
-        if st.done_sent {
-            return None;
-        }
-        loop {
-            let next_ev = {
-                let guard = st.ctrl.events.lock().await;
-                if st.cursor < guard.len() {
-                    let ev = guard[st.cursor].clone();
-                    st.cursor += 1;
-                    Some(ev)
-                } else {
-                    None
-                }
-            };
-
-            if let Some(ev) = next_ev {
-                if matches!(ev, AgentEvent::TurnFinished { .. }) {
-                    st.done_sent = true;
-                }
-                let data = serde_json::to_string(&ev).unwrap_or_default();
-                return Some((Ok(SseEvent::default().data(data)), st));
-            }
-
-            if st.ctrl.finished.load(Ordering::Acquire) {
-                st.done_sent = true;
-                return None;
-            }
-
-            st.ctrl.notify.notified().await;
-        }
-    })
-}
-
-async fn handle_agent_approve(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<ApproveRequest>,
-) -> Response {
-    if let Err(resp) = check_auth(&headers, &state.api_token) {
-        return resp;
-    }
-
-    let ctrl_opt = state.turns.lock().await.get(&req.turn_id).cloned();
-    let Some(ctrl) = ctrl_opt else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Turn not found" })),
-        )
-            .into_response();
-    };
-
-    let decision = match req.decision.to_lowercase().as_str() {
-        "approve" | "yes" => ApprovalDecision::Approve,
-        "always" => ApprovalDecision::ApproveAlwaysSession,
-        _ => ApprovalDecision::Deny,
-    };
-
-    let pending_tx = ctrl.pending_approval.lock().await.take();
-    if let Some(tx) = pending_tx {
-        let _ = tx.send(decision);
-        Json(json!({ "ok": true })).into_response()
-    } else {
-        Json(json!({ "ok": false, "message": "No pending approval" })).into_response()
-    }
-}
-
-async fn handle_agent_cancel(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<CancelRequest>,
-) -> Response {
-    if let Err(resp) = check_auth(&headers, &state.api_token) {
-        return resp;
-    }
-
-    if let Some(ctrl) = state.turns.lock().await.get(&req.turn_id).cloned() {
-        ctrl.cancel.cancel();
-        if let Some(tx) = ctrl.pending_approval.lock().await.take() {
-            let _ = tx.send(ApprovalDecision::Deny);
-        }
-        Json(json!({ "ok": true })).into_response()
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Turn not found" })),
-        )
-            .into_response()
-    }
-}
-
 async fn handle_chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1226,19 +991,30 @@ async fn log_requests(req: Request, next: Next) -> Response {
 
 pub async fn run_server(
     router: RouterService,
+    kernel: kernel::Kernel,
     host: &str,
     port: u16,
     api_token: Option<String>,
     default_workspace: PathBuf,
     default_policy: PermissionPolicy,
+    allow_insecure: bool,
 ) -> anyhow::Result<()> {
+    let loopback = matches!(host, "127.0.0.1" | "::1" | "localhost") || host.starts_with("127.");
+    let token_set = api_token.as_deref().map(|t| !t.is_empty()).unwrap_or(false);
+    if !loopback && !token_set && !allow_insecure {
+        anyhow::bail!(
+            "refusing to bind non-loopback host {} without an api token; set --token or pass --allow-insecure-local-network explicitly",
+            host
+        );
+    }
+    kernel.start();
     let state = AppState {
         router,
+        kernel,
         api_token: api_token.filter(|t| !t.trim().is_empty()),
         default_workspace,
         default_policy,
         sessions: Arc::new(Mutex::new(HashMap::new())),
-        turns: Arc::new(Mutex::new(HashMap::new())),
     };
 
     let app = Router::new()
@@ -1253,10 +1029,50 @@ pub async fn run_server(
         .route("/api/sessions/load", post(handle_load_session))
         .route("/api/files", get(handle_list_files))
         .route("/api/provider", post(handle_pin_provider))
-        .route("/api/agent/turn", post(handle_agent_turn))
-        .route("/api/agent/events", get(handle_agent_events))
-        .route("/api/agent/approve", post(handle_agent_approve))
-        .route("/api/agent/cancel", post(handle_agent_cancel))
+        .route("/api/agent/turn", post(kernel_api::handle_agent_turn_compat))
+        .route("/api/agent/events", get(kernel_api::handle_agent_events_compat))
+        .route("/api/agent/approve", post(kernel_api::handle_agent_approve_compat))
+        .route("/api/agent/cancel", post(kernel_api::handle_agent_cancel_compat))
+        .route(
+            "/api/tasks",
+            post(kernel_api::handle_create_task).get(kernel_api::handle_list_tasks),
+        )
+        .route("/api/tasks/{task_id}", get(kernel_api::handle_get_task))
+        .route(
+            "/api/tasks/{task_id}/runs",
+            post(kernel_api::handle_queue_task_run),
+        )
+        .route("/api/runs", get(kernel_api::handle_list_runs))
+        .route("/api/runs/{run_id}", get(kernel_api::handle_get_run))
+        .route("/api/runs/{run_id}/events", get(kernel_api::handle_run_events))
+        .route("/api/runs/{run_id}/cancel", post(kernel_api::handle_cancel_run))
+        .route("/api/runs/{run_id}/resume", post(kernel_api::handle_resume_run))
+        .route(
+            "/api/runs/{run_id}/message",
+            post(kernel_api::handle_message_run),
+        )
+        .route("/api/events", get(kernel_api::handle_events))
+        .route("/api/events/stream", get(kernel_api::handle_events_stream))
+        .route("/api/approvals", get(kernel_api::handle_list_approvals))
+        .route(
+            "/api/approvals/{approval_id}/decision",
+            post(kernel_api::handle_decide_approval),
+        )
+        .route("/api/artifacts/{artifact_id}", get(kernel_api::handle_get_artifact))
+        .route(
+            "/api/artifacts/{artifact_id}/content",
+            get(kernel_api::handle_artifact_content),
+        )
+        .route("/api/processes/{process_id}", get(kernel_api::handle_get_process))
+        .route(
+            "/api/processes/{process_id}/input",
+            post(kernel_api::handle_process_input),
+        )
+        .route(
+            "/api/processes/{process_id}/kill",
+            post(kernel_api::handle_process_kill),
+        )
+        .route("/api/kernel/health", get(kernel_api::handle_kernel_health))
         .layer(middleware::from_fn(log_requests))
         .with_state(state);
 
@@ -1491,13 +1307,23 @@ mod tests {
             .state_json_path(None)
             .build()
             .unwrap();
+        let kernel = kernel::Kernel::builder(service.clone())
+            .home(
+                std::env::temp_dir().join(format!(
+                    "harness-server-test-{}-{}",
+                    std::process::id(),
+                    uuid::Uuid::new_v4()
+                )),
+            )
+            .build()
+            .unwrap();
         AppState {
             router: service,
+            kernel,
             api_token: None,
             default_workspace: PathBuf::from("."),
             default_policy: PermissionPolicy::Ask,
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            turns: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
