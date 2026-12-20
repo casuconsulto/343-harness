@@ -76,14 +76,20 @@ impl PermissionGate {
                     }
                     return ApprovalRequirement::NeedsApproval {
                         summary: format!("{} (outside workspace): {}", tool_name, path_str),
-                        diff_preview: crate::diff::preview_tool_diff(tool_name, args, workspace_root),
+                        diff_preview: crate::diff::preview_tool_diff(
+                            tool_name,
+                            args,
+                            workspace_root,
+                        ),
                     };
                 }
                 ApprovalRequirement::Allowed
             }
             "run_shell" => {
                 if self.policy == PermissionPolicy::Deny {
-                    return ApprovalRequirement::Denied("Shell execution disabled by policy".to_string());
+                    return ApprovalRequirement::Denied(
+                        "Shell execution disabled by policy".to_string(),
+                    );
                 }
                 if self.always_allowed_shell.load(Ordering::Relaxed) {
                     return ApprovalRequirement::Allowed;
@@ -94,16 +100,39 @@ impl PermissionGate {
                     diff_preview: None,
                 }
             }
-            _ => ApprovalRequirement::Allowed,
+            "run_process" => {
+                if self.policy == PermissionPolicy::Deny {
+                    return ApprovalRequirement::Denied(
+                        "Process execution disabled by policy".to_string(),
+                    );
+                }
+                let argv = args.get("argv").map(|v| v.to_string()).unwrap_or_default();
+                ApprovalRequirement::NeedsApproval {
+                    summary: format!("run_process {}", argv),
+                    diff_preview: None,
+                }
+            }
+            "process_control" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                if action == "kill" {
+                    ApprovalRequirement::NeedsApproval {
+                        summary: "process_control kill".to_string(),
+                        diff_preview: None,
+                    }
+                } else {
+                    ApprovalRequirement::Allowed
+                }
+            }
+            // Unknown tools (including MCP tools without declared
+            // risk) require approval; slice 1 stops default-allowing.
+            _ => ApprovalRequirement::NeedsApproval {
+                summary: format!("unknown tool '{}'", tool_name),
+                diff_preview: crate::diff::preview_tool_diff(tool_name, args, workspace_root),
+            },
         }
     }
 
-    pub fn check_permission(
-        &self,
-        tool_name: &str,
-        args: &Value,
-        workspace_root: &Path,
-    ) -> bool {
+    pub fn check_permission(&self, tool_name: &str, args: &Value, workspace_root: &Path) -> bool {
         if self.policy == PermissionPolicy::Auto {
             return true;
         }
@@ -132,7 +161,11 @@ impl PermissionGate {
                 let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
                 self.prompt_shell(cmd)
             }
-            _ => true,
+            // Unknown tools are never default-allowed.
+            _ => self.prompt_user(format!(
+                "Tool '{}' is unknown / has no declared risk. Allow?",
+                tool_name
+            )),
         }
     }
 

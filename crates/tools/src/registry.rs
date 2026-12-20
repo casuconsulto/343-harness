@@ -2,7 +2,7 @@ use crate::builtin::{
     GlobSearchTool, GrepSearchTool, ListDirTool, PatchFileTool, ReadFileTool, RunShellTool,
     UpdateFocusTool, UpdateStepsTool, WriteFileTool,
 };
-use crate::definition::{Tool, ToolExecutionResult};
+use crate::definition::{Tool, ToolContext, ToolExecutionResult};
 use crate::gate::{ApprovalRequirement, PermissionGate, PermissionPolicy};
 use crate::mcp::{discover_mcp_configs, McpProcessClient, McpToolWrapper};
 use router::adapters::ToolDefinition;
@@ -58,6 +58,7 @@ impl ToolRegistry {
                                 info!("Registered MCP tool: {}", prefixed_name);
                                 self.register_tool(Arc::new(McpToolWrapper {
                                     name: prefixed_name,
+                                    original_name: t_name,
                                     description: t_desc,
                                     input_schema: t_schema,
                                     client: client_arc.clone(),
@@ -65,7 +66,10 @@ impl ToolRegistry {
                             }
                         }
                         Err(e) => {
-                            warn!("Failed to list tools for MCP server '{}': {}", server_name, e);
+                            warn!(
+                                "Failed to list tools for MCP server '{}': {}",
+                                server_name, e
+                            );
                         }
                     }
                 }
@@ -85,6 +89,16 @@ impl ToolRegistry {
                 parameters: t.schema(),
             })
             .collect()
+    }
+
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.tools.contains_key(name)
+    }
+
+    pub fn tool_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.tools.keys().cloned().collect();
+        names.sort();
+        names
     }
 
     pub fn evaluate_permission(
@@ -114,6 +128,23 @@ impl ToolRegistry {
             }
         };
         tool.execute(args, workspace_root).await
+    }
+
+    /// Execute with an explicit ToolContext (kernel runs). Policy
+    /// and approvals are the kernel's job; this is the approved path.
+    pub async fn execute_ctx(
+        &self,
+        name: &str,
+        args: Value,
+        ctx: &ToolContext,
+    ) -> ToolExecutionResult {
+        let tool = match self.tools.get(name) {
+            Some(t) => t.clone(),
+            None => {
+                return ToolExecutionResult::error(format!("Tool '{}' not found", name));
+            }
+        };
+        tool.execute_ctx(args, ctx).await
     }
 
     pub async fn execute(

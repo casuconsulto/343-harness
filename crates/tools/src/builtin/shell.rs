@@ -3,41 +3,120 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tracing::info;
 
 pub struct RunShellTool;
+
+/// Resolve a shell selection to (binary, args-before-command).
+/// `auto`: linux bash -lc then sh -lc; windows pwsh, powershell,
+/// then cmd /C (spec §7.9). Explicit shells must exist.
+pub fn resolve_shell(selection: &str) -> Result<(String, Vec<String>), String> {
+    let candidates: Vec<(&str, Vec<&str>)> = match selection {
+        "auto" => {
+            if cfg!(windows) {
+                vec![
+                    ("pwsh", vec!["-NoProfile", "-NonInteractive", "-Command"]),
+                    (
+                        "powershell",
+                        vec!["-NoProfile", "-NonInteractive", "-Command"],
+                    ),
+                    ("cmd", vec!["/C"]),
+                ]
+            } else {
+                vec![("bash", vec!["-lc"]), ("sh", vec!["-lc"])]
+            }
+        }
+        "bash" => vec![("bash", vec!["-lc"])],
+        "sh" => vec![("sh", vec!["-lc"])],
+        "pwsh" => vec![("pwsh", vec!["-NoProfile", "-NonInteractive", "-Command"])],
+        "powershell" => vec![(
+            "powershell",
+            vec!["-NoProfile", "-NonInteractive", "-Command"],
+        )],
+        "cmd" => vec![("cmd", vec!["/C"])],
+        other => return Err(format!("unknown shell '{}'", other)),
+    };
+    for (bin, args) in &candidates {
+        if is_executable_available(bin) {
+            return Ok((
+                bin.to_string(),
+                args.iter().map(|a| a.to_string()).collect(),
+            ));
+        }
+    }
+    Err(format!(
+        "shell '{}' not available (tried: {})",
+        selection,
+        candidates
+            .iter()
+            .map(|(b, _)| *b)
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+pub fn is_executable_available(bin: &str) -> bool {
+    if bin.contains('/') || bin.contains('\\') {
+        return Path::new(bin).is_file();
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join(bin).is_file() {
+                return true;
+            }
+            #[cfg(windows)]
+            {
+                if dir.join(format!("{}.exe", bin)).is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 #[async_trait]
 impl Tool for RunShellTool {
     fn name(&self) -> &str {
         "run_shell"
     }
-
     fn description(&self) -> &str {
-        "Execute a shell command inside the workspace using Windows PowerShell/pwsh."
+        "Execute a shell command inside the workspace (portable shell selection; kernel runs route through the process manager)."
     }
-
     fn schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "command": { "type": "string", "description": "The command line string to run" },
-                "cwd": { "type": "string", "description": "Optional working directory (defaults to workspace root)" },
-                "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default: 60)" }
+                "command": { "type": "string" },
+                "shell": { "type": "string", "description": "auto (default), bash, sh, pwsh, powershell, or cmd" },
+                "cwd": { "type": "string" },
+                "timeout_secs": { "type": "integer" },
+                "background": { "type": "boolean", "description": "Kernel runs only: return a process id immediately" }
             },
             "required": ["command"]
         })
     }
-
+    fn risk_class(&self) -> Option<&'static str> {
+        Some("process")
+    }
     async fn execute(&self, args: Value, workspace_root: &Path) -> ToolExecutionResult {
         let command_str = match args.get("command").and_then(|v| v.as_str()) {
-            Some(c) => c,
+            Some(c) => c.to_string(),
             None => return ToolExecutionResult::error("Missing 'command' argument"),
         };
-
-        let cwd_str = args.get("cwd").and_then(|v| v.as_str());
-        let cwd_path = match cwd_str {
+        let shell_sel = args
+            .get("shell")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto")
+            .to_string();
+        let (shell_bin, mut shell_args) = match resolve_shell(&shell_sel) {
+            Ok(v) => v,
+            Err(e) => return ToolExecutionResult::error(e),
+        };
+        shell_args.push(command_str.clone());
+        let cwd_path: PathBuf = match args.get("cwd").and_then(|v| v.as_str()) {
             Some(p) => {
                 let path = Path::new(p);
                 if path.is_absolute() {
@@ -48,26 +127,15 @@ impl Tool for RunShellTool {
             }
             None => workspace_root.to_path_buf(),
         };
-
         let timeout_secs = args
             .get("timeout_secs")
             .and_then(|v| v.as_u64())
             .unwrap_or(60);
-
         info!("Executing shell command in {:?}: {}", cwd_path, command_str);
-
-        // Detect pwsh vs powershell vs cmd
-        let (shell_bin, shell_args) = if is_executable_available("pwsh.exe") {
-            ("pwsh.exe", vec!["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command_str])
-        } else if is_executable_available("powershell.exe") {
-            ("powershell.exe", vec!["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command_str])
-        } else {
-            ("cmd.exe", vec!["/C", command_str])
-        };
-
-        let mut child = match Command::new(shell_bin)
+        let mut child = match Command::new(&shell_bin)
             .args(&shell_args)
             .current_dir(&cwd_path)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -75,62 +143,57 @@ impl Tool for RunShellTool {
             Ok(c) => c,
             Err(e) => return ToolExecutionResult::error(format!("Failed to spawn shell: {}", e)),
         };
-
         let mut stdout_handle = child.stdout.take();
         let mut stderr_handle = child.stderr.take();
-
-        let timeout_fut = tokio::time::sleep(Duration::from_secs(timeout_secs));
-        tokio::select! {
-            wait_res = child.wait() => {
-                match wait_res {
-                    Ok(status) => {
-                        use tokio::io::AsyncReadExt;
-                        let mut stdout_bytes = Vec::new();
-                        let mut stderr_bytes = Vec::new();
-                        if let Some(mut out) = stdout_handle {
-                            let _ = out.read_to_end(&mut stdout_bytes).await;
-                        }
-                        if let Some(mut err) = stderr_handle {
-                            let _ = err.read_to_end(&mut stderr_bytes).await;
-                        }
-
-                        let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
-                        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-                        let code = status.code().unwrap_or(-1);
-
-                        let mut full_output = Vec::new();
-                        if !stdout.is_empty() {
-                            full_output.push(stdout);
-                        }
-                        if !stderr.is_empty() {
-                            full_output.push(format!("[STDERR]\n{}", stderr));
-                        }
-                        full_output.push(format!("[Process exited with code {}]", code));
-
-                        if status.success() {
-                            ToolExecutionResult::success(full_output.join("\n\n"))
-                        } else {
-                            ToolExecutionResult::error(full_output.join("\n\n"))
-                        }
-                    }
-                    Err(e) => ToolExecutionResult::error(format!("Shell wait failed: {}", e)),
+        // Drain concurrently from spawn: output cannot deadlock pipes.
+        let drain = async move {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let read_out = async {
+                if let Some(h) = stdout_handle.as_mut() {
+                    let _ = h.read_to_end(&mut out).await;
                 }
+                out
+            };
+            let read_err = async {
+                if let Some(h) = stderr_handle.as_mut() {
+                    let _ = h.read_to_end(&mut err).await;
+                }
+                err
+            };
+            tokio::join!(read_out, read_err)
+        };
+        let wait_and_drain = async {
+            let status = child.wait().await;
+            let (out, err) = drain.await;
+            (status, out, err)
+        };
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), wait_and_drain).await {
+            Ok((Ok(status), stdout_bytes, stderr_bytes)) => {
+                let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+                let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+                let code = status.code().unwrap_or(-1);
+                let mut parts = Vec::new();
+                if !stdout.is_empty() {
+                    parts.push(stdout);
+                }
+                if !stderr.is_empty() {
+                    parts.push(format!("[STDERR]\n{}", stderr));
+                }
+                parts.push(format!("[Process exited with code {}]", code));
+                let mut result = if status.success() {
+                    ToolExecutionResult::success(parts.join("\n\n"))
+                } else {
+                    ToolExecutionResult::error(parts.join("\n\n"))
+                };
+                result.exit_code = Some(code);
+                result
             }
-            _ = timeout_fut => {
-                let _ = child.kill().await;
-                ToolExecutionResult::error(format!("Command timed out after {} seconds.", timeout_secs))
-            }
+            Ok((Err(e), _, _)) => ToolExecutionResult::error(format!("Shell wait failed: {}", e)),
+            Err(_) => ToolExecutionResult::error(format!(
+                "Command timed out after {} seconds.",
+                timeout_secs
+            )),
         }
     }
-}
-
-fn is_executable_available(bin: &str) -> bool {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if dir.join(bin).is_file() {
-                return true;
-            }
-        }
-    }
-    false
 }

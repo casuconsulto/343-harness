@@ -79,12 +79,18 @@ impl McpProcessClient {
             cmd.env(k, v);
         }
 
-        let mut child = cmd.spawn().with_context(|| {
-            format!("Failed to spawn MCP server '{}'", config.command)
-        })?;
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to spawn MCP server '{}'", config.command))?;
 
-        let stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("Failed to open MCP stdin"))?;
-        let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("Failed to open MCP stdout"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Failed to open MCP stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Failed to open MCP stdout"))?;
         let reader = BufReader::new(stdout);
 
         let client = Self {
@@ -145,8 +151,16 @@ impl McpProcessClient {
         let mut tools = Vec::new();
         if let Some(tools_arr) = res.get("tools").and_then(|t| t.as_array()) {
             for t in tools_arr {
-                let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let name = t
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let desc = t
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let schema = t.get("inputSchema").cloned().unwrap_or(json!({}));
                 if !name.is_empty() {
                     tools.push((name, desc, schema));
@@ -157,10 +171,15 @@ impl McpProcessClient {
     }
 
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<String> {
-        let res = self.send_request("tools/call", json!({
-            "name": name,
-            "arguments": arguments,
-        })).await?;
+        let res = self
+            .send_request(
+                "tools/call",
+                json!({
+                    "name": name,
+                    "arguments": arguments,
+                }),
+            )
+            .await?;
 
         let mut text = String::new();
         if let Some(content) = res.get("content").and_then(|c| c.as_array()) {
@@ -180,6 +199,10 @@ impl McpProcessClient {
 
 pub struct McpToolWrapper {
     pub name: String,
+    /// The server's own tool name. The registry name is prefixed
+    /// ({server}_{tool}) for uniqueness, but tools/call must use
+    /// the original name or real MCP servers reject it.
+    pub original_name: String,
     pub description: String,
     pub input_schema: Value,
     pub client: Arc<McpProcessClient>,
@@ -200,7 +223,7 @@ impl Tool for McpToolWrapper {
     }
 
     async fn execute(&self, args: Value, _workspace_root: &Path) -> ToolExecutionResult {
-        match self.client.call_tool(&self.name, args).await {
+        match self.client.call_tool(&self.original_name, args).await {
             Ok(output) => ToolExecutionResult::success(output),
             Err(e) => ToolExecutionResult::error(format!("MCP call failed: {}", e)),
         }
