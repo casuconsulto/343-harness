@@ -100,10 +100,13 @@ pub(crate) async fn scheduler_loop(inner: Arc<KernelInner>) {
         // claim (rereview2 verdict 7): they are ready to run,
         // and counting attached parked executors against their
         // adoption budget starved them behind fresh queued work
-        // until approval expiry. While any approved waiting run
-        // is still unadmitted, claim is skipped this pass so a
-        // freed slot goes to it, not to new work.
-        let mut approved_waiting_unadmitted = false;
+        // until approval expiry. Priority is enforced inside
+        // the store claim/admission transactions, not by
+        // skipping claim here (rereview3 verdict 4): a
+        // bucket-admissible approved run reserves the next
+        // global/bucket slot, while a bucket-blocked one
+        // reserves nothing and unrelated claimable work
+        // proceeds instead of head-of-line blocking.
         if let Ok(waiting) = inner.store.waiting_approval_runs() {
             let approved_ids: std::collections::HashSet<String> = inner
                 .store
@@ -144,10 +147,9 @@ pub(crate) async fn scheduler_loop(inner: Arc<KernelInner>) {
                 );
                 if attached {
                     // Attached executor is in its own admission
-                    // wait; it still reserves priority over claim.
-                    if approved {
-                        approved_waiting_unadmitted = true;
-                    }
+                    // wait; the store reservation (above) holds
+                    // its priority over claim while it is
+                    // bucket-admissible.
                     continue;
                 }
                 if !approved && adoption_budget == 0 {
@@ -169,11 +171,7 @@ pub(crate) async fn scheduler_loop(inner: Arc<KernelInner>) {
                         }
                         spawn_executor(&inner, admitted)
                     }
-                    Ok(crate::store::Admission::Queued { .. }) => {
-                        if approved {
-                            approved_waiting_unadmitted = true;
-                        }
-                    }
+                    Ok(crate::store::Admission::Queued { .. }) => {}
                     Ok(
                         crate::store::Admission::Cancelled | crate::store::Admission::Terminal(_),
                     ) => {}
@@ -183,13 +181,13 @@ pub(crate) async fn scheduler_loop(inner: Arc<KernelInner>) {
                 }
             }
         }
-        // Claim queued runs up to capacity; the global cap is
-        // checked inside the claim transaction so it cannot
-        // race approval re-entry admission. Waiting-approval
-        // runs do not count against capacity. Skipped while an
-        // already-approved waiting run is unadmitted (above).
+        // Claim queued runs up to capacity; the global cap and
+        // approved-waiting reservation are checked inside the
+        // claim transaction so they cannot race approval
+        // re-entry admission. Waiting-approval runs do not
+        // count against capacity.
         loop {
-            if inner.is_closed() || approved_waiting_unadmitted {
+            if inner.is_closed() {
                 break;
             }
             match inner.store.claim_next_run(
@@ -725,10 +723,12 @@ async fn execute_run_inner(
                     ApprovalOutcome::Approved {
                         approval_id,
                         scope: decided_scope,
+                        grant_id,
                     } => {
                         checkout_authorization = Some(CheckoutAuthorization {
                             scope: decided_scope,
                             approval_id: approval_id.clone(),
+                            grant_id,
                         });
                         // Prep park re-entry is admission
                         // (verdict 3): re-acquire global +
@@ -1348,6 +1348,9 @@ enum ApprovalOutcome {
     Approved {
         approval_id: String,
         scope: GrantScope,
+        /// Grant minted/reused by the decision, from the
+        /// approval row (rereview3 verdict 2); None = once.
+        grant_id: Option<String>,
     },
     Denied(String),
     Cancelled,
@@ -1617,6 +1620,7 @@ async fn park_for_approval(
                 return Ok(ApprovalOutcome::Approved {
                     approval_id: approval_id.to_string(),
                     scope,
+                    grant_id: approval.grant_id.clone(),
                 });
             }
             "denied" => {
@@ -1703,6 +1707,7 @@ async fn handle_pending_tool_call(
             ApprovalOutcome::Approved {
                 approval_id,
                 scope: decided_scope,
+                grant_id: _,
             } => {
                 match recheck_approved(&ctx.inner, &ctx.run.id, &approval_id) {
                     Recheck::Ok => {}
@@ -2305,8 +2310,9 @@ enum RequiredOutcome {
 /// by remaining wall (cap 120s); still running, failed,
 /// killed, or unknown required processes block success with
 /// needs_attention — unless explicitly waived by a human or
-/// superseded by a later required process exiting 0 (verdict
-/// 8; gate lives in the store). Checking only the current run
+/// superseded by a later required rerun of the same
+/// argv/shell/cwd exiting 0 (verdict 8; gate lives in the
+/// store). Checking only the current run
 /// let resume bypass a prior run's running/failed required
 /// process into succeeded_* (verdict 4).
 async fn settle_required_processes(ctx: &mut RunContext, budget: &Budget) -> RequiredOutcome {
@@ -2363,7 +2369,7 @@ async fn settle_required_processes(ctx: &mut RunContext, budget: &Budget) -> Req
         return RequiredOutcome::Attention(
             "required_process_failed".to_string(),
             format!(
-                "required process {} ended as {} (exit {:?}); waive it explicitly or rerun a required process to exit 0",
+                "required process {} ended as {} (exit {:?}); waive it explicitly or rerun the same required command to exit 0",
                 process.id, process.status, process.exit_code
             ),
         );
@@ -2543,26 +2549,23 @@ fn scope_covers(approved: &GrantScope, requested: &GrantScope) -> bool {
 struct CheckoutAuthorization {
     scope: GrantScope,
     approval_id: String,
+    /// Exact grant minted/reused by the prep decision
+    /// (rereview3 verdict 2), from the approval row. `None`
+    /// is approve-once, bound to the approval expiry. A
+    /// reused grant is indistinguishable from once by
+    /// approval-linked lookup, so provenance is explicit.
+    grant_id: Option<String>,
 }
 
 fn checkout_authorization_covers(ctx: &RunContext, requested: &GrantScope) -> bool {
     match &ctx.checkout_authorization {
-        Some(auth) => checkout_authorization_valid(
-            &ctx.inner.store,
-            &ctx.task.id,
-            &ctx.run.id,
-            auth,
-            requested,
-            now_ms(),
-        ),
+        Some(auth) => checkout_authorization_valid(&ctx.inner.store, auth, requested, now_ms()),
         None => false,
     }
 }
 
 fn checkout_authorization_valid(
     store: &crate::store::KernelStore,
-    task_id: &str,
-    run_id: &str,
     auth: &CheckoutAuthorization,
     requested: &GrantScope,
     at_ms: i64,
@@ -2571,7 +2574,10 @@ fn checkout_authorization_valid(
         return false;
     }
     // Approval must still be approved and unexpired at call
-    // time (approve-once is bound to its approval expiry).
+    // time (approve-once is bound to its approval expiry), and
+    // its persisted grant provenance must match this
+    // authorization exactly — a mismatch fails closed rather
+    // than guessing once vs grant (rereview3 verdict 2).
     match store.get_approval(&auth.approval_id) {
         Ok(Some(approval)) => {
             if approval.status != "approved" {
@@ -2582,24 +2588,27 @@ fn checkout_authorization_valid(
                     return false;
                 }
             }
+            if approval.grant_id != auth.grant_id {
+                return false;
+            }
         }
         _ => return false,
     }
-    // If the decision minted a grant (run/task/checkout), that
+    // If the decision minted or reused a grant, that exact
     // grant is the live authority: revoked/expired means card
     // again, even though the approval row stays "approved".
-    let minted: Vec<GrantRow> = store
-        .grants_for(task_id, run_id)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|g| g.approval_id.as_deref() == Some(auth.approval_id.as_str()))
-        .collect();
-    if !minted.is_empty() {
-        return minted
-            .iter()
-            .any(|g| g.is_enforceable(at_ms) && g.scope.matches(requested));
+    // Looked up by id, never via grants_for: reuse keeps the
+    // grant's original approval_id, and a narrower-than-root
+    // decided scope is filtered out of grants_for bound
+    // checks — both made the old approval-linked set empty
+    // and empty read as approve-once.
+    match &auth.grant_id {
+        Some(grant_id) => match store.get_grant(grant_id) {
+            Ok(Some(grant)) => grant.is_enforceable(at_ms) && grant.scope.matches(requested),
+            _ => false,
+        },
+        None => true,
     }
-    true
 }
 
 /// Executor-side classification layered over policy::classify:
@@ -2852,6 +2861,7 @@ async fn park_and_execute(
             ApprovalOutcome::Approved {
                 approval_id,
                 scope: decided_scope,
+                grant_id: _,
             } => {
                 match recheck_approved(&ctx.inner, &ctx.run.id, &approval_id) {
                     Recheck::Ok => {}
@@ -3601,6 +3611,7 @@ async fn authorize_verification(
         ApprovalOutcome::Approved {
             approval_id,
             scope: decided_scope,
+            grant_id: _,
         } => match recheck_approved(&ctx.inner, &ctx.run.id, &approval_id) {
             Recheck::Ok => Ok(Authorization::Approved(decided_scope)),
             Recheck::Cancelled => Err("cancelled".to_string()),
@@ -4378,7 +4389,7 @@ mod tests {
                 Some(now_ms() + 3_600_000),
             )
             .unwrap();
-        store
+        let decided = store
             .decide_approval(
                 &approval.id,
                 true,
@@ -4389,14 +4400,14 @@ mod tests {
                 Some(now_ms() + 3_600_000),
             )
             .unwrap();
+        assert!(decided.grant_id.is_some(), "minted grant_id persisted");
         let auth = CheckoutAuthorization {
             scope: checkout_scope.clone(),
             approval_id: approval.id.clone(),
+            grant_id: decided.grant_id.clone(),
         };
         assert!(checkout_authorization_valid(
             &store,
-            &created.task.id,
-            &created.run.id,
             &auth,
             &requested,
             now_ms(),
@@ -4409,14 +4420,7 @@ mod tests {
             .unwrap();
         store.revoke_grant(&grant.id).unwrap();
         assert!(
-            !checkout_authorization_valid(
-                &store,
-                &created.task.id,
-                &created.run.id,
-                &auth,
-                &requested,
-                now_ms(),
-            ),
+            !checkout_authorization_valid(&store, &auth, &requested, now_ms(),),
             "revoked always-checkout grant must card again"
         );
         // Approve-once: bound to the approval expiry.
@@ -4432,31 +4436,187 @@ mod tests {
                 Some(now_ms() + 1_000),
             )
             .unwrap();
-        store
+        let once_decided = store
             .decide_approval(&once.id, true, "human", None, None, "once", None)
             .unwrap();
+        assert_eq!(once_decided.grant_id, None, "once mints no grant");
         let once_auth = CheckoutAuthorization {
             scope: checkout_scope,
             approval_id: once.id,
+            grant_id: once_decided.grant_id.clone(),
         };
         assert!(checkout_authorization_valid(
             &store,
-            &created.task.id,
-            &created.run.id,
             &once_auth,
             &requested,
             now_ms(),
         ));
         assert!(
-            !checkout_authorization_valid(
-                &store,
+            !checkout_authorization_valid(&store, &once_auth, &requested, now_ms() + 2_000,),
+            "approve-once past approval expiry must card again"
+        );
+    }
+
+    #[test]
+    fn checkout_authorization_reused_grant_revoke_cards_again() {
+        use crate::redact::Redactor;
+        use crate::store::KernelStore;
+        let home = std::env::temp_dir().join(format!(
+            "kernel-exec-checkout-reuse-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = KernelStore::open(&home, Redactor::default()).unwrap();
+        let mut req = CreateTaskRequest::new("checkout reuse");
+        req.repo_path = Some("/tmp/checkout-reuse-revoke".to_string());
+        let created = store.create_task(&req, None, None, None).unwrap();
+        let checkout_scope = GrantScope {
+            capability: Some("existing_checkout_write".to_string()),
+            path: Some("/tmp/checkout-reuse-revoke".to_string()),
+            ..Default::default()
+        };
+        let requested = GrantScope {
+            tool_name: Some("write_file".to_string()),
+            risk_class: Some("workspace_write".to_string()),
+            path: Some("/tmp/checkout-reuse-revoke/file.txt".to_string()),
+            capability: Some("existing_checkout_write".to_string()),
+            ..Default::default()
+        };
+        // Identical grant already active (concurrent run / --yes
+        // elsewhere) before the prep decision: deciding
+        // "always checkout" reuses it, keeping its null
+        // approval_id (rereview3 verdict 2 probe shape).
+        let (preexisting, minted) = store
+            .ensure_checkout_grant(&checkout_scope, "test", Some(now_ms() + 3_600_000))
+            .unwrap();
+        assert!(minted);
+        assert_eq!(preexisting.approval_id, None);
+        let approval = store
+            .create_approval(
                 &created.task.id,
                 &created.run.id,
-                &once_auth,
-                &requested,
-                now_ms() + 2_000,
-            ),
-            "approve-once past approval expiry must card again"
+                None,
+                "existing_checkout",
+                "write in checkout",
+                json!({}),
+                &checkout_scope,
+                Some(now_ms() + 3_600_000),
+            )
+            .unwrap();
+        let decided = store
+            .decide_approval(
+                &approval.id,
+                true,
+                "human",
+                None,
+                Some(checkout_scope.clone()),
+                "checkout",
+                Some(now_ms() + 3_600_000),
+            )
+            .unwrap();
+        assert_eq!(
+            decided.grant_id.as_deref(),
+            Some(preexisting.id.as_str()),
+            "reused grant_id persisted on the approval row"
+        );
+        assert_eq!(store.list_grants(10).unwrap().len(), 1, "reuse, no stack");
+        let auth = CheckoutAuthorization {
+            scope: checkout_scope,
+            approval_id: approval.id.clone(),
+            grant_id: decided.grant_id.clone(),
+        };
+        assert!(checkout_authorization_valid(
+            &store,
+            &auth,
+            &requested,
+            now_ms(),
+        ));
+        store.revoke_grant(&preexisting.id).unwrap();
+        assert!(
+            !checkout_authorization_valid(&store, &auth, &requested, now_ms()),
+            "revoking the reused grant must card again, not read as approve-once"
+        );
+    }
+
+    #[test]
+    fn checkout_authorization_narrower_scope_grant_revoke_cards_again() {
+        use crate::redact::Redactor;
+        use crate::store::KernelStore;
+        let home = std::env::temp_dir().join(format!(
+            "kernel-exec-checkout-narrow-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = KernelStore::open(&home, Redactor::default()).unwrap();
+        let mut req = CreateTaskRequest::new("checkout narrower");
+        req.repo_path = Some("/tmp/checkout-narrower".to_string());
+        let created = store.create_task(&req, None, None, None).unwrap();
+        let root_scope = GrantScope {
+            capability: Some("existing_checkout_write".to_string()),
+            path: Some("/tmp/checkout-narrower".to_string()),
+            ..Default::default()
+        };
+        // Decided scope narrower than the checkout root: the
+        // minted grant's bound does not cover the repo root, so
+        // grants_for filtering excludes it (verdict 2 second
+        // shape); exact grant_id lookup must still find it.
+        let narrower = GrantScope {
+            capability: Some("existing_checkout_write".to_string()),
+            path: Some("/tmp/checkout-narrower/sub".to_string()),
+            ..Default::default()
+        };
+        let in_scope = GrantScope {
+            tool_name: Some("write_file".to_string()),
+            risk_class: Some("workspace_write".to_string()),
+            path: Some("/tmp/checkout-narrower/sub/file.txt".to_string()),
+            capability: Some("existing_checkout_write".to_string()),
+            ..Default::default()
+        };
+        let out_of_scope = GrantScope {
+            path: Some("/tmp/checkout-narrower/other.txt".to_string()),
+            ..in_scope.clone()
+        };
+        let approval = store
+            .create_approval(
+                &created.task.id,
+                &created.run.id,
+                None,
+                "existing_checkout",
+                "write in checkout",
+                json!({}),
+                &root_scope,
+                Some(now_ms() + 3_600_000),
+            )
+            .unwrap();
+        let decided = store
+            .decide_approval(
+                &approval.id,
+                true,
+                "human",
+                None,
+                Some(narrower.clone()),
+                "checkout",
+                Some(now_ms() + 3_600_000),
+            )
+            .unwrap();
+        let grant_id = decided.grant_id.clone().expect("grant persisted");
+        let auth = CheckoutAuthorization {
+            scope: narrower,
+            approval_id: approval.id.clone(),
+            grant_id: decided.grant_id.clone(),
+        };
+        assert!(checkout_authorization_valid(
+            &store,
+            &auth,
+            &in_scope,
+            now_ms(),
+        ));
+        assert!(
+            !checkout_authorization_valid(&store, &auth, &out_of_scope, now_ms()),
+            "narrower decided scope does not cover the root"
+        );
+        store.revoke_grant(&grant_id).unwrap();
+        assert!(
+            !checkout_authorization_valid(&store, &auth, &in_scope, now_ms()),
+            "revoking the narrower-than-root grant must card again"
         );
     }
 }

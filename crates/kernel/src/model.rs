@@ -558,6 +558,14 @@ pub struct ApprovalRow {
     pub expires_at_ms: Option<i64>,
     pub created_at_ms: i64,
     pub decided_at_ms: Option<i64>,
+    /// Grant minted *or reused* by this decision (rereview3
+    /// verdict 2): the exact live authority a grant decision
+    /// created, persisted in the decision transaction. `None`
+    /// means the decision minted/reused no grant (approve-once
+    /// or deny) — never inferred from an empty approval-linked
+    /// grant set, which reuse made indistinguishable from once.
+    #[serde(default)]
+    pub grant_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -645,8 +653,8 @@ pub struct ProcessRow {
 /// Durable human waive of a failed required process (verdict
 /// 8): recorded as a `process.required_waived` event, never by
 /// the agent. A waived process no longer blocks `succeeded_*`;
-/// a later required process exiting 0 supersedes without a
-/// waive. Replay of the same waive returns the original record
+/// a later required rerun of the same argv/shell/cwd exiting
+/// 0 supersedes without a waive. Replay of the same waive returns the original record
 /// with `replayed: true` and appends no second event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequiredProcessWaive {

@@ -97,8 +97,11 @@ silent behavior:
    supersede by rerun.** a required process that exited
    nonzero / was killed / failed / is `interrupted_unknown`
    blocks `succeeded_*` task-wide until either a later
-   required process exits 0 (supersede, spawn order) or a
-   human waives that specific process
+   required process rerunning the same work (identical
+   stored argv/shell/command/cwd; exact match, no
+   shell-string normalization) exits 0 (supersede, spawn
+   order — a different command exiting 0 supersedes
+   nothing) or a human waives that specific process
    (`POST /api/tasks/{id}/processes/{pid}/waive`,
    `harness task waive-process <task> <process> [--reason …]`;
    recorded `process.required_waived` event with actor +

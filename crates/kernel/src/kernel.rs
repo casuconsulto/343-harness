@@ -403,18 +403,33 @@ impl Kernel {
         KernelBuilder::new(router)
     }
 
-    /// Owner store clone (verdict 3): mutations refuse from
-    /// shutdown/Drop start (shared closed flag), so a clone
-    /// taken earlier can never write into a successor
-    /// kernel's DB or re-acquire the flock. Prefer the Kernel
-    /// command surface for mutations; readers and child
-    /// agents use `read_only_store()`.
+    /// Owner store clone (verdict 3): full mutation authority
+    /// while the generation is open; mutations refuse from
+    /// shutdown/Drop start (shared closed flag, rechecked
+    /// under the conn lock), so a clone taken earlier can
+    /// never write into a successor kernel's DB or re-acquire
+    /// the flock. This is the daemon owner's surface — the
+    /// http layer reads through it and mutations go through
+    /// the Kernel command surface. Child agents and any
+    /// in-process consumer that only reads must use
+    /// `read_only_store()`; never hand a child this clone.
     pub fn store(&self) -> KernelStore {
         self.inner.store.external_clone()
     }
 
+    /// Explicit-name alias for `store()` for call sites that
+    /// intend mutation authority: same owner clone, same
+    /// closed/sealed gate. Prefer this name in new code so
+    /// the authority is visible at the call site; readers and
+    /// children use `read_only_store()`.
+    pub fn owner_store(&self) -> KernelStore {
+        self.store()
+    }
+
     /// Explicit read-only store view (children-safe api):
-    /// reads/redaction only, clones stay read-only.
+    /// reads/redaction only, clones stay read-only and cannot
+    /// upgrade or close the generation. This is the only
+    /// store surface child agents get.
     pub fn read_only_store(&self) -> KernelStore {
         self.inner.store.read_only_view()
     }
