@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>343-harness — chat</title>
+<meta name="description" content="base conversational interface for 343-harness; the only shipped component, patchable like any generated view">
+<!-- bundle entry: served at /views/chat/bundle. assets resolve under
+     /views/... so the same files work from the registry, a patch
+     fetch, and (inlined by the shell) a static export. system fonts
+     only; no external requests of any kind (§6.5). -->
+<link rel="stylesheet" href="/views/chat/chat.css">
+<!-- generation-format structure for this bundle: the patchable
+     registry shape. a structure patch replaces this block (or sends
+     component lines) and the chat re-renders in place (§6.1). -->
+<script type="text/x-harness-lines" id="harness-structure">
+view chat title="base conversational interface" capabilities=read,command,approve
+surface thread component=chat-thread title="conversation" bind=messages
+surface providers component=provider-strip title="providers" bind=runs
+input compose component=message-box title="compose" bind=runs
+layout main=thread rail=providers
+</script>
+</head>
+<body>
+<div class="banner readonly" id="readonly-banner" role="alert"></div>
+<div class="banner preview" id="preview-banner" role="alert">
+  ◐ preview — approval controls inert, commands disabled; decide in the live view
+</div>
+<div class="banner static" id="static-banner" role="alert"></div>
+<div class="banner demo" id="demo-banner" role="alert">
+  ◐ demo data — labeled sample snapshot, commands logged locally, never sent
+</div>
+
+<header class="chat-bar">
+  <h1 id="chat-title">chat</h1>
+  <span class="muted" id="chat-seq">waiting for shell…</span>
+  <span class="spacer"></span>
+  <label>add surface
+    <select id="add-surface" aria-label="add a vocabulary surface inline">
+      <option value="">choose component…</option>
+    </select>
+  </label>
+</header>
+
+<main class="layout">
+  <section class="thread" id="thread" aria-label="conversation thread"></section>
+  <aside class="rail" id="rail" aria-label="pinned surfaces"></aside>
+</main>
+
+<footer class="input-layer" id="input-layer" aria-label="input layer"></footer>
+
+<script src="/views/shared/fold.js"></script>
+<script src="/views/shared/vocabulary.js"></script>
+<script src="/views/chat/chat.js"></script>
+</body>
+</html>

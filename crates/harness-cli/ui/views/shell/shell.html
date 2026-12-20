@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>343-harness — views</title>
+<meta name="description" content="authenticated shell for 343-harness registry views; base conversational interface, everything else generated">
+<!-- system fonts only; no external requests of any kind (§6.5) -->
+<link rel="stylesheet" href="/views/shell/shell.css">
+</head>
+<body>
+<header class="shell-bar">
+  <h1>343-harness views</h1>
+  <label>view
+    <select id="view-select" aria-label="registry view"></select>
+  </label>
+  <span class="status" id="conn-status" role="status">
+    <span class="icon" aria-hidden="true">○</span><span id="conn-label">starting</span>
+  </span>
+  <span class="seq" id="seq-label">seq —</span>
+  <span class="spacer"></span>
+  <button id="preview-btn" type="button" aria-pressed="false">preview frame</button>
+  <button id="export-btn" type="button">static export</button>
+  <button id="reload-btn" type="button">reload view</button>
+  <button id="token-btn" type="button">operator token</button>
+</header>
+
+<div class="banner replay" id="replay-banner" role="alert"></div>
+<div class="banner frozen" id="frozen-banner" role="alert">
+  <span aria-hidden="true">■</span> view frame frozen — no heartbeat.
+  fold continues in the shell; reload re-renders current state, not stale.
+  <button id="frozen-reload-btn" type="button">reload to pin</button>
+</div>
+<div class="banner demo" id="demo-banner" role="alert">
+  <span aria-hidden="true">◐</span> demo data — labeled sample snapshot,
+  no daemon, commands are logged locally and never sent.
+</div>
+
+<main class="frames">
+  <div class="frame-wrap live" id="live-wrap">
+    <div class="frame-label" id="live-label">● live view</div>
+    <!-- sandbox="allow-scripts" only: opaque origin, no same-origin,
+         no storage, no top navigation (§6.5). src is set by shell.js
+         to /views/{view_id}/bundle -->
+    <iframe class="view-frame" id="live-frame" title="live registry view"
+      sandbox="allow-scripts"></iframe>
+  </div>
+  <div class="frame-wrap preview" id="preview-wrap" hidden>
+    <div class="frame-label" id="preview-label">
+      ◐ preview — approval controls inert, commands disabled (§6.2)
+    </div>
+    <iframe class="view-frame" id="preview-frame" title="preview registry view"
+      sandbox="allow-scripts"></iframe>
+  </div>
+</main>
+
+<section class="notices" id="notices" aria-live="polite" aria-label="shell notices"></section>
+
+<dialog class="token-dialog" id="token-dialog" aria-labelledby="token-title">
+  <h2 id="token-title">operator token</h2>
+  <p class="muted">held in shell memory only — never in the frame, the
+  bundle, a url, or storage. it mints a short-lived view session
+  (§5.3); the frame never sees either token. loopback deployments
+  may need no token at all.</p>
+  <label>token
+    <input id="token-input" type="password" autocomplete="off"
+      autocapitalize="none" spellcheck="false">
+  </label>
+  <div class="dialog-row">
+    <button id="token-save" type="button">use token</button>
+    <button id="token-clear" type="button">clear token</button>
+    <button id="token-cancel" type="button">cancel</button>
+  </div>
+</dialog>
+
+<script src="/views/shared/fold.js"></script>
+<script src="/views/shared/vocabulary.js"></script>
+<script src="/views/shell/shell.js"></script>
+</body>
+</html>

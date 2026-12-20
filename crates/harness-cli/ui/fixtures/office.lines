@@ -1,0 +1,13 @@
+# office — GENERATED PROOF INSTANCE, not a shipped view (spec §9.2).
+# emitted when oz describes "cubicles: 2d overhead office for the
+# tree". presence is derived (§8): worker at desk = run executing,
+# raised hand = pending approval row, empty cubicle = no live run,
+# terminal run = nameplate with outcome. no fake walking; movement
+# only on spawn/message/handoff events. camera is view state (§7).
+view office title="2d overhead office" capabilities=read,command,approve
+surface floor component=office-floor title="office floor" bind=trees
+surface budget component=budget-meter title="budget burn per tree" bind=trees
+surface providers component=provider-strip title="providers" bind=runs
+surface queue component=approval-queue title="raised hands" bind=approvals
+input compose component=message-box title="message" bind=runs
+layout main=floor rail=budget,providers,queue
