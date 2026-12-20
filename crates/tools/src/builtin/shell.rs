@@ -132,7 +132,15 @@ impl Tool for RunShellTool {
             .get("timeout_secs")
             .and_then(|v| v.as_u64())
             .unwrap_or(60);
-        info!("Executing shell command in {:?}: {}", cwd_path, command_str);
+        // Never log the command verbatim: args can carry
+        // secrets. Program word + cwd + length only.
+        let program = command_str.split_whitespace().next().unwrap_or("");
+        info!(
+            "Executing shell command in {:?}: {} ({} chars, args not logged)",
+            cwd_path,
+            program,
+            command_str.len()
+        );
         let mut command = Command::new(&shell_bin);
         command
             .args(&shell_args)

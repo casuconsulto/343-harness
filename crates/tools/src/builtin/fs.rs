@@ -1,4 +1,7 @@
 use crate::definition::{Tool, ToolExecutionResult};
+use crate::path_safety::{
+    canonical_workspace, is_secret_like_path, resolve_tool_path, resolved_path_is_secret_like,
+};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::fs;
@@ -248,14 +251,45 @@ impl Tool for ListDirTool {
         if !resolved.is_dir() {
             return ToolExecutionResult::error(format!("Directory does not exist: {:?}", resolved));
         }
+        // A secret-like root (`.docker`, a symlink into `.ssh`, …)
+        // lists nothing: even secret filenames stay hidden
+        // (re-review H3 list_dir note).
+        let canonical = resolve_tool_path(workspace_root, path_str);
+        if resolved_path_is_secret_like(workspace_root, path_str, &canonical) {
+            return ToolExecutionResult::success("(secret-like paths are skipped)".to_string());
+        }
 
+        let ws_canonical = canonical_workspace(workspace_root);
         let mut entries = Vec::new();
         for entry in WalkDir::new(&resolved)
             .max_depth(max_depth)
             .into_iter()
             .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
                 let name = e.file_name().to_string_lossy();
-                name != ".git" && name != "target" && name != "node_modules"
+                if name.eq_ignore_ascii_case(".git") || name == "target" || name == "node_modules" {
+                    return false;
+                }
+                // Filter secret-like entries by workspace-relative
+                // and full path, not listed-dir-relative, so a
+                // listing rooted above a secret dir cannot reveal
+                // its contents' names.
+                if is_secret_like_path(&e.path().to_string_lossy()) {
+                    return false;
+                }
+                if let Ok(rel) = e.path().strip_prefix(workspace_root) {
+                    if is_secret_like_path(&rel.to_string_lossy()) {
+                        return false;
+                    }
+                }
+                if let Ok(rel) = e.path().strip_prefix(&ws_canonical) {
+                    if is_secret_like_path(&rel.to_string_lossy()) {
+                        return false;
+                    }
+                }
+                true
             })
             .flatten()
         {
@@ -278,5 +312,59 @@ fn resolve_path(root: &Path, p: &str) -> PathBuf {
         raw.to_path_buf()
     } else {
         root.join(raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_workspace(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fs-test-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn list_dir_hides_secret_entries_and_roots() {
+        let ws = temp_workspace("list-secrets");
+        std::fs::write(ws.join("visible.txt"), "x").unwrap();
+        std::fs::write(ws.join(".env"), "x").unwrap();
+        std::fs::write(ws.join("prod.pem"), "x").unwrap();
+        std::fs::create_dir_all(ws.join(".docker")).unwrap();
+        std::fs::write(ws.join(".docker/config.json"), "x").unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/main.rs"), "x").unwrap();
+
+        let result = ListDirTool
+            .execute(json!({"path": ".", "max_depth": 3}), &ws)
+            .await;
+        assert!(result.output.contains("visible.txt"), "{}", result.output);
+        assert!(result.output.contains("main.rs"), "{}", result.output);
+        for hidden in [".env", "prod.pem", ".docker", "config.json"] {
+            assert!(
+                !result.output.contains(hidden),
+                "{hidden} leaked: {}",
+                result.output
+            );
+        }
+
+        // Rooted at the secret dir itself: nothing listed.
+        let result = ListDirTool.execute(json!({"path": ".docker"}), &ws).await;
+        assert!(!result.output.contains("config.json"), "{}", result.output);
+        assert!(result.output.contains("skipped"), "{}", result.output);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_dir_symlink_into_secret_dir_lists_nothing() {
+        let ws = temp_workspace("list-symlink");
+        std::fs::create_dir_all(ws.join(".ssh")).unwrap();
+        std::fs::write(ws.join(".ssh/id_ed25519"), "x").unwrap();
+        std::os::unix::fs::symlink(ws.join(".ssh"), ws.join("innocent")).unwrap();
+        let result = ListDirTool.execute(json!({"path": "innocent"}), &ws).await;
+        assert!(!result.output.contains("id_ed25519"), "{}", result.output);
     }
 }

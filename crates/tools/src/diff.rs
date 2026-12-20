@@ -1,5 +1,5 @@
 use crate::path_safety::{
-    is_secret_like_path, path_inside, protected_write_reason, resolve_tool_path,
+    path_inside, protected_write_reason, resolve_tool_path, resolved_path_is_secret_like,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -82,8 +82,7 @@ pub fn generate_unified_diff(
 pub fn preview_tool_diff(tool_name: &str, args: &Value, workspace_root: &Path) -> Option<String> {
     let path_str = args.get("path").and_then(|v| v.as_str())?;
     let resolved = resolve_tool_path(workspace_root, path_str);
-    if is_secret_like_path(path_str)
-        || is_secret_like_path(&resolved.to_string_lossy())
+    if resolved_path_is_secret_like(workspace_root, path_str, &resolved)
         || protected_write_reason(workspace_root, &resolved).is_some()
         || !path_inside(workspace_root, &resolved)
     {

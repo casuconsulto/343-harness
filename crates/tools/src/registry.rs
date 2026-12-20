@@ -13,11 +13,11 @@ use crate::mcp::{
     discover_mcp_servers, McpProcessClient, McpServerDescriptor, McpServerSource, McpSpawnOptions,
     McpToolWrapper, TrustedMcpServer,
 };
-use crate::path_safety::is_reserved_tool_name;
+use crate::path_safety::{is_reserved_tool_name, path_inside, resolve_tool_path};
 use router::adapters::ToolDefinition;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn};
 
@@ -78,8 +78,9 @@ impl ToolRegistry {
 
     /// Register an external tool. Rejects (returns false) any name
     /// that collides with a builtin, a kernel-reserved name
-    /// (`run_process`, `process_control`), or an existing tool —
-    /// a registration must never shadow a trusted tool (B2).
+    /// (`run_process`, `process_control`, `propose_verification`),
+    /// or an existing tool — a registration must never shadow a
+    /// trusted tool (B2).
     pub fn register_tool(&mut self, tool: Arc<dyn Tool>) -> bool {
         self.try_register_tool(tool, ToolOrigin::External).is_ok()
     }
@@ -181,8 +182,14 @@ impl ToolRegistry {
             env: approval.env.clone(),
             request_timeout: approval.request_timeout,
         };
+        // Never spawn with cwd = the (untrusted) workspace: a
+        // relative command, `python -m`, or `npx` would resolve
+        // against repo-controlled files, which no approval bound
+        // (re-review B1). Global-config servers run from their
+        // config dir; everything else from a neutral dir.
+        let spawn_cwd = mcp_spawn_cwd(descriptor, workspace_root);
         let client =
-            match McpProcessClient::spawn_with_options(&descriptor.config, workspace_root, options)
+            match McpProcessClient::spawn_with_options(&descriptor.config, &spawn_cwd, options)
                 .await
             {
                 Ok(client) => Arc::new(client),
@@ -383,5 +390,112 @@ impl ToolRegistry {
         }
 
         tool.execute(args, workspace_root).await
+    }
+}
+
+/// Working directory for an MCP server spawn. Never inside the
+/// workspace (re-review B1): cwd is an implicit code-loading path
+/// for relative commands, `python -m`, and `npx`, and the
+/// workspace is repo-controlled. A global-config server runs
+/// from its own config directory (the user's, outside the
+/// workspace); any other server runs from the home directory, or
+/// the system temp dir when home is inside the workspace.
+fn mcp_spawn_cwd(descriptor: &McpServerDescriptor, workspace_root: &Path) -> PathBuf {
+    let outside_workspace = |candidate: &Path| -> bool {
+        candidate.is_dir()
+            && !path_inside(
+                workspace_root,
+                &resolve_tool_path(workspace_root, &candidate.to_string_lossy()),
+            )
+    };
+    if descriptor.source == McpServerSource::GlobalUserConfig {
+        if let Some(config_dir) = descriptor.config_path.parent() {
+            if outside_workspace(config_dir) {
+                return config_dir.to_path_buf();
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        if outside_workspace(&home) {
+            return home;
+        }
+    }
+    std::env::temp_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::McpServerConfig;
+    use std::collections::HashMap;
+
+    fn descriptor(source: McpServerSource, config_path: PathBuf) -> McpServerDescriptor {
+        McpServerDescriptor {
+            name: "srv".to_string(),
+            config: McpServerConfig {
+                command: "python3".to_string(),
+                args: vec![],
+                env: HashMap::new(),
+            },
+            source,
+            config_path,
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("registry-cwd-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn mcp_spawn_cwd_is_never_the_workspace() {
+        let base = temp_dir("base");
+        let ws = base.join("workspace");
+        let config_dir = base.join("global-config");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        // Global config: runs from its config dir, not the
+        // workspace (legacy auto-trust path, re-review B1).
+        let global = descriptor(
+            McpServerSource::GlobalUserConfig,
+            config_dir.join("mcp_config.json"),
+        );
+        let cwd = mcp_spawn_cwd(&global, &ws);
+        assert_eq!(cwd, config_dir);
+        assert!(!path_inside(
+            &ws,
+            &resolve_tool_path(&ws, &cwd.to_string_lossy())
+        ));
+
+        // Workspace config (explicitly trusted): still not the
+        // workspace or its .agents dir.
+        let agents = ws.join(".agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let workspace_cfg = descriptor(
+            McpServerSource::WorkspaceConfig,
+            agents.join("mcp_config.json"),
+        );
+        let cwd = mcp_spawn_cwd(&workspace_cfg, &ws);
+        assert_ne!(cwd, ws);
+        assert!(
+            !path_inside(&ws, &resolve_tool_path(&ws, &cwd.to_string_lossy())),
+            "spawn cwd {cwd:?} inside workspace {ws:?}"
+        );
+
+        // Global config dir that happens to sit inside the
+        // workspace does not get used either.
+        let inside = descriptor(
+            McpServerSource::GlobalUserConfig,
+            agents.join("mcp_config.json"),
+        );
+        let cwd = mcp_spawn_cwd(&inside, &ws);
+        assert!(
+            !path_inside(&ws, &resolve_tool_path(&ws, &cwd.to_string_lossy())),
+            "spawn cwd {cwd:?} inside workspace {ws:?}"
+        );
     }
 }

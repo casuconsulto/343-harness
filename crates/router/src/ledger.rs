@@ -25,31 +25,46 @@ use tracing::{debug, info};
 /// keys canonicalise, so `~x -> y` and `x -> y` do not split into two entries
 /// and a `~x` requested / `x` served pair is not counted as a substitution.
 
-/// Pattern layer for error redaction (M3), regex-free: bearer
-/// tokens, well-known key shapes, and secret-like assignments.
-/// Best-effort by design; known-secret verbatim replacement in
-/// `redact_error_text` is the primary layer.
+/// Pattern layer for error redaction (M3), regex-free: bearer /
+/// basic authorization, URL userinfo, well-known key shapes, and
+/// secret-like assignments (including quoted JSON keys like
+/// `{"api_key":"…"}`). Best-effort by design; known-secret
+/// verbatim replacement in `redact_error_text` is the primary
+/// layer.
 pub fn redact_secret_patterns(text: &str) -> String {
-    let mut out = text.to_string();
-    // key=value / key: value assignments with secret-like names.
+    let mut out = redact_url_userinfo(text);
+    out = redact_authorization(&out);
+    // key=value / key: value / "key":"value" assignments with
+    // secret-like names (camelCase forms match the lowercased
+    // text: apiKey -> apikey, accessToken -> accesstoken).
     for name in [
         "api_key",
         "api-key",
         "apikey",
         "access_token",
+        "accesstoken",
         "auth_token",
+        "authtoken",
+        "refresh_token",
+        "refreshtoken",
         "client_secret",
+        "clientsecret",
         "password",
         "passwd",
         "private_key",
+        "privatekey",
         "secret",
         "token",
+        // Bare query params: ?key=… / &key=… / ?auth=…
+        "?key",
+        "&key",
+        "?auth",
+        "&auth",
     ] {
         out = redact_assignment(&out, name);
     }
-    // Bearer <token>
-    out = redact_after_prefix(&out, "bearer ", 8);
-    out = redact_after_prefix(&out, "Bearer ", 8);
+    // Bearer <token> outside an Authorization header.
+    out = redact_after_prefix_ci(&out, "bearer ", 8);
     // Well-known key shapes: prefix + long token run.
     for prefix in [
         "sk-ant-",
@@ -73,61 +88,218 @@ pub fn redact_secret_patterns(text: &str) -> String {
 }
 
 fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/' | '=')
+    // '%' so percent-encoded values redact whole, not just the
+    // prefix before the first escape.
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/' | '=' | '%')
 }
 
-fn redact_assignment(text: &str, name: &str) -> String {
+/// Lowercased copy for case-insensitive search, or None when
+/// lowercasing changes byte lengths (rare unicode) and index
+/// math would misalign.
+fn aligned_lower(text: &str) -> Option<String> {
     let lower = text.to_lowercase();
-    if lower.len() != text.len() {
-        // Lowercasing changed byte lengths (rare unicode); index
-        // math below assumes alignment, so skip this layer rather
-        // than risk slicing mid-char. Known-secret and prefix
-        // layers still ran.
-        return text.to_string();
+    if lower.len() == text.len() {
+        Some(lower)
+    } else {
+        None
     }
+}
+
+/// `https://user:pass@host/…` — redact the password (or a long
+/// bare userinfo, the token-in-url shape). The authority ends at
+/// the first `/ ? #`, so an `@` in the path/query is untouched.
+fn redact_url_userinfo(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    let mut rest_lower = lower.as_str();
-    while let Some(idx) = rest_lower.find(name) {
-        let after_name = idx + name.len();
-        let tail = &rest[after_name..];
-        let trimmed = tail.trim_start();
-        let sep_len = tail.len() - trimmed.len();
-        if trimmed.starts_with('=') || trimmed.starts_with(':') {
-            let value_start = after_name + sep_len + 1;
-            let value_tail = &rest[value_start..];
-            let value_trimmed = value_tail.trim_start();
-            let value_ws = value_tail.len() - value_trimmed.len();
-            let value_len = value_trimmed
-                .trim_start_matches(['"', '\''])
-                .chars()
-                .take_while(|c| is_token_char(*c))
-                .map(|c| c.len_utf8())
-                .sum::<usize>();
-            if value_len >= 4 {
-                out.push_str(&rest[..value_start + value_ws]);
-                out.push_str("[redacted]");
-                let consumed = value_start
-                    + value_ws
-                    + (value_trimmed.len() - value_trimmed.trim_start_matches(['"', '\'']).len())
-                    + value_len;
-                rest = &rest[consumed..];
-                rest_lower = &rest_lower[consumed..];
-                continue;
+    while let Some(idx) = rest.find("://") {
+        let authority_start = idx + 3;
+        let authority_len = rest[authority_start..]
+            .find(|c: char| {
+                matches!(
+                    c,
+                    '/' | '?' | '#' | '"' | '\'' | '<' | '>' | ')' | ']' | '}'
+                ) || c.is_whitespace()
+            })
+            .unwrap_or(rest.len() - authority_start);
+        let authority = &rest[authority_start..authority_start + authority_len];
+        match authority.rfind('@') {
+            Some(at) if at > 0 => {
+                let userinfo = &authority[..at];
+                out.push_str(&rest[..authority_start]);
+                match userinfo.find(':') {
+                    Some(colon) if colon + 1 < userinfo.len() => {
+                        out.push_str(&userinfo[..=colon]);
+                        out.push_str("[redacted]");
+                    }
+                    Some(_) => out.push_str(userinfo),
+                    None if userinfo.len() >= 8 => out.push_str("[redacted]"),
+                    None => out.push_str(userinfo),
+                }
+                out.push_str(&authority[at..]);
+                rest = &rest[authority_start + authority_len..];
+            }
+            _ => {
+                out.push_str(&rest[..authority_start + authority_len]);
+                rest = &rest[authority_start + authority_len..];
             }
         }
-        out.push_str(&rest[..after_name]);
-        rest = &rest[after_name..];
-        rest_lower = &rest_lower[after_name..];
     }
     out.push_str(rest);
     out
 }
 
-fn redact_after_prefix(text: &str, prefix: &str, min_len: usize) -> String {
+/// `Authorization: Basic <base64>` / `Authorization: Bearer <t>` /
+/// `Authorization: <t>` — redact the credential, keep the scheme.
+/// Scoped to the header name so prose like "basic authentication
+/// is enabled" is untouched.
+fn redact_authorization(text: &str) -> String {
+    let Some(lower) = aligned_lower(text) else {
+        return text.to_string();
+    };
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(idx) = rest.find(prefix) {
+    let mut rest_lower = lower.as_str();
+    while let Some(idx) = rest_lower.find("authorization") {
+        let after_name = idx + "authorization".len();
+        let tail = &rest[after_name..];
+        // Optional closing quote (JSON key), whitespace, separator.
+        let mut pos = 0;
+        if tail.starts_with(['"', '\'']) {
+            pos += 1;
+        }
+        pos += tail[pos..].len() - tail[pos..].trim_start().len();
+        if !matches!(tail[pos..].chars().next(), Some(':' | '=')) {
+            out.push_str(&rest[..after_name]);
+            rest = &rest[after_name..];
+            rest_lower = &rest_lower[after_name..];
+            continue;
+        }
+        pos += 1;
+        pos += tail[pos..].len() - tail[pos..].trim_start().len();
+        let value_tail = &tail[pos..];
+        // Optional scheme word (Basic/Bearer/…) followed by the
+        // credential; without a scheme the first token is it.
+        let scheme_len = value_tail
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+        let after_scheme = &value_tail[scheme_len..];
+        let credential_offset = if scheme_len > 0
+            && after_scheme.starts_with([' ', '\t'])
+            && !after_scheme.trim_start().is_empty()
+        {
+            scheme_len + (after_scheme.len() - after_scheme.trim_start().len())
+        } else {
+            0
+        };
+        let credential = &value_tail[credential_offset..];
+        let (value_len, quote_len) = quoted_or_token_len(credential);
+        if value_len >= 4 {
+            let keep = after_name + pos + credential_offset + quote_len;
+            out.push_str(&rest[..keep]);
+            out.push_str("[redacted]");
+            let consumed = keep + value_len;
+            rest = &rest[consumed..];
+            rest_lower = &rest_lower[consumed..];
+        } else {
+            out.push_str(&rest[..after_name]);
+            rest = &rest[after_name..];
+            rest_lower = &rest_lower[after_name..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Length of a value at the start of `text`: a quoted string's
+/// inner length (plus the opening quote length), or a bare token
+/// run. Returns (value_len, opening_quote_len).
+fn quoted_or_token_len(text: &str) -> (usize, usize) {
+    if let Some(quote) = text.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        let inner = &text[quote.len_utf8()..];
+        let len = inner
+            .find(|c: char| c == quote || c == '\n')
+            .unwrap_or(inner.len());
+        (len, quote.len_utf8())
+    } else {
+        (
+            text.chars()
+                .take_while(|c| is_token_char(*c))
+                .map(|c| c.len_utf8())
+                .sum(),
+            0,
+        )
+    }
+}
+
+fn redact_assignment(text: &str, name: &str) -> String {
+    let Some(lower) = aligned_lower(text) else {
+        // Lowercasing changed byte lengths (rare unicode); index
+        // math below assumes alignment, so skip this layer rather
+        // than risk slicing mid-char. Known-secret and prefix
+        // layers still ran.
+        return text.to_string();
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut rest_lower = lower.as_str();
+    while let Some(idx) = rest_lower.find(name) {
+        let after_name = idx + name.len();
+        // `notatoken: x` is not a token assignment; a name glued
+        // to a preceding alphanumeric is a different word. Names
+        // starting with punctuation (?key) are exempt: the `?`
+        // itself is the boundary.
+        let glued = name
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
+            && rest[..idx]
+                .chars()
+                .next_back()
+                .map(|c| c.is_ascii_alphanumeric())
+                .unwrap_or(false);
+        let tail = &rest[after_name..];
+        // Optional closing quote of a JSON key: {"api_key":"…"}
+        let mut pos = 0;
+        if tail.starts_with(['"', '\'']) {
+            pos += 1;
+        }
+        pos += tail[pos..].len() - tail[pos..].trim_start().len();
+        let mut redacted = false;
+        if !glued && matches!(tail[pos..].chars().next(), Some('=' | ':')) {
+            pos += 1;
+            pos += tail[pos..].len() - tail[pos..].trim_start().len();
+            let (value_len, quote_len) = quoted_or_token_len(&tail[pos..]);
+            if value_len >= 4 {
+                let keep = after_name + pos + quote_len;
+                out.push_str(&rest[..keep]);
+                out.push_str("[redacted]");
+                let consumed = keep + value_len;
+                rest = &rest[consumed..];
+                rest_lower = &rest_lower[consumed..];
+                redacted = true;
+            }
+        }
+        if !redacted {
+            out.push_str(&rest[..after_name]);
+            rest = &rest[after_name..];
+            rest_lower = &rest_lower[after_name..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_after_prefix_ci(text: &str, prefix: &str, min_len: usize) -> String {
+    let Some(lower) = aligned_lower(text) else {
+        return text.to_string();
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut rest_lower = lower.as_str();
+    while let Some(idx) = rest_lower.find(prefix) {
         let value_start = idx + prefix.len();
         let value_len = rest[value_start..]
             .chars()
@@ -138,9 +310,11 @@ fn redact_after_prefix(text: &str, prefix: &str, min_len: usize) -> String {
             out.push_str(&rest[..value_start]);
             out.push_str("[redacted]");
             rest = &rest[value_start + value_len..];
+            rest_lower = &rest_lower[value_start + value_len..];
         } else {
             out.push_str(&rest[..value_start]);
             rest = &rest[value_start..];
+            rest_lower = &rest_lower[value_start..];
         }
     }
     out.push_str(rest);
@@ -798,7 +972,9 @@ impl Ledger {
     /// Redact + truncate error text for persistence, health
     /// snapshots, logs, and 502 bodies (M3): known secrets verbatim,
     /// then secret-shaped patterns, capped at 500 chars.
-    pub fn redact_error_text(&self, text: &str) -> String {
+    /// Non-truncating redaction for persisted text (session
+    /// saves): known secrets verbatim + pattern layer.
+    pub fn redact_text(&self, text: &str) -> String {
         let mut out = text.to_string();
         if let Ok(secrets) = self.known_secrets.lock() {
             for secret in secrets.iter() {
@@ -807,8 +983,11 @@ impl Ledger {
                 }
             }
         }
-        out = redact_secret_patterns(&out);
-        out.chars().take(500).collect()
+        redact_secret_patterns(&out)
+    }
+
+    pub fn redact_error_text(&self, text: &str) -> String {
+        self.redact_text(text).chars().take(500).collect()
     }
 
     fn redact_opt(&self, text: Option<String>) -> Option<String> {
@@ -2632,6 +2811,58 @@ mod tests {
         let redacted = ledger.redact_error_text(&long);
         assert!(!redacted.contains(known));
         assert!(redacted.chars().count() <= 500);
+    }
+
+    #[test]
+    fn redact_secret_patterns_json_basic_userinfo_query() {
+        // Re-review M3 gaps, dummy secrets only.
+        let dummy = "dummy-secret-value-123456";
+        for raw in [
+            format!(r#"{{"api_key":"{dummy}"}}"#),
+            format!(r#"{{"apiKey": "{dummy}"}}"#),
+            format!(r#"{{"accessToken":"{dummy}","other":"visible"}}"#),
+            format!(r#"{{"token":"{dummy}"}}"#),
+            format!(r#"{{"password":"{dummy}"}}"#),
+            format!("Authorization: Basic {dummy}"),
+            format!("authorization:basic {dummy}"),
+            format!(r#"{{"Authorization":"Basic {dummy}"}}"#),
+            format!("GET https://user:{dummy}@example.test/path failed"),
+            format!("https://{dummy}@example.test/repo.git"),
+            format!("https://example.test/v1?key={dummy}&page=2"),
+            format!("https://example.test/v1?page=2&key={dummy}"),
+            format!("https://example.test/v1?auth={dummy}"),
+        ] {
+            let out = redact_secret_patterns(&raw);
+            assert!(!out.contains(dummy), "{raw} -> {out}");
+            assert!(out.contains("[redacted]"), "{raw} -> {out}");
+        }
+        // Structure survives: keys, scheme, host, other params.
+        let out = redact_secret_patterns(&format!(
+            r#"{{"api_key":"{dummy}","model":"visible-model"}} Authorization: Basic {dummy} https://user:{dummy}@example.test/p?key={dummy}&page=2"#
+        ));
+        assert!(out.contains(r#""api_key":"[redacted]""#), "{out}");
+        assert!(out.contains("visible-model"), "{out}");
+        assert!(out.contains("Authorization: Basic [redacted]"), "{out}");
+        assert!(
+            out.contains("https://user:[redacted]@example.test/p"),
+            "{out}"
+        );
+        assert!(out.contains("page=2"), "{out}");
+    }
+
+    #[test]
+    fn redact_secret_patterns_benign_controls_stay() {
+        for raw in [
+            r#"{"name":"visible-value","model":"some-model"}"#,
+            "basic authentication is enabled for this endpoint",
+            "https://example.test/path?query=visible&page=2",
+            "https://example.test/users/someone@example.test",
+            "monkey=banana tokenizer: enabled secretary: visible",
+            "the token count is 12345 tokens",
+        ] {
+            let out = redact_secret_patterns(raw);
+            assert_eq!(out, raw, "benign text changed");
+        }
     }
 
     #[test]

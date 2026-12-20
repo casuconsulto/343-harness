@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
@@ -32,6 +32,51 @@ use tracing::{debug, warn};
 pub const MCP_ENV_ALLOWLIST: &[&str] = crate::path_safety::PROCESS_ENV_ALLOWLIST;
 
 pub const DEFAULT_MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Bounds for captured MCP stderr (re-review M3): a server must
+/// not be able to grow memory or smuggle raw secrets into logs /
+/// error text through its stderr stream.
+pub const MAX_MCP_STDERR_LINES: usize = 50;
+pub const MAX_MCP_STDERR_LINE_CHARS: usize = 500;
+const MAX_MCP_STDERR_READ_BYTES: usize = 8192;
+
+/// Redact secret-shaped patterns and bound length. Applied at
+/// capture time so the stored tail, debug log, and any error
+/// embedding the tail are all clean.
+fn sanitize_mcp_text(text: &str) -> String {
+    let redacted = router::ledger::redact_secret_patterns(text.trim_end());
+    redacted.chars().take(MAX_MCP_STDERR_LINE_CHARS).collect()
+}
+
+fn record_stderr_line(tail: &Arc<std::sync::Mutex<VecDeque<String>>>, raw: &[u8]) {
+    let line = sanitize_mcp_text(&String::from_utf8_lossy(raw));
+    if line.is_empty() {
+        return;
+    }
+    debug!("mcp stderr: {}", line);
+    if let Ok(mut guard) = tail.lock() {
+        if guard.len() >= MAX_MCP_STDERR_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(line);
+    }
+}
+
+/// PATH for a spawned server with cwd-relative entries removed:
+/// an empty entry, `.`, or a relative entry would let the
+/// workspace (or any cwd) shadow the approved command
+/// (re-review B1).
+fn sanitized_path_env(value: &str) -> String {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    value
+        .split(separator)
+        .filter(|entry| {
+            let entry = entry.trim();
+            !entry.is_empty() && entry != "." && Path::new(entry).is_absolute()
+        })
+        .collect::<Vec<_>>()
+        .join(&separator.to_string())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpConfig {
@@ -238,7 +283,14 @@ impl McpProcessClient {
             .kill_on_drop(true);
         for key in MCP_ENV_ALLOWLIST {
             if let Ok(value) = std::env::var(key) {
-                cmd.env(key, value);
+                if *key == "PATH" {
+                    let sanitized = sanitized_path_env(&value);
+                    if !sanitized.is_empty() {
+                        cmd.env(key, sanitized);
+                    }
+                } else {
+                    cmd.env(key, value);
+                }
             }
         }
         for (k, v) in &options.env {
@@ -266,15 +318,30 @@ impl McpProcessClient {
         if let Some(stderr) = stderr {
             let tail = stderr_tail.clone();
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    debug!("mcp stderr: {}", line);
-                    if let Ok(mut guard) = tail.lock() {
-                        if guard.len() >= 50 {
-                            guard.pop_front();
+                // Bounded chunk reads: a server spewing one endless
+                // line cannot grow memory, and each captured line
+                // is redacted + truncated before it is stored or
+                // logged (re-review M3).
+                let mut reader = BufReader::new(stderr);
+                let mut buf = [0u8; 4096];
+                let mut pending: Vec<u8> = Vec::new();
+                loop {
+                    match reader.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            for &byte in &buf[..n] {
+                                if byte == b'\n' {
+                                    record_stderr_line(&tail, &pending);
+                                    pending.clear();
+                                } else if pending.len() < MAX_MCP_STDERR_READ_BYTES {
+                                    pending.push(byte);
+                                }
+                            }
                         }
-                        guard.push_back(line.chars().take(500).collect());
                     }
+                }
+                if !pending.is_empty() {
+                    record_stderr_line(&tail, &pending);
                 }
             });
         }
@@ -300,9 +367,11 @@ impl McpProcessClient {
     }
 
     pub fn stderr_tail(&self) -> Vec<String> {
+        // Lines are sanitized at capture; redact again on the way
+        // out so no caller can observe raw stderr.
         self.stderr_tail
             .lock()
-            .map(|g| g.iter().cloned().collect())
+            .map(|g| g.iter().map(|line| sanitize_mcp_text(line)).collect())
             .unwrap_or_default()
     }
 
@@ -340,7 +409,10 @@ impl McpProcessClient {
                     ));
                 }
                 let resp: Value = serde_json::from_str(&resp_line).with_context(|| {
-                    format!("Failed to parse MCP JSON-RPC response: {}", resp_line)
+                    format!(
+                        "Failed to parse MCP JSON-RPC response: {}",
+                        sanitize_mcp_text(&resp_line)
+                    )
                 })?;
                 // Skip notifications / responses to other ids.
                 if resp.get("id").and_then(|v| v.as_u64()) != Some(id) {
@@ -484,6 +556,52 @@ impl Tool for McpToolWrapper {
         match self.client.call_tool(&self.original_name, args).await {
             Ok(output) => ToolExecutionResult::success(output),
             Err(e) => ToolExecutionResult::error(format!("MCP call failed: {}", e)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stderr_lines_are_bounded_and_redacted() {
+        let dummy = "dummy-secret-value-123456";
+        let line = sanitize_mcp_text(&format!("starting up api_key={dummy} ok"));
+        assert!(!line.contains(dummy), "{line}");
+        assert!(line.contains("[redacted]"), "{line}");
+
+        let long = "x".repeat(5000);
+        let line = sanitize_mcp_text(&long);
+        assert_eq!(line.chars().count(), MAX_MCP_STDERR_LINE_CHARS);
+
+        // Tail keeps only the bounded number of lines.
+        let tail: Arc<std::sync::Mutex<VecDeque<String>>> =
+            Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        for i in 0..(MAX_MCP_STDERR_LINES + 25) {
+            record_stderr_line(&tail, format!("line {i}").as_bytes());
+        }
+        let guard = tail.lock().unwrap();
+        assert_eq!(guard.len(), MAX_MCP_STDERR_LINES);
+        assert_eq!(
+            guard.back().unwrap(),
+            &format!("line {}", MAX_MCP_STDERR_LINES + 24)
+        );
+    }
+
+    #[test]
+    fn path_env_drops_cwd_relative_entries() {
+        if cfg!(windows) {
+            assert_eq!(
+                sanitized_path_env(r"C:\Windows;.;relative\bin;;C:\Tools"),
+                r"C:\Windows;C:\Tools"
+            );
+        } else {
+            assert_eq!(
+                sanitized_path_env("/usr/bin:.:relative/bin::/bin"),
+                "/usr/bin:/bin"
+            );
+            assert_eq!(sanitized_path_env(".:relative"), "");
         }
     }
 }

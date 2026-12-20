@@ -1,5 +1,7 @@
 use crate::definition::{Tool, ToolExecutionResult};
-use crate::path_safety::is_secret_like_path;
+use crate::path_safety::{
+    canonical_workspace, is_secret_like_path, resolve_tool_path, resolved_path_is_secret_like,
+};
 use async_trait::async_trait;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -41,7 +43,7 @@ impl Tool for GlobSearchTool {
         };
         let path_str = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         let start_dir = resolve_path(workspace_root, path_str);
-        if is_secret_like_path(path_str) {
+        if search_root_is_secret(workspace_root, path_str) {
             return ToolExecutionResult::success(
                 "No matching files found. (secret-like paths are skipped)",
             );
@@ -61,23 +63,7 @@ impl Tool for GlobSearchTool {
         let mut matches = Vec::new();
         for entry in WalkDir::new(&start_dir)
             .into_iter()
-            .filter_entry(|e| {
-                if e.depth() == 0 {
-                    return true;
-                }
-                // Never descend into or read secret-like paths, .git
-                // internals, build/vendor trees, or symlinks
-                // (slice-1 review H3).
-                if e.file_type().is_symlink() {
-                    return false;
-                }
-                let name = e.file_name().to_string_lossy();
-                if name == ".git" || name == "target" || name == "node_modules" {
-                    return false;
-                }
-                let rel = e.path().strip_prefix(&start_dir).unwrap_or(e.path());
-                !is_secret_like_path(&rel.to_string_lossy())
-            })
+            .filter_entry(|e| walk_entry_allowed(workspace_root, e))
             .flatten()
         {
             if entry.file_type().is_file() {
@@ -134,7 +120,7 @@ impl Tool for GrepSearchTool {
         };
         let path_str = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         let start_dir = resolve_path(workspace_root, path_str);
-        if is_secret_like_path(path_str) {
+        if search_root_is_secret(workspace_root, path_str) {
             return ToolExecutionResult::success(
                 "No matches found. (secret-like paths are skipped)",
             );
@@ -150,23 +136,7 @@ impl Tool for GrepSearchTool {
 
         for entry in WalkDir::new(&start_dir)
             .into_iter()
-            .filter_entry(|e| {
-                if e.depth() == 0 {
-                    return true;
-                }
-                // Never descend into or read secret-like paths, .git
-                // internals, build/vendor trees, or symlinks
-                // (slice-1 review H3).
-                if e.file_type().is_symlink() {
-                    return false;
-                }
-                let name = e.file_name().to_string_lossy();
-                if name == ".git" || name == "target" || name == "node_modules" {
-                    return false;
-                }
-                let rel = e.path().strip_prefix(&start_dir).unwrap_or(e.path());
-                !is_secret_like_path(&rel.to_string_lossy())
-            })
+            .filter_entry(|e| walk_entry_allowed(workspace_root, e))
             .flatten()
         {
             if entry.file_type().is_file() {
@@ -207,6 +177,56 @@ impl Tool for GrepSearchTool {
             ToolExecutionResult::success(matches.join("\n"))
         }
     }
+}
+
+/// True when a search root is secret-like under any spelling:
+/// the raw argument, its symlink-resolved canonical path (a
+/// symlinked dir into `.docker`/`.ssh`/…), or its
+/// workspace-relative form. Checking only the raw argument let
+/// `grep_search {path: ".docker"}` leak `.docker/config.json`
+/// (re-review verdict 1 / H3).
+fn search_root_is_secret(workspace_root: &Path, path_str: &str) -> bool {
+    let resolved = resolve_tool_path(workspace_root, path_str);
+    resolved_path_is_secret_like(workspace_root, path_str, &resolved)
+}
+
+/// True when a walked entry is secret-like, evaluated against its
+/// workspace-relative and full paths — never the search-root-
+/// relative path, which loses the root context that makes e.g.
+/// `.docker/config.json` secret (re-review verdict 1 / H3).
+fn entry_is_secret(workspace_root: &Path, entry_path: &Path) -> bool {
+    if is_secret_like_path(&entry_path.to_string_lossy()) {
+        return true;
+    }
+    if let Ok(rel) = entry_path.strip_prefix(workspace_root) {
+        if is_secret_like_path(&rel.to_string_lossy()) {
+            return true;
+        }
+    }
+    let ws = canonical_workspace(workspace_root);
+    if let Ok(rel) = entry_path.strip_prefix(&ws) {
+        if is_secret_like_path(&rel.to_string_lossy()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// WalkDir filter shared by glob/grep: never descend into or read
+/// secret-like paths, .git internals, build/vendor trees, or
+/// symlinks (slice-1 review H3).
+fn walk_entry_allowed(workspace_root: &Path, entry: &walkdir::DirEntry) -> bool {
+    if entry.depth() == 0 {
+        return true;
+    }
+    if entry.file_type().is_symlink() {
+        return false;
+    }
+    let name = entry.file_name().to_string_lossy();
+    if name.eq_ignore_ascii_case(".git") || name == "target" || name == "node_modules" {
+        return false;
+    }
+    !entry_is_secret(workspace_root, entry.path())
 }
 
 fn resolve_path(root: &Path, p: &str) -> PathBuf {
@@ -263,6 +283,95 @@ mod tests {
             .await;
         assert!(!result.output.contains("needle\n"), "{}", result.output);
         assert!(result.output.contains("skipped"), "{}", result.output);
+    }
+
+    #[tokio::test]
+    async fn grep_rooted_at_secret_dir_reads_nothing() {
+        // Re-review verdict 1 probe: path=".docker" must not
+        // return .docker/config.json contents. Same for the other
+        // secret dirs, nested spellings, and glob.
+        let ws = temp_workspace("grep-secret-root");
+        for dir in [".docker", ".kube", ".ssh", ".aws", ".gnupg"] {
+            std::fs::create_dir_all(ws.join(dir)).unwrap();
+            std::fs::write(ws.join(dir).join("config.json"), "needle secret\n").unwrap();
+            std::fs::write(ws.join(dir).join("config"), "needle secret\n").unwrap();
+            let result = GrepSearchTool
+                .execute(json!({"pattern": "needle", "path": dir}), &ws)
+                .await;
+            assert!(
+                !result.output.contains("needle secret"),
+                "{dir}: {}",
+                result.output
+            );
+            assert!(
+                result.output.contains("skipped"),
+                "{dir}: {}",
+                result.output
+            );
+            let result = GlobSearchTool
+                .execute(json!({"pattern": "*", "path": dir}), &ws)
+                .await;
+            assert!(
+                !result.output.contains("config"),
+                "glob {dir}: {}",
+                result.output
+            );
+        }
+        // Nested secret dir as root, and via `..` spelling.
+        std::fs::create_dir_all(ws.join("sub/.docker")).unwrap();
+        std::fs::write(ws.join("sub/.docker/config.json"), "needle nested\n").unwrap();
+        for root in ["sub/.docker", "sub/../.docker", "./.docker"] {
+            let result = GrepSearchTool
+                .execute(json!({"pattern": "needle", "path": root}), &ws)
+                .await;
+            assert!(
+                !result.output.contains("needle"),
+                "{root}: {}",
+                result.output
+            );
+        }
+        // Benign subdir root still searches.
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/main.txt"), "needle visible\n").unwrap();
+        let result = GrepSearchTool
+            .execute(json!({"pattern": "needle", "path": "src"}), &ws)
+            .await;
+        assert!(
+            result.output.contains("needle visible"),
+            "{}",
+            result.output
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_rooted_at_symlink_into_secret_dir_reads_nothing() {
+        let ws = temp_workspace("grep-symlink-root");
+        std::fs::create_dir_all(ws.join(".docker")).unwrap();
+        std::fs::write(ws.join(".docker/config.json"), "needle secret\n").unwrap();
+        std::os::unix::fs::symlink(ws.join(".docker"), ws.join("innocent")).unwrap();
+        let result = GrepSearchTool
+            .execute(json!({"pattern": "needle", "path": "innocent"}), &ws)
+            .await;
+        assert!(
+            !result.output.contains("needle secret"),
+            "{}",
+            result.output
+        );
+        let result = GlobSearchTool
+            .execute(json!({"pattern": "*", "path": "innocent"}), &ws)
+            .await;
+        assert!(!result.output.contains("config"), "{}", result.output);
+        // Whole-workspace search must not descend the symlink
+        // either.
+        let result = GrepSearchTool
+            .execute(json!({"pattern": "needle", "path": "."}), &ws)
+            .await;
+        assert!(
+            !result.output.contains("needle secret"),
+            "{}",
+            result.output
+        );
     }
 
     #[tokio::test]

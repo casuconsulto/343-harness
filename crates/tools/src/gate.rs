@@ -6,14 +6,15 @@
 
 use crate::path_safety::{
     builtin_risk, command_references_secret_or_protected, destructive_command, external_command,
-    is_secret_like_path, path_inside, protected_write_reason, resolve_tool_path,
+    path_inside, protected_write_reason, resolve_tool_path, resolved_path_is_secret_like,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PermissionPolicy {
@@ -66,16 +67,20 @@ impl GateEvaluation {
     }
 }
 
+/// Legacy approve-always lifetime: this tool class, this
+/// session/process, 24h max — never persisted, never wider.
+pub const ALWAYS_ALLOW_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
 pub struct PermissionGate {
     policy: PermissionPolicy,
-    always_allowed_classes: Mutex<HashSet<String>>,
+    always_allowed_classes: Mutex<HashMap<String, Instant>>,
 }
 
 impl PermissionGate {
     pub fn new(policy: PermissionPolicy) -> Self {
         Self {
             policy,
-            always_allowed_classes: Mutex::new(HashSet::new()),
+            always_allowed_classes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -103,7 +108,10 @@ impl PermissionGate {
         let evaluation = self.evaluate_detailed(tool_name, args, workspace_root, None, true);
         match evaluation.always_allow_class {
             Some(class) => {
-                self.always_allowed_classes.lock().unwrap().insert(class);
+                self.always_allowed_classes
+                    .lock()
+                    .unwrap()
+                    .insert(class, Instant::now() + ALWAYS_ALLOW_TTL);
                 true
             }
             None => false,
@@ -114,11 +122,19 @@ impl PermissionGate {
         self.always_allowed_classes
             .lock()
             .unwrap()
-            .insert(class.to_string());
+            .insert(class.to_string(), Instant::now() + ALWAYS_ALLOW_TTL);
     }
 
     fn class_allowed(&self, class: &str) -> bool {
-        self.always_allowed_classes.lock().unwrap().contains(class)
+        let mut classes = self.always_allowed_classes.lock().unwrap();
+        match classes.get(class) {
+            Some(expires) if *expires > Instant::now() => true,
+            Some(_) => {
+                classes.remove(class);
+                false
+            }
+            None => false,
+        }
     }
 
     /// Non-blocking approval evaluation for event-driven frontends
@@ -202,7 +218,7 @@ impl PermissionGate {
             "read_file" | "list_dir" | "glob_search" | "grep_search" => {
                 let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
                 let resolved = resolve_tool_path(workspace_root, raw);
-                if is_secret_like_path(raw) || is_secret_like_path(&resolved.to_string_lossy()) {
+                if resolved_path_is_secret_like(workspace_root, raw, &resolved) {
                     if deny {
                         return GateEvaluation::denied(format!(
                             "secret-like read blocked by policy: {}",
@@ -248,7 +264,7 @@ impl PermissionGate {
                         None,
                     );
                 }
-                if is_secret_like_path(raw) || is_secret_like_path(&resolved.to_string_lossy()) {
+                if resolved_path_is_secret_like(workspace_root, raw, &resolved) {
                     if deny {
                         return GateEvaluation::denied(format!(
                             "secret-like write blocked by policy: {}",
@@ -392,7 +408,7 @@ impl PermissionGate {
     fn prompt(&self, summary: &str, always_allow_class: Option<&str>) -> bool {
         if let Some(class) = always_allow_class {
             print!(
-                "\n[Permission] {}\nAllow? [y=yes / n=no / a=always for this tool class ({})]: ",
+                "\n[Permission] {}\nAllow? [y=yes / n=no / a=always for this tool class ({}) this session, 24h max]: ",
                 summary, class
             );
         } else {
@@ -597,5 +613,16 @@ mod tests {
             json!({"path": "link.txt", "content": "x"}),
             &ws
         ));
+    }
+    #[test]
+    fn approve_always_class_expires() {
+        let gate = PermissionGate::new(PermissionPolicy::Ask);
+        gate.set_always_allow_class("workspace_write");
+        assert!(gate.class_allowed("workspace_write"));
+        gate.always_allowed_classes.lock().unwrap().insert(
+            "workspace_write".to_string(),
+            Instant::now() - Duration::from_secs(1),
+        );
+        assert!(!gate.class_allowed("workspace_write"));
     }
 }

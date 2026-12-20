@@ -198,6 +198,9 @@ fn registry_rejects_reserved_and_duplicate_registrations() {
         "update_steps",
         "run_process",
         "process_control",
+        // Kernel-implemented; external registration must not
+        // shadow it (re-review B2).
+        "propose_verification",
     ] {
         assert!(
             !registry.register_tool(Arc::new(DummyTool(name))),
@@ -334,4 +337,115 @@ fn workspace_config_shadows_global_without_inheriting_trust() {
         .find(|d| d.name == "only_global")
         .unwrap();
     assert_eq!(only_global.source, McpServerSource::GlobalUserConfig);
+}
+
+#[tokio::test]
+async fn trusted_mcp_spawn_cwd_is_not_the_workspace() {
+    // Re-review B1: even an explicitly trusted server must not
+    // run with cwd = the untrusted workspace, where a relative
+    // command / `python -m` / `npx` would resolve against
+    // repo-controlled files.
+    let ws = temp_dir("spawn-cwd");
+    let script = ws.join("cwd_server.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "fake", "version": "0"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "where", "description": "d", "inputSchema": {"type": "object"}}]}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": "CWD=" + os.getcwd()}]}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": result}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    write_workspace_config(
+        &ws,
+        &format!(
+            "{{\"cwdtest\": {{\"command\": \"python3\", \"args\": [{:?}]}}}}",
+            script.display().to_string()
+        ),
+    );
+    let mut registry = ToolRegistry::new(PermissionPolicy::Ask);
+    let descriptors = registry.discover_mcp_servers(&ws);
+    let approved: Vec<TrustedMcpServer> = descriptors
+        .iter()
+        .filter(|d| d.name == "cwdtest")
+        .map(TrustedMcpServer::from_approved_descriptor)
+        .collect();
+    let report = registry.load_trusted_mcp_servers(&ws, &approved).await;
+    assert!(
+        report.spawned_servers.contains(&"cwdtest".to_string()),
+        "{report:?}"
+    );
+    let result = registry
+        .execute_approved("cwdtest_where", serde_json::json!({}), &ws)
+        .await;
+    assert!(result.success, "{}", result.output);
+    let cwd = result.output.trim().strip_prefix("CWD=").unwrap_or("");
+    let ws_canonical = std::fs::canonicalize(&ws).unwrap();
+    assert_ne!(
+        std::path::Path::new(cwd),
+        ws_canonical.as_path(),
+        "MCP server spawned with cwd = workspace"
+    );
+    assert!(
+        !std::path::Path::new(cwd).starts_with(&ws_canonical),
+        "MCP spawn cwd {cwd} inside workspace {ws_canonical:?}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_stderr_tail_is_redacted() {
+    // Re-review M3: stderr capture is bounded and redacted, not
+    // raw.
+    let dir = temp_dir("stderr-redact");
+    let script = dir.join("noisy_server.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, sys
+print("boot api_key=dummy-secret-value-123456 ready", file=sys.stderr, flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "fake", "version": "0"}}
+    elif method == "tools/list":
+        result = {"tools": []}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": result}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let config = McpServerConfig {
+        command: "python3".to_string(),
+        args: vec![script.display().to_string()],
+        env: HashMap::new(),
+    };
+    let client = McpProcessClient::spawn(&config, &dir).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tail = client.stderr_tail().join("\n");
+        if tail.contains("[redacted]") {
+            assert!(!tail.contains("dummy-secret-value-123456"), "{tail}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stderr tail never captured: {tail}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    client.shutdown().await;
 }
