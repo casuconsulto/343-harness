@@ -177,7 +177,11 @@ pub fn classify(
                     GrantScope {
                         tool_name: Some(tool_name.to_string()),
                         risk_class: Some("workspace_write".to_string()),
-                        path: Some(workspace_path_string(workspace)),
+                        // Actual target path, not the workspace
+                        // root: a narrower decided/grant path
+                        // bound must be checkable against the
+                        // file this call would write (seam 6).
+                        path: Some(resolved.display().to_string()),
                         capability: Some("existing_checkout_write".to_string()),
                         ..Default::default()
                     },
@@ -269,7 +273,7 @@ pub fn classify(
                     GrantScope {
                         tool_name: Some(tool_name.to_string()),
                         risk_class: Some("process".to_string()),
-                        path: Some(workspace_path_string(workspace)),
+                        path: Some(cwd.display().to_string()),
                         capability: Some("existing_checkout_write".to_string()),
                         ..Default::default()
                     },
@@ -311,12 +315,14 @@ pub fn classify(
     }
 }
 
-/// True when an active grant covers the requested scope. Matching
-/// fails closed per dimension (see `GrantScope::matches`).
+/// True when an enforceable grant covers the requested scope
+/// (seam 6): well-formed scope, expiry present and within the
+/// 30-day ceiling, not revoked/expired, and every dimension
+/// matches (see `GrantScope::matches`, incl. checkout shape).
 pub fn grant_covers(grants: &[GrantRow], requested: &GrantScope, at_ms: i64) -> bool {
     grants
         .iter()
-        .filter(|g| g.is_active(at_ms))
+        .filter(|g| g.is_enforceable(at_ms))
         .any(|g| g.scope.matches(requested))
 }
 
@@ -568,7 +574,7 @@ mod tests {
             },
             source: "approval".into(),
             approval_id: None,
-            expires_at_ms: None,
+            expires_at_ms: Some(24 * 60 * 60 * 1000),
             revoked_at_ms: None,
             created_at_ms: 0,
         };
@@ -587,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_and_capability_wildcard_grants_cover_nothing() {
+    fn checkout_grant_covers_benign_and_nothing_else() {
         let requested = GrantScope {
             tool_name: Some("write_file".into()),
             risk_class: Some("workspace_write".into()),
@@ -595,10 +601,38 @@ mod tests {
             capability: Some("existing_checkout_write".into()),
             ..Default::default()
         };
+        let row = |scope: GrantScope, expires_at_ms: Option<i64>, created_at_ms: i64| GrantRow {
+            id: "grant_x".into(),
+            task_id: None,
+            run_id: None,
+            scope,
+            source: "approval".into(),
+            approval_id: None,
+            expires_at_ms,
+            revoked_at_ms: None,
+            created_at_ms,
+        };
+        let checkout = GrantScope {
+            capability: Some("existing_checkout_write".into()),
+            path: Some("/repo".into()),
+            ..Default::default()
+        };
+        // Seam 5: checkout grant (task/run null, 24h) covers the
+        // benign write and a benign shell in the same checkout.
+        let grant = row(checkout.clone(), Some(24 * 60 * 60 * 1000), 0);
+        assert!(grant_covers(&[grant.clone()], &requested, 1000));
+        let shell = GrantScope {
+            tool_name: Some("run_shell".into()),
+            risk_class: Some("process".into()),
+            path: Some("/repo".into()),
+            capability: Some("existing_checkout_write".into()),
+            ..Default::default()
+        };
+        assert!(grant_covers(&[grant], &shell, 1000));
         for scope in [
             GrantScope::default(),
             GrantScope {
-                capability: Some("existing_checkout_write".into()),
+                capability: Some("secret_write".into()),
                 path: Some("/repo".into()),
                 ..Default::default()
             },
@@ -606,19 +640,64 @@ mod tests {
                 path: Some("".into()),
                 ..Default::default()
             },
+            GrantScope {
+                capability: Some("existing_checkout_write".into()),
+                path: Some("/".into()),
+                ..Default::default()
+            },
         ] {
-            let grant = GrantRow {
-                id: "grant_x".into(),
-                task_id: Some("task_1".into()),
-                run_id: None,
-                scope,
-                source: "approval".into(),
-                approval_id: None,
-                expires_at_ms: None,
-                revoked_at_ms: None,
-                created_at_ms: 0,
-            };
+            let grant = row(scope, Some(24 * 60 * 60 * 1000), 0);
             assert!(!grant_covers(&[grant], &requested, 1000));
+        }
+        // Seam 6 probes: no-expiry and 100-year grants cover
+        // nothing at the executor/policy layer either.
+        let no_expiry = row(checkout.clone(), None, 0);
+        assert!(!grant_covers(&[no_expiry], &requested, 1000));
+        let century = row(checkout.clone(), Some(100 * 365 * 24 * 60 * 60 * 1000), 0);
+        assert!(!grant_covers(&[century], &requested, 1000));
+        let expired = row(checkout, Some(500), 0);
+        assert!(!grant_covers(&[expired], &requested, 1000));
+    }
+
+    #[test]
+    fn existing_checkout_classification_names_actual_target() {
+        let ws = temp_workspace("existing-target");
+        let d = classify(
+            "write_file",
+            &serde_json::json!({"path": "sub/file.txt", "content": "x"}),
+            &ws,
+            WorkspaceMode::ExistingCheckout,
+            &knowledge_for("write_file"),
+        );
+        match d {
+            PolicyDecision::NeedsApproval { scope, .. } => {
+                assert_eq!(scope.capability.as_deref(), Some("existing_checkout_write"));
+                assert!(
+                    scope.path.as_deref().unwrap().ends_with("sub/file.txt"),
+                    "{scope:?}"
+                );
+                assert!(scope.is_well_formed());
+            }
+            other => panic!("{other:?}"),
+        }
+        // Destructive in a granted checkout still prompts with
+        // its own hash-bound scope (never checkout-covered).
+        let d = classify(
+            "run_shell",
+            &serde_json::json!({"command": "rm -rf build"}),
+            &ws,
+            WorkspaceMode::ExistingCheckout,
+            &knowledge_for("run_shell"),
+        );
+        match d {
+            PolicyDecision::NeedsApproval {
+                risk_class, scope, ..
+            } => {
+                assert_eq!(risk_class, "destructive");
+                assert!(scope.command_hash.is_some());
+                assert!(scope.capability.is_none());
+            }
+            other => panic!("{other:?}"),
         }
     }
 }

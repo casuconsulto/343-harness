@@ -51,37 +51,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tools::definition::{ToolContext, ToolExecutionResult};
 
-/// Effective config with validation the model lane should also
-/// enforce at parse time (review low): a zero concurrency cap
-/// would queue forever with health ok, and lease <= heartbeat
-/// expires live executors.
-fn effective_max_concurrent(inner: &KernelInner) -> usize {
-    inner.config.max_concurrent_runs.max(1)
-}
-
-fn effective_lease_secs(inner: &KernelInner) -> u64 {
-    let heartbeat = inner.config.heartbeat_secs.max(1);
-    if inner.config.lease_secs <= heartbeat {
-        heartbeat.saturating_mul(3)
-    } else {
-        inner.config.lease_secs
-    }
+fn lease_ms(inner: &KernelInner) -> i64 {
+    // Config is validated at build/parse (caps >= 1,
+    // lease > heartbeat); no silent clamping here.
+    (inner.config.lease_secs * 1000) as i64
 }
 
 pub async fn scheduler_loop(inner: Arc<KernelInner>) {
-    if inner.config.max_concurrent_runs == 0
-        || inner.config.lease_secs <= inner.config.heartbeat_secs.max(1)
-    {
-        tracing::warn!(
-            "kernel config invalid (max_concurrent_runs={}, lease_secs={}, heartbeat_secs={}); using effective max_concurrent={} lease_secs={}",
-            inner.config.max_concurrent_runs,
-            inner.config.lease_secs,
-            inner.config.heartbeat_secs,
-            effective_max_concurrent(&inner),
-            effective_lease_secs(&inner)
-        );
-    }
     loop {
+        if inner.is_closed() {
+            return;
+        }
         // Reap finished executors.
         {
             let mut active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
@@ -91,11 +71,10 @@ pub async fn scheduler_loop(inner: Arc<KernelInner>) {
         // needs_attention, never a second executor for the same run.
         if let Ok(expired) = inner.store.expired_lease_runs(&inner.boot_id) {
             for run in expired {
-                let is_active = inner
-                    .active
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&run.id);
+                let is_active = executor_attached(
+                    &inner.active.lock().unwrap_or_else(|e| e.into_inner()),
+                    &run.id,
+                );
                 if !is_active {
                     let _ = inner.store.transition_run(
                         &run.id,
@@ -107,24 +86,85 @@ pub async fn scheduler_loop(inner: Arc<KernelInner>) {
                 }
             }
         }
-        // Attach executors to waiting-approval runs (restart path:
-        // approval pending across boots, decision may already exist).
+        // Boot adoption of waiting-approval runs (restart path:
+        // approval pending across boots, decision may already
+        // exist). Adoption is admission (verdict 3): the run
+        // re-acquires global + writing slots and adopts this
+        // boot's worker/lease in one store transaction, or it
+        // stays queued in waiting_approval until a slot frees.
+        // Runs with a live executor are already attached and
+        // parked; re-admitting them would hold a slot through
+        // the park, so they are skipped.
         if let Ok(waiting) = inner.store.waiting_approval_runs() {
+            // Adoption excess queues: waiting runs already
+            // attached (adopted and parked again, or claimed
+            // and parked) count against the adoption budget, so
+            // a restart with more waiting runs than
+            // max_concurrent_runs attaches only that many
+            // executors; the rest stay unadopted until one
+            // finishes.
+            let attached_waiting = {
+                let active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
+                waiting
+                    .iter()
+                    .filter(|run| executor_attached(&active, &run.id))
+                    .count()
+            };
+            let mut adoption_budget = inner
+                .config
+                .max_concurrent_runs
+                .saturating_sub(attached_waiting);
             for run in waiting {
-                spawn_executor(&inner, run);
+                if inner.is_closed() {
+                    return;
+                }
+                if adoption_budget == 0 {
+                    break;
+                }
+                let attached = executor_attached(
+                    &inner.active.lock().unwrap_or_else(|e| e.into_inner()),
+                    &run.id,
+                );
+                if attached {
+                    continue;
+                }
+                match inner.store.try_admit_run(
+                    &run.id,
+                    "preparing",
+                    &format!("worker-{}", inner.boot_id),
+                    &inner.boot_id,
+                    lease_ms(&inner),
+                    inner.config.max_concurrent_runs,
+                    inner.config.max_concurrent_writing_runs_per_repo,
+                    "boot adoption: waiting-approval run re-acquired admission",
+                ) {
+                    Ok(crate::store::Admission::Admitted(admitted)) => {
+                        adoption_budget -= 1;
+                        spawn_executor(&inner, admitted)
+                    }
+                    Ok(crate::store::Admission::Queued { .. }) => {}
+                    Ok(
+                        crate::store::Admission::Cancelled | crate::store::Admission::Terminal(_),
+                    ) => {}
+                    Err(e) => {
+                        tracing::warn!("kernel adoption admission failed for {}: {e}", run.id)
+                    }
+                }
             }
         }
-        // Claim queued runs up to capacity. Waiting-approval runs
-        // do not count against capacity.
+        // Claim queued runs up to capacity; the global cap is
+        // checked inside the claim transaction so it cannot
+        // race approval re-entry admission. Waiting-approval
+        // runs do not count against capacity.
         loop {
-            let active_count = inner.store.active_run_count().unwrap_or(0);
-            if active_count as usize >= effective_max_concurrent(&inner) {
-                break;
+            if inner.is_closed() {
+                return;
             }
             match inner.store.claim_next_run(
                 &format!("worker-{}", inner.boot_id),
                 &inner.boot_id,
-                (effective_lease_secs(&inner) * 1000) as i64,
+                lease_ms(&inner),
+                inner.config.max_concurrent_runs,
                 inner.config.max_concurrent_writing_runs_per_repo,
             ) {
                 Ok(Some(run)) => spawn_executor(&inner, run),
@@ -142,35 +182,70 @@ pub async fn scheduler_loop(inner: Arc<KernelInner>) {
     }
 }
 
-/// Abort-on-drop guard: shutdown aborting the outer executor
-/// task must not detach the inner executor or its heartbeat
-/// (H8). Dropping the guard aborts the wrapped task.
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
+/// Minimal catch_unwind future adapter: each poll runs under
+/// `panic::catch_unwind`, so a panic in the executor future
+/// surfaces as Err instead of unwinding the task.
+struct CatchUnwind<F>(F);
+
+impl<F: Future> Future for CatchUnwind<F> {
+    type Output = std::result::Result<F::Output, Box<dyn std::any::Any + Send>>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        // SAFETY: we never move the inner future out of the pin.
+        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.0) };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(poll) => poll.map(Ok),
+            Err(payload) => std::task::Poll::Ready(Err(payload)),
+        }
     }
 }
 
-/// Run a future in a child task so a panic surfaces as a
-/// JoinError the caller can turn into needs_attention instead of
-/// unwinding past cleanup (H8).
+/// Run a future inline (no child task) catching panics so the
+/// caller can turn them into needs_attention instead of
+/// unwinding past cleanup (H8). Inline matters for shutdown:
+/// aborting a wrapper task that merely awaits a child
+/// JoinHandle resolves the wrapper immediately while the child
+/// stays blocked in sync work, detaching a live executor past
+/// the instance lock (verdict 2). With the executor future
+/// inline, the tracked handle only resolves when the executor
+/// actually dies.
 async fn guarded<F>(fut: F) -> std::result::Result<F::Output, String>
 where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
+    F: Future,
 {
-    let mut guard = AbortOnDrop(tokio::spawn(fut));
-    match (&mut guard.0).await {
+    match CatchUnwind(fut).await {
         Ok(output) => Ok(output),
-        Err(e) if e.is_panic() => Err(format!("executor panicked: {e}")),
-        Err(e) => Err(format!("executor task failed: {e}")),
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            Err(format!("executor panicked: {detail}"))
+        }
     }
+}
+
+/// Whether an executor (or its heartbeat/cancel helper) for
+/// this run is tracked in `active`.
+fn executor_attached(
+    active: &std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
+    run_id: &str,
+) -> bool {
+    active
+        .keys()
+        .any(|key| key == run_id || key.starts_with(&format!("{run_id}:")))
 }
 
 fn spawn_executor(inner: &Arc<KernelInner>, run: RunRow) {
+    if inner.is_closed() {
+        return;
+    }
     let mut active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
-    if active.contains_key(&run.id) {
+    if executor_attached(&active, &run.id) {
         return;
     }
     let inner_clone = inner.clone();
@@ -186,9 +261,13 @@ fn spawn_executor(inner: &Arc<KernelInner>, run: RunRow) {
         };
         if let Some(detail) = failure {
             tracing::warn!("run {run_id} {detail}");
-            // Kill non-keep-alive processes before the terminal
-            // transition so nothing writes after needs_attention.
-            inner_clone.processes.kill_run_processes(&run_id).await;
+            // Kill non-keep-alive, non-required processes before
+            // needs_attention so nothing writes after it;
+            // required processes survive for settle/resume.
+            inner_clone
+                .processes
+                .kill_run_processes_preserving_required(&run_id)
+                .await;
             let _ = inner_clone.store.transition_run(
                 &run_id,
                 "needs_attention",
@@ -257,6 +336,12 @@ struct RunContext {
     last_message_seq: i64,
     delivered_message_seqs: HashSet<i64>,
     checkpoint_error: Option<String>,
+    /// Decided scope of the existing-checkout prep approval
+    /// for this run (seam 5): "once" covers benign write/shell
+    /// in this checkout for this run; a narrower decided scope
+    /// covers only what it names. Checkout/run/task grants are
+    /// checked separately from the store per call.
+    checkout_authorization: Option<GrantScope>,
 }
 
 #[derive(Default, Clone)]
@@ -345,6 +430,29 @@ fn seed_usage(inner: &KernelInner, task_id: &str, current_run_id: &str) -> Usage
     best.map(|(_, usage)| usage).unwrap_or_default()
 }
 
+/// Aborts and untracks a run's heartbeat when the executor
+/// frame exits for any reason (return, panic unwind, shutdown
+/// abort). Shutdown may already have drained the handle from
+/// `active`; then it aborts+awaits it itself.
+struct HeartbeatGuard {
+    inner: Arc<KernelInner>,
+    key: String,
+}
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .inner
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key)
+        {
+            handle.abort();
+        }
+    }
+}
+
 async fn execute_run(inner: Arc<KernelInner>, run: RunRow) -> Result<()> {
     let store = inner.store.clone();
     let task = store
@@ -360,71 +468,75 @@ async fn execute_run(inner: Arc<KernelInner>, run: RunRow) -> Result<()> {
         cancel.cancel();
     }
     // Heartbeat for the life of the executor, including approval
-    // parks and inference/process waits. The abort guard drops
-    // with this frame on every path — normal return, error,
-    // panic unwind, or shutdown abort — so the heartbeat can
-    // never detach and extend the lease forever (H8).
-    let _heartbeat = {
+    // parks and inference/process waits. Tracked in `active`
+    // (shutdown aborts+awaits it) and conditioned on boot+status
+    // in the store, so it can never detach and extend the lease
+    // forever (H8).
+    let _heartbeat_guard = {
         let store = store.clone();
         let run_id = run.id.clone();
         let boot_id = inner.boot_id.clone();
-        let lease_ms = (effective_lease_secs(&inner) * 1000) as i64;
-        let interval = Duration::from_secs(inner.config.heartbeat_secs.max(1));
-        AbortOnDrop(tokio::spawn(async move {
+        let lease_ms = lease_ms(&inner);
+        let interval = Duration::from_secs(inner.config.heartbeat_secs);
+        let heartbeat_handle = tokio::spawn(async move {
             loop {
-                // Conditioned heartbeat (executor-side until the
-                // store grows a boot/worker/status-conditioned
-                // update): only extend the lease while this boot
-                // owns the run in a live status. Waiting-approval
-                // runs attached after a restart carry the old
-                // boot id until claimed; the attached executor is
-                // their owner, so that status is exempt from the
-                // boot check but not the terminal check.
                 // Store-conditioned heartbeat (boot + active
-                // status). Waiting-approval runs attached after a
-                // restart still carry the old boot id (no store
-                // adopt API yet — integration need); for that one
-                // status, fall back to an executor-side check so
-                // health does not show a stale heartbeat. Lease
-                // expiry never applies to waiting_approval, so
-                // this cannot resurrect a zombie executor.
-                let landed = store
-                    .heartbeat_for(&run_id, &boot_id, lease_ms)
-                    .unwrap_or(false);
-                if !landed {
-                    let waiting = store
-                        .get_run(&run_id)
-                        .ok()
-                        .flatten()
-                        .map(|r| r.status == "waiting_approval")
-                        .unwrap_or(false);
-                    if waiting {
-                        let _ = store.heartbeat(&run_id, lease_ms);
-                    }
-                }
+                // status, H8): adoption/admission adopts this
+                // boot in the same transaction, so a parked run
+                // heartbeats under its real owner and a zombie
+                // executor from a previous boot cannot extend
+                // the lease. No unconditional fallback.
+                let _ = store.heartbeat_for(&run_id, &boot_id, lease_ms);
                 tokio::time::sleep(interval).await;
             }
-        }))
+        });
+        // Tracked in `active` so shutdown aborts AND awaits
+        // the heartbeat with the executor; it cannot extend a
+        // lease past the instance lock.
+        let key = format!("{}:heartbeat", run.id);
+        inner
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), heartbeat_handle);
+        HeartbeatGuard {
+            inner: inner.clone(),
+            key,
+        }
     };
     execute_run_inner(inner.clone(), task, run, cancel).await
 }
 
-/// Capability grant that pins a path covering `workspace`.
-/// Capability-only grants with no path do not authorize writing
-/// in a checkout (H2 executor-side fail-closed).
+/// Enforceable capability grant covering `workspace` (seam
+/// 6): well-formed scope, expiry present and within the
+/// 30-day ceiling, path bound covering the workspace, and
+/// either the checkout shape (checkout capabilities only) or
+/// a fully pinned tool+risk+path scope. Capability-only /
+/// root-path / no-expiry / 100-year rows authorize nothing.
 fn has_capability_at(grants: &[GrantRow], cap: &str, workspace: &Path) -> bool {
     grants.iter().any(|g| {
-        g.is_active(now_ms())
+        g.is_enforceable(now_ms())
             && g.scope.capability.as_deref() == Some(cap)
+            && (g.scope.is_checkout_scope()
+                || (g.scope.tool_name.is_some() && g.scope.risk_class.is_some()))
             && g.scope
                 .path
                 .as_deref()
                 .map(|path| {
                     let grant_path = Path::new(path);
-                    workspace == grant_path || workspace.starts_with(grant_path)
+                    grant_path.parent().is_some()
+                        && (workspace == grant_path || workspace.starts_with(grant_path))
                 })
                 .unwrap_or(false)
     })
+}
+
+/// Grant-row coverage with every dimension checked (seam 6):
+/// enforceability (well-formed, expiry ceiling) plus
+/// `GrantScope::matches` (tool/risk/path/network/cost/
+/// capability/command_hash, checkout shape).
+fn grant_row_covers(grant: &GrantRow, requested: &GrantScope) -> bool {
+    grant.is_enforceable(now_ms()) && grant.scope.matches(requested)
 }
 
 async fn execute_run_inner(
@@ -455,6 +567,7 @@ async fn execute_run_inner(
     let repo_canonical = PathBuf::from(&repo_path)
         .canonicalize()
         .unwrap_or_else(|_| PathBuf::from(&repo_path));
+    let mut checkout_authorization: Option<GrantScope> = None;
     let prepared = match mode {
         WorkspaceMode::Worktree => {
             if worktree::is_git_work_tree(Path::new(&repo_path)) {
@@ -564,7 +677,51 @@ async fn execute_run_inner(
                 )
                 .await?
                 {
-                    ApprovalOutcome::Approved => {}
+                    ApprovalOutcome::Approved {
+                        approval_id,
+                        scope: decided_scope,
+                    } => {
+                        checkout_authorization = Some(decided_scope);
+                        // Prep park re-entry is admission
+                        // (verdict 3): re-acquire global +
+                        // exclusive-checkout slots atomically
+                        // before touching the checkout. Queued
+                        // re-entry waits in waiting_approval.
+                        match wait_for_admission(
+                            &inner,
+                            &task,
+                            &run,
+                            "preparing",
+                            &cancel,
+                            "existing-checkout approval decided; re-acquired admission",
+                        )
+                        .await
+                        {
+                            AdmissionWait::Admitted => {}
+                            AdmissionWait::Cancelled => {
+                                return finish_cancelled(&inner, &task, &run, None).await;
+                            }
+                        }
+                        // Seam 7: cancel/expiry during the
+                        // admission wait voids the approval
+                        // before the checkout is touched.
+                        match recheck_approved(&inner, &run.id, &approval_id) {
+                            Recheck::Ok => {}
+                            Recheck::Cancelled => {
+                                return finish_cancelled(&inner, &task, &run, None).await;
+                            }
+                            Recheck::Denied(reason) => {
+                                return finish_attention(
+                                    &inner,
+                                    &task,
+                                    &run,
+                                    "approval_denied",
+                                    &reason,
+                                )
+                                .await;
+                            }
+                        }
+                    }
                     ApprovalOutcome::Denied(reason) => {
                         return finish_attention(&inner, &task, &run, "approval_denied", &reason)
                             .await;
@@ -617,10 +774,11 @@ async fn execute_run_inner(
             "workspace_mode": mode.as_str(),
         }),
     );
-    // H10: transition to running unconditionally after prep,
-    // guarding only terminal/cancelled. The existing-checkout
-    // approval park leaves status waiting_approval; the run must
-    // count as active for its whole execution.
+    // H10/verdict 3: the run counts as active for its whole
+    // execution. Claimed/adopted/prep-admitted runs already
+    // hold a slot in `preparing` and transition straight to
+    // running; a run somehow still waiting_approval must
+    // re-acquire admission atomically first.
     let current_status = store
         .get_run(&run.id)
         .ok()
@@ -633,13 +791,31 @@ async fn execute_run_inner(
     if cancel.is_cancelled() || cancel_requested_run(&inner, &run.id) {
         return finish_cancelled(&inner, &task, &run, None).await;
     }
-    let _ = store.transition_run(
-        &run.id,
-        "running",
-        "kernel",
-        "workspace prepared",
-        json!({}),
-    );
+    if current_status == "waiting_approval" {
+        match wait_for_admission(
+            &inner,
+            &task,
+            &run,
+            "running",
+            &cancel,
+            "workspace prepared; re-acquired admission",
+        )
+        .await
+        {
+            AdmissionWait::Admitted => {}
+            AdmissionWait::Cancelled => {
+                return finish_cancelled(&inner, &task, &run, None).await;
+            }
+        }
+    } else {
+        let _ = store.transition_run(
+            &run.id,
+            "running",
+            "kernel",
+            "workspace prepared",
+            json!({}),
+        );
+    }
     let _ = store.append_event(
         Some(&task.id),
         Some(&run.id),
@@ -668,23 +844,13 @@ async fn execute_run_inner(
     };
     let (mut session, fresh) = match checkpoint {
         Some(json_text) => {
-            // M16: verify integrity against the latest checkpoint
-            // event for this run when one exists; a mismatch or
-            // unparseable checkpoint is needs_attention by name,
-            // never a silent fresh session.
-            if let Some(expected_sha) = latest_checkpoint_sha(&inner, &run.id) {
-                let actual_sha = crate::sha256::sha256_hex(json_text.as_bytes());
-                if actual_sha != expected_sha {
-                    return finish_attention(
-                        &inner,
-                        &task,
-                        &run,
-                        "checkpoint_integrity",
-                        "checkpoint session_sha256 mismatch; refusing to start from a corrupt checkpoint",
-                    )
-                    .await;
-                }
-            }
+            // M16: integrity is the checkpoint row's sha256,
+            // already verified by load_checkpoint. There is no
+            // event-log sha cross-check: reading the first N
+            // events compared against a stale checkpoint event
+            // and false-corrupted runs with >5000 events. An
+            // unparseable checkpoint is needs_attention by
+            // name, never a silent fresh session.
             match serde_json::from_str::<CanonicalSession>(&json_text) {
                 Ok(mut session) => {
                     session.workspace_root = workspace.clone();
@@ -775,46 +941,50 @@ async fn execute_run_inner(
         session.messages.push(user_message(&note));
     }
 
-    // H7: a required process whose outcome is unknown after a
-    // restart blocks the model loop with needs_attention; it can
-    // never finish succeeded_verified on a note.
-    let mut process_sources = vec![run.id.clone()];
-    if let Some(from_run) = &run.resumed_from_run_id {
-        process_sources.push(from_run.clone());
-    }
-    for source in &process_sources {
-        for process in store.processes_for_run(source).unwrap_or_default() {
-            if process.required_for_completion
-                && matches!(process.status.as_str(), "interrupted_unknown" | "starting")
-                && !inner.processes.is_live(&process.id)
-            {
-                return finish_attention(
-                    &inner,
-                    &task,
-                    &run,
-                    "required_process_unknown",
-                    &format!(
-                        "required process {} has unknown outcome after restart; inspect before resuming",
-                        process.id
-                    ),
-                )
-                .await;
-            }
+    // H7 task-wide: a required process from ANY run of this
+    // task whose outcome is unknown (interrupted_unknown, or
+    // starting/running but not managed by this boot) blocks
+    // the model loop with needs_attention; resume cannot
+    // bypass it into a succeeded_* finish. A required process
+    // still running live under this boot is left for
+    // task-wide settle at completion.
+    for process in store.processes_for_task(&task.id).unwrap_or_default() {
+        if process.required_for_completion
+            && matches!(
+                process.status.as_str(),
+                "interrupted_unknown" | "starting" | "running"
+            )
+            && !inner.processes.is_live(&process.id)
+        {
+            return finish_attention(
+                &inner,
+                &task,
+                &run,
+                "required_process_unknown",
+                &format!(
+                    "required process {} (run {}) has unknown outcome; inspect before resuming",
+                    process.id, process.run_id
+                ),
+            )
+            .await;
         }
-        // M10: verification rows never left running across resume.
-        if source != &run.id {
-            for verification in store.verifications_for_run(source).unwrap_or_default() {
-                if verification.status == "running" {
-                    let _ = store.finish_verification(
-                        &verification.id,
-                        &task.id,
-                        source,
-                        "infrastructure_error",
-                        verification.process_id.as_deref(),
-                        None,
-                        "verification interrupted by restart; finalized on resume",
-                    );
-                }
+    }
+    // M10: verification rows never left running across resume.
+    for prior in store.runs_for_task(&task.id).unwrap_or_default() {
+        if prior.id == run.id {
+            continue;
+        }
+        for verification in store.verifications_for_run(&prior.id).unwrap_or_default() {
+            if verification.status == "running" {
+                let _ = store.finish_verification(
+                    &verification.id,
+                    &task.id,
+                    &prior.id,
+                    "infrastructure_error",
+                    verification.process_id.as_deref(),
+                    None,
+                    "verification interrupted by restart; finalized on resume",
+                );
             }
         }
     }
@@ -836,6 +1006,7 @@ async fn execute_run_inner(
         last_message_seq: 0,
         delivered_message_seqs: load_delivered_message_seqs(&inner, &task.id),
         checkpoint_error: None,
+        checkout_authorization: checkout_authorization.clone(),
     };
     checkpoint_ctx(&mut ctx)?;
 
@@ -852,7 +1023,7 @@ async fn execute_run_inner(
                 "kernel",
                 json!({
                     "path": config_rel,
-                    "reason": "workspace MCP servers require an explicit grant naming server+command+args; none is honored by kernel runs yet",
+                    "reason": "kernel runs load no MCP servers ever; workspace MCP config is not loaded and no grant enables it in kernel runs",
                 }),
             );
         }
@@ -891,20 +1062,6 @@ fn cancel_requested_run(inner: &KernelInner, run_id: &str) -> bool {
         .flatten()
         .map(|r| r.cancel_requested)
         .unwrap_or(false)
-}
-
-fn latest_checkpoint_sha(inner: &KernelInner, run_id: &str) -> Option<String> {
-    let events = inner.store.events_after(0, Some(run_id), 5000).ok()?;
-    events
-        .iter()
-        .rev()
-        .find(|e| e.kind == "run.checkpointed")
-        .and_then(|e| {
-            e.payload
-                .get("session_sha256")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        })
 }
 
 fn load_delivered_message_seqs(inner: &KernelInner, task_id: &str) -> HashSet<i64> {
@@ -1134,9 +1291,56 @@ pub fn truncate(text: &str, cap: usize) -> String {
 }
 
 enum ApprovalOutcome {
-    Approved,
+    /// Approved, carrying the decided scope (narrower scope is
+    /// enforced on the live call, seam 6) and the approval id
+    /// (cancel/expiry rechecked after admission, seam 7).
+    Approved {
+        approval_id: String,
+        scope: GrantScope,
+    },
     Denied(String),
     Cancelled,
+}
+
+enum Recheck {
+    Ok,
+    Cancelled,
+    Denied(String),
+}
+
+/// Seam 7 recheck before executing an approved call, including
+/// after an admission/slot wait: run not cancelled/terminal,
+/// approval still approved, and approval not expired. An
+/// approval that expired while queued for a slot does not
+/// execute.
+fn recheck_approved(inner: &Arc<KernelInner>, run_id: &str, approval_id: &str) -> Recheck {
+    if let Ok(Some(run)) = inner.store.get_run(run_id) {
+        if run.cancel_requested || crate::model::run_is_terminal(&run.status) {
+            return Recheck::Cancelled;
+        }
+    }
+    match inner.store.get_approval(approval_id) {
+        Ok(Some(approval)) => {
+            if approval.status == "cancelled" {
+                return Recheck::Cancelled;
+            }
+            if approval.status != "approved" {
+                return Recheck::Denied(format!(
+                    "approval {approval_id} is {}; not executing",
+                    approval.status
+                ));
+            }
+            if let Some(exp) = approval.expires_at_ms {
+                if exp <= now_ms() {
+                    return Recheck::Denied(
+                        "approval expired before execution; not executing".to_string(),
+                    );
+                }
+            }
+            Recheck::Ok
+        }
+        _ => Recheck::Denied(format!("approval {approval_id} disappeared")),
+    }
 }
 
 enum LoopOutcome {
@@ -1160,21 +1364,32 @@ async fn request_approval_and_park(
     force_fresh: bool,
 ) -> Result<ApprovalOutcome> {
     let store = &inner.store;
-    // Reuse an existing approval for this tool call (restart:
-    // pending stays answerable, approved-before-crash executes
-    // once). A recheck re-park forces a fresh approval so the
-    // changed target is actually decided by a human (H4).
+    // Reuse an existing approval for this logical step
+    // (restart: pending stays answerable under its original
+    // expiry, approved-before-crash is reused instead of
+    // re-parking/re-spending the human's answer, denied/expired
+    // surfaces as that outcome instead of being re-asked fresh
+    // past its timeout). Tool approvals key on the tool call;
+    // non-tool approvals (existing-checkout prep, verification;
+    // tool_call_id=None) key on run + kind + exact scope +
+    // exact detail. A recheck re-park forces a fresh approval
+    // so the changed target is actually decided by a human (H4).
     let existing = if force_fresh {
         None
+    } else if let Some(tc) = tool_call_id {
+        store
+            .get_tool_call(tc)
+            .ok()
+            .flatten()
+            .and_then(|row| row.approval_id)
+            .and_then(|aid| store.get_approval(&aid).ok().flatten())
     } else {
-        tool_call_id.and_then(|tc| {
-            store
-                .get_tool_call(tc)
-                .ok()
-                .flatten()
-                .and_then(|row| row.approval_id)
-                .and_then(|aid| store.get_approval(&aid).ok().flatten())
-        })
+        let scope_json = serde_json::to_string(scope).unwrap_or_default();
+        let detail_json = store.redactor().redact_value(&detail).to_string();
+        store
+            .reusable_non_tool_approval(&run.id, kind, &scope_json, &detail_json)
+            .ok()
+            .flatten()
     };
     let approval = match existing {
         Some(a) => a,
@@ -1216,49 +1431,110 @@ async fn request_approval_and_park(
     if let Some(wall) = wall.as_deref_mut() {
         wall.pause();
     }
-    let outcome = park_for_approval(inner, &run.id, &approval.id, cancel).await;
+    let outcome = park_for_approval(inner, &run.id, &approval.id, scope, cancel).await;
     if let Some(wall) = wall.as_deref_mut() {
         wall.resume();
     }
     outcome
 }
 
-/// M14: approval-burst re-entry. A waiting_approval run does not
-/// hold a writing slot; before transitioning back to running it
-/// must re-acquire one, or a burst of approvals exceeds the
-/// per-repo / exclusive-workspace writing caps. Parks (status
-/// stays waiting_approval) until a slot frees or cancel lands.
-async fn wait_for_writing_slot(ctx: &RunContext) {
-    let max = ctx.inner.config.max_concurrent_writing_runs_per_repo.max(1);
+enum AdmissionWait {
+    Admitted,
+    Cancelled,
+}
+
+/// Verdict 3: approval re-entry admission. A waiting_approval
+/// run holds no slot; before it runs again it must atomically
+/// re-acquire global `max_concurrent_runs` + its writing
+/// bucket and adopt this boot's worker/lease, all in one store
+/// transaction (`try_admit_run`). Queued re-entry waits in
+/// `waiting_approval` — it never over-admits, and two approved
+/// same-bucket runs cannot both transition. Cancel while
+/// queued returns Cancelled without transitioning.
+async fn wait_for_admission(
+    inner: &Arc<KernelInner>,
+    task: &TaskRow,
+    run: &RunRow,
+    target_status: &str,
+    cancel: &CancelToken,
+    reason: &str,
+) -> AdmissionWait {
     let mut announced = false;
     loop {
-        if ctx.cancel.is_cancelled() || cancel_requested(ctx) {
-            return;
+        if cancel.is_cancelled() || cancel_requested_run(inner, &run.id) {
+            return AdmissionWait::Cancelled;
         }
-        match ctx.inner.store.writing_slot_available(&ctx.run.id, max) {
-            Ok(true) => return,
-            Ok(false) => {
+        match inner.store.try_admit_run(
+            &run.id,
+            target_status,
+            &format!("worker-{}", inner.boot_id),
+            &inner.boot_id,
+            lease_ms(inner),
+            inner.config.max_concurrent_runs,
+            inner.config.max_concurrent_writing_runs_per_repo,
+            reason,
+        ) {
+            Ok(crate::store::Admission::Admitted(_)) => return AdmissionWait::Admitted,
+            Ok(crate::store::Admission::Queued {
+                reason: queued_reason,
+            }) => {
                 if !announced {
                     announced = true;
-                    let _ = ctx.inner.store.append_event(
-                        Some(&ctx.task.id),
-                        Some(&ctx.run.id),
-                        "run.writing_slot_wait",
+                    let _ = inner.store.append_event(
+                        Some(&task.id),
+                        Some(&run.id),
+                        "run.admission_wait",
                         "kernel",
-                        json!({"max_concurrent_writing_runs_per_repo": max}),
+                        json!({
+                            "target_status": target_status,
+                            "reason": queued_reason,
+                            "max_concurrent_runs": inner.config.max_concurrent_runs,
+                            "max_concurrent_writing_runs_per_repo": inner.config.max_concurrent_writing_runs_per_repo,
+                        }),
                     );
                 }
             }
-            Err(_) => return,
+            Ok(crate::store::Admission::Cancelled | crate::store::Admission::Terminal(_)) => {
+                return AdmissionWait::Cancelled;
+            }
+            Err(e) => {
+                tracing::warn!("admission check failed for run {}: {e}", run.id);
+            }
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::select! {
+            _ = inner.notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+            _ = cancel.cancelled() => return AdmissionWait::Cancelled,
+        }
     }
+}
+
+/// Admission wait for a run context, excluding the queued time
+/// from the wall budget like approval park time.
+async fn wait_for_admission_ctx(
+    ctx: &mut RunContext,
+    target_status: &str,
+    reason: &str,
+) -> AdmissionWait {
+    ctx.wall.pause();
+    let outcome = wait_for_admission(
+        &ctx.inner.clone(),
+        &ctx.task.clone(),
+        &ctx.run.clone(),
+        target_status,
+        &ctx.cancel.clone(),
+        reason,
+    )
+    .await;
+    ctx.wall.resume();
+    outcome
 }
 
 async fn park_for_approval(
     inner: &Arc<KernelInner>,
     run_id: &str,
     approval_id: &str,
+    requested_scope: &GrantScope,
     cancel: &CancelToken,
 ) -> Result<ApprovalOutcome> {
     loop {
@@ -1279,7 +1555,19 @@ async fn park_for_approval(
             .get_approval(approval_id)?
             .ok_or_else(|| anyhow!("approval {approval_id} disappeared"))?;
         match approval.status.as_str() {
-            "approved" => return Ok(ApprovalOutcome::Approved),
+            "approved" => {
+                // Decided scope wins over requested (seam 6):
+                // a narrower decision is what executes.
+                let scope = approval
+                    .decided_scope_json
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str(text).ok())
+                    .unwrap_or_else(|| requested_scope.clone());
+                return Ok(ApprovalOutcome::Approved {
+                    approval_id: approval_id.to_string(),
+                    scope,
+                });
+            }
             "denied" => {
                 return Ok(ApprovalOutcome::Denied(
                     approval
@@ -1333,12 +1621,7 @@ async fn handle_pending_tool_call(
             .approval_id
             .as_deref()
             .and_then(|aid| ctx.inner.store.get_approval(aid).ok().flatten())
-            .and_then(|a| {
-                a.decided_scope_json
-                    .as_deref()
-                    .and_then(|text| serde_json::from_str(text).ok())
-                    .or_else(|| serde_json::from_str(&a.requested_scope_json).ok())
-            })
+            .and_then(|a| serde_json::from_str(&a.requested_scope_json).ok())
             .unwrap_or_default();
         let outcome = request_approval_and_park(
             &ctx.inner,
@@ -1354,22 +1637,36 @@ async fn handle_pending_tool_call(
             false,
         )
         .await?;
-        wait_for_writing_slot(ctx).await;
-        let _ = ctx.inner.store.transition_run(
-            &ctx.run.id,
-            "running",
-            "kernel",
-            "approval decided",
-            json!({}),
-        );
+        if matches!(outcome, ApprovalOutcome::Cancelled) {
+            return Ok(Some(LoopOutcome::Cancelled));
+        }
+        // Re-entry admission (verdict 3): atomic global +
+        // writing slot re-acquire before running again.
+        match wait_for_admission_ctx(ctx, "running", "approval decided; re-acquired admission")
+            .await
+        {
+            AdmissionWait::Admitted => {}
+            AdmissionWait::Cancelled => return Ok(Some(LoopOutcome::Cancelled)),
+        }
         match outcome {
-            ApprovalOutcome::Approved => {
+            ApprovalOutcome::Approved {
+                approval_id,
+                scope: decided_scope,
+            } => {
+                match recheck_approved(&ctx.inner, &ctx.run.id, &approval_id) {
+                    Recheck::Ok => {}
+                    Recheck::Cancelled => return Ok(Some(LoopOutcome::Cancelled)),
+                    Recheck::Denied(reason) => {
+                        deny_tool_call(ctx, &tc, &reason);
+                        continue;
+                    }
+                }
                 match execute_with_recheck(
                     ctx,
                     registry,
                     &tc,
                     &args,
-                    Authorization::Approved(scope),
+                    Authorization::Approved(decided_scope),
                 )
                 .await?
                 {
@@ -1952,15 +2249,18 @@ enum RequiredOutcome {
     Cancelled,
 }
 
-/// H7: required processes still running at claimed completion
-/// are waited on, bounded by remaining wall (cap 120s); still
-/// running, failed, killed, or unknown required processes block
-/// success with needs_attention.
+/// H7 task-wide: required processes from ANY run of the task
+/// still running at claimed completion are waited on, bounded
+/// by remaining wall (cap 120s); still running, failed,
+/// killed, or unknown required processes block success with
+/// needs_attention. Checking only the current run let resume
+/// bypass a prior run's running/failed required process into
+/// succeeded_* (verdict 4).
 async fn settle_required_processes(ctx: &mut RunContext, budget: &Budget) -> RequiredOutcome {
     let required: Vec<ProcessRow> = ctx
         .inner
         .store
-        .processes_for_run(&ctx.run.id)
+        .processes_for_task(&ctx.task.id)
         .unwrap_or_default()
         .into_iter()
         .filter(|p| p.required_for_completion)
@@ -2204,32 +2504,16 @@ impl Authorization {
     }
 }
 
-/// Does an approved scope cover a freshly classified scope?
-/// Executor-side fail-closed subset check (H2/H4): tool and risk
-/// must match exactly, capability must match exactly, and a
-/// path in the new scope must be pinned by the approved path.
+/// Does an approved/decided scope cover a freshly classified
+/// scope (seam 6)? Every dimension is checked via
+/// `GrantScope::matches`: well-formedness, tool, risk, path
+/// bounds, network destination, cost cap, capability rules,
+/// command_hash, and the checkout shape (benign in-checkout
+/// only). A narrower decided scope therefore enforces on the
+/// live pending call: a call exceeding it re-parks/denies
+/// instead of executing under the requested scope.
 fn scope_covers(approved: &GrantScope, requested: &GrantScope) -> bool {
-    if approved.tool_name != requested.tool_name {
-        return false;
-    }
-    if approved.risk_class != requested.risk_class {
-        return false;
-    }
-    if approved.capability != requested.capability {
-        return false;
-    }
-    if requested.command_hash.is_some() && approved.command_hash != requested.command_hash {
-        return false;
-    }
-    match (&approved.path, &requested.path) {
-        (_, None) => true,
-        (Some(approved_path), Some(requested_path)) => {
-            let approved_path = Path::new(approved_path);
-            let requested_path = Path::new(requested_path);
-            requested_path == approved_path || requested_path.starts_with(approved_path)
-        }
-        (None, Some(_)) => false,
-    }
+    approved.matches(requested)
 }
 
 /// Executor-side classification layered over policy::classify:
@@ -2395,10 +2679,12 @@ async fn handle_tool_call(
                 .store
                 .grants_for(&ctx.task.id, &ctx.run.id)
                 .unwrap_or_default();
-            if grants
-                .iter()
-                .filter(|g| g.is_active(now_ms()))
-                .any(|g| scope_covers(&g.scope, &scope))
+            if grants.iter().any(|g| grant_row_covers(g, &scope))
+                || ctx
+                    .checkout_authorization
+                    .as_ref()
+                    .map(|approved| scope_covers(approved, &scope))
+                    .unwrap_or(false)
             {
                 return execute_with_recheck(
                     ctx,
@@ -2468,22 +2754,37 @@ async fn park_and_execute(
             force_fresh || attempt > 0,
         )
         .await?;
-        wait_for_writing_slot(ctx).await;
-        let _ = ctx.inner.store.transition_run(
-            &ctx.run.id,
-            "running",
-            "kernel",
-            "approval decided",
-            json!({}),
-        );
+        if matches!(outcome, ApprovalOutcome::Cancelled) {
+            return Ok(LoopOutcome::Cancelled);
+        }
+        // Re-entry admission (verdict 3): atomic global +
+        // writing slot re-acquire before executing; queued
+        // re-entry waits in waiting_approval.
+        match wait_for_admission_ctx(ctx, "running", "approval decided; re-acquired admission")
+            .await
+        {
+            AdmissionWait::Admitted => {}
+            AdmissionWait::Cancelled => return Ok(LoopOutcome::Cancelled),
+        }
         match outcome {
-            ApprovalOutcome::Approved => {
+            ApprovalOutcome::Approved {
+                approval_id,
+                scope: decided_scope,
+            } => {
+                match recheck_approved(&ctx.inner, &ctx.run.id, &approval_id) {
+                    Recheck::Ok => {}
+                    Recheck::Cancelled => return Ok(LoopOutcome::Cancelled),
+                    Recheck::Denied(reason) => {
+                        deny_tool_call(ctx, row, &reason);
+                        return Ok(LoopOutcome::Continue);
+                    }
+                }
                 match execute_tool_call(
                     ctx,
                     registry,
                     row,
                     args,
-                    &Authorization::Approved(scope.clone()),
+                    &Authorization::Approved(decided_scope),
                 )
                 .await?
                 {
@@ -2701,7 +3002,7 @@ async fn dispatch_tool(
                 .grants_for(&ctx.task.id, &ctx.run.id)
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|g| g.is_active(now_ms()))
+                .filter(|g| g.is_enforceable(now_ms()))
                 .map(|g| g.scope)
                 .collect();
             let store = ctx.inner.store.clone();
@@ -3111,9 +3412,18 @@ async fn authorize_verification(
         .unwrap_or_default();
     let verification_grant = has_capability_at(&grants, "verification_execute", &ctx.workspace)
         || grants.iter().any(|g| {
-            g.is_active(now_ms())
+            g.is_enforceable(now_ms())
                 && g.scope.capability.as_deref() == Some("verification_execute")
                 && g.scope.tool_name.as_deref() == Some("verification")
+                && g.scope.risk_class.is_some()
+                && g.scope
+                    .path
+                    .as_deref()
+                    .map(|path| {
+                        let bound = Path::new(path);
+                        ctx.workspace == bound || ctx.workspace.starts_with(bound)
+                    })
+                    .unwrap_or(false)
         });
     let command_text = if tool_name == "run_shell" {
         args.get("command")
@@ -3165,15 +3475,30 @@ async fn authorize_verification(
     )
     .await
     .map_err(|e| format!("{e:#}"))?;
-    let _ = ctx.inner.store.transition_run(
-        &ctx.run.id,
+    if matches!(outcome, ApprovalOutcome::Cancelled) {
+        return Err("cancelled".to_string());
+    }
+    // Verification park re-entry is admission too (verdict 3):
+    // atomic global + writing slot re-acquire into verifying.
+    match wait_for_admission_ctx(
+        ctx,
         "verifying",
-        "kernel",
-        "verification approval decided",
-        json!({}),
-    );
+        "verification approval decided; re-acquired admission",
+    )
+    .await
+    {
+        AdmissionWait::Admitted => {}
+        AdmissionWait::Cancelled => return Err("cancelled".to_string()),
+    }
     match outcome {
-        ApprovalOutcome::Approved => Ok(Authorization::Approved(scope)),
+        ApprovalOutcome::Approved {
+            approval_id,
+            scope: decided_scope,
+        } => match recheck_approved(&ctx.inner, &ctx.run.id, &approval_id) {
+            Recheck::Ok => Ok(Authorization::Approved(decided_scope)),
+            Recheck::Cancelled => Err("cancelled".to_string()),
+            Recheck::Denied(reason) => Err(reason),
+        },
         ApprovalOutcome::Denied(reason) => Err(format!(
             "verification '{}' was not approved: {}",
             spec.name, reason
@@ -3397,6 +3722,42 @@ async fn kill_before_terminal(ctx: &RunContext, preserve_required: bool) {
 }
 
 async fn finish_terminal(ctx: &mut RunContext, status: &str, summary: &str) -> Result<()> {
+    // Final task-wide required-process gate (verdict 4): a
+    // succeeded_* transition must never land while any run of
+    // the task has a required process that is not exited 0 —
+    // settle checked before verification, this re-checks at
+    // the terminal edge so no path (resume, repair loop,
+    // verification timing) can already-be-succeeded when a
+    // required process later fails.
+    if status.starts_with("succeeded") {
+        let blockers: Vec<ProcessRow> = ctx
+            .inner
+            .store
+            .processes_for_task(&ctx.task.id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.required_for_completion)
+            .filter(|p| !(p.status == "exited" && p.exit_code == Some(0)))
+            .collect();
+        if let Some(process) = blockers.first() {
+            let kind = match process.status.as_str() {
+                "starting" | "running" if ctx.inner.processes.is_live(&process.id) => {
+                    "required_process_running"
+                }
+                "starting" | "running" | "interrupted_unknown" => "required_process_unknown",
+                _ => "required_process_failed",
+            };
+            return finish_attention_ctx(
+                ctx,
+                kind,
+                &format!(
+                    "required process {} (run {}) is {} (exit {:?}); run cannot finish {status}",
+                    process.id, process.run_id, process.status, process.exit_code
+                ),
+            )
+            .await;
+        }
+    }
     kill_before_terminal(ctx, false).await;
     capture_diff_artifact(ctx);
     checkpoint_ctx_best_effort(ctx);
@@ -3451,8 +3812,11 @@ async fn finish_failed_ctx(ctx: &mut RunContext, kind: &str, detail: &str) -> Re
 }
 
 async fn finish_attention_ctx(ctx: &mut RunContext, kind: &str, detail: &str) -> Result<()> {
-    let preserve_required = kind == "required_process_running";
-    kill_before_terminal(ctx, preserve_required).await;
+    // needs_attention always preserves required processes:
+    // they gate task-wide settle on resume and must survive
+    // for inspection instead of being killed into a state
+    // resume then has to treat as failed.
+    kill_before_terminal(ctx, true).await;
     capture_diff_artifact(ctx);
     checkpoint_ctx_best_effort(ctx);
     ctx.usage.wall_secs = ctx.wall.used().as_secs();
@@ -3485,7 +3849,10 @@ async fn finish_attention(
     kind: &str,
     detail: &str,
 ) -> Result<()> {
-    inner.processes.kill_run_processes(&run.id).await;
+    inner
+        .processes
+        .kill_run_processes_preserving_required(&run.id)
+        .await;
     let _ = inner.store.update_run_fields(
         &run.id,
         None,
@@ -3639,6 +4006,93 @@ mod tests {
             ..approved.clone()
         };
         assert!(!scope_covers(&unpinned, &same));
+    }
+
+    #[test]
+    fn scope_covers_checks_every_dimension() {
+        // Seam 6 probes at the executor layer: network, cost,
+        // command_hash, capability, well-formedness, path bounds.
+        let approved = GrantScope {
+            tool_name: Some("run_shell".into()),
+            risk_class: Some("external".into()),
+            path: Some("/repo".into()),
+            network_destination: Some("example.test".into()),
+            max_estimated_cost_usd: Some(1.0),
+            command_hash: Some("hash-a".into()),
+            ..Default::default()
+        };
+        assert!(scope_covers(&approved, &approved.clone()));
+        for mutate in [
+            |s: &mut GrantScope| s.network_destination = Some("other.test".into()),
+            |s: &mut GrantScope| s.network_destination = None,
+            |s: &mut GrantScope| s.max_estimated_cost_usd = Some(2.0),
+            |s: &mut GrantScope| s.max_estimated_cost_usd = None,
+            |s: &mut GrantScope| s.command_hash = Some("hash-b".into()),
+            |s: &mut GrantScope| s.command_hash = None,
+            |s: &mut GrantScope| s.path = Some("/repo-other".into()),
+            |s: &mut GrantScope| s.path = Some("/".into()),
+            |s: &mut GrantScope| s.capability = Some("existing_checkout_write".into()),
+            |s: &mut GrantScope| s.risk_class = Some("process".into()),
+        ] {
+            let mut requested = approved.clone();
+            mutate(&mut requested);
+            assert!(!scope_covers(&approved, &requested), "{requested:?}");
+        }
+        // Narrower decided path enforces on the live call:
+        // inside the narrowed bound executes, outside does not.
+        let narrower = GrantScope {
+            tool_name: Some("write_file".into()),
+            risk_class: Some("workspace_write".into()),
+            path: Some("/repo/sub".into()),
+            capability: Some("existing_checkout_write".into()),
+            ..Default::default()
+        };
+        let inside = GrantScope {
+            path: Some("/repo/sub/file.txt".into()),
+            ..narrower.clone()
+        };
+        let outside = GrantScope {
+            path: Some("/repo/other/file.txt".into()),
+            ..narrower.clone()
+        };
+        assert!(scope_covers(&narrower, &inside));
+        assert!(!scope_covers(&narrower, &outside));
+        // Checkout scope covers benign only.
+        let checkout = GrantScope {
+            capability: Some("existing_checkout_write".into()),
+            path: Some("/repo".into()),
+            ..Default::default()
+        };
+        assert!(scope_covers(&checkout, &inside));
+        let destructive = GrantScope {
+            tool_name: Some("run_shell".into()),
+            risk_class: Some("destructive".into()),
+            path: Some("/repo".into()),
+            command_hash: Some("h".into()),
+            ..Default::default()
+        };
+        assert!(!scope_covers(&checkout, &destructive));
+        // Grant-row expiry ceiling: 100y / no-expiry cover nothing.
+        let row = |expires_at_ms: Option<i64>| GrantRow {
+            id: "grant_x".into(),
+            task_id: None,
+            run_id: None,
+            scope: checkout.clone(),
+            source: "approval".into(),
+            approval_id: None,
+            expires_at_ms,
+            revoked_at_ms: None,
+            created_at_ms: now_ms(),
+        };
+        assert!(grant_row_covers(
+            &row(Some(now_ms() + 24 * 60 * 60 * 1000)),
+            &inside
+        ));
+        assert!(!grant_row_covers(&row(None), &inside));
+        assert!(!grant_row_covers(
+            &row(Some(now_ms() + 100 * 365 * 24 * 60 * 60 * 1000)),
+            &inside
+        ));
     }
 
     #[test]

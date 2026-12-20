@@ -95,6 +95,7 @@ pub const RUN_RESUMABLE: &[&str] = &[
 pub const RUN_FORCE_RESUMABLE: &[&str] = &["succeeded_verified", "failed_verification"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Budget {
     #[serde(default = "default_max_model_steps")]
     pub max_model_steps: u64,
@@ -344,22 +345,116 @@ pub fn parse_verification_json(text: &str) -> Result<Vec<VerificationSpec>, Stri
     serde_json::from_str(text).map_err(|e| format!("corrupt verification_json: {e}"))
 }
 
-pub fn parse_routing_json(text: &str) -> Result<Value, String> {
-    let value: Value =
-        serde_json::from_str(text).map_err(|e| format!("corrupt routing_json: {e}"))?;
-    if !value.is_object() {
-        return Err("corrupt routing_json: not a JSON object".to_string());
+/// Nested `routing` keys the executor actually reads (M9).
+/// Anything else is an unknown field: a typo must 400 by name,
+/// never silently drop a constraint the caller asked for.
+pub const ROUTING_KEYS: &[&str] = &[
+    "minimum_tier",
+    "allowed_entries",
+    "denied_entries",
+    "requires_vision",
+    "minimum_context_tokens",
+    "max_attempts",
+    "requested_model",
+    "pinned_entry",
+    "provider",
+    "pinned_model",
+    "model",
+    "local_first",
+    "allow_unknown_cost",
+    "max_estimated_cost_usd",
+];
+
+/// Validate a routing object: allowlisted keys only, every
+/// value the type the executor expects (wrong type is an
+/// error naming `routing.<key>`, never a silent default).
+/// `null` means unset for every key.
+pub fn validate_routing_value(value: &Value) -> Result<(), String> {
+    let Some(obj) = value.as_object() else {
+        return Err("routing must be a JSON object".to_string());
+    };
+    for key in obj.keys() {
+        if !ROUTING_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "unknown routing field '{key}' (known: {})",
+                ROUTING_KEYS.join(", ")
+            ));
+        }
     }
-    if let Some(tier) = value.get("minimum_tier") {
+    let present = |key: &str| obj.get(key).filter(|v| !v.is_null());
+    if let Some(tier) = present("minimum_tier") {
         match tier.as_str() {
             Some(t) if valid_minimum_tier(t) => {}
             _ => {
                 return Err(format!(
-                    "corrupt routing_json: invalid minimum_tier {tier}; expected one of {MINIMUM_TIERS:?}"
+                    "routing.minimum_tier must be one of {MINIMUM_TIERS:?}; got {tier}"
                 ))
             }
         }
     }
+    for key in ["allowed_entries", "denied_entries"] {
+        if let Some(v) = present(key) {
+            let ok = v
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .all(|item| item.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false))
+                })
+                .unwrap_or(false);
+            if !ok {
+                return Err(format!(
+                    "routing.{key} must be an array of non-empty strings"
+                ));
+            }
+        }
+    }
+    for key in ["requires_vision", "local_first", "allow_unknown_cost"] {
+        if let Some(v) = present(key) {
+            if !v.is_boolean() {
+                return Err(format!("routing.{key} must be a boolean; got {v}"));
+            }
+        }
+    }
+    for key in ["minimum_context_tokens", "max_attempts"] {
+        if let Some(v) = present(key) {
+            match v.as_u64() {
+                Some(n) if n > 0 => {}
+                _ => return Err(format!("routing.{key} must be a positive integer; got {v}")),
+            }
+        }
+    }
+    for key in [
+        "requested_model",
+        "pinned_entry",
+        "provider",
+        "pinned_model",
+        "model",
+    ] {
+        if let Some(v) = present(key) {
+            match v.as_str() {
+                Some(text) if !text.trim().is_empty() => {}
+                _ => return Err(format!("routing.{key} must be a non-empty string; got {v}")),
+            }
+        }
+    }
+    if let Some(v) = present("max_estimated_cost_usd") {
+        match v.as_f64() {
+            Some(cost) if cost.is_finite() && cost >= 0.0 => {}
+            _ => {
+                return Err(format!(
+                    "routing.max_estimated_cost_usd must be a finite number >= 0; got {v}"
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_routing_json(text: &str) -> Result<Value, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| format!("corrupt routing_json: {e}"))?;
+    validate_routing_value(&value).map_err(|e| format!("corrupt routing_json: {e}"))?;
     Ok(value)
 }
 
@@ -478,9 +573,33 @@ pub struct GrantRow {
     pub created_at_ms: i64,
 }
 
+/// Hard ceiling on grant lifetime (seam 6): no grant minted or
+/// honored lives longer than 30 days from creation. The default
+/// checkout/always lifetime is 24h; 30d is the outer bound.
+pub const MAX_GRANT_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+pub const DEFAULT_GRANT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
 impl GrantRow {
     pub fn is_active(&self, at_ms: i64) -> bool {
         self.revoked_at_ms.is_none() && self.expires_at_ms.map(|exp| exp > at_ms).unwrap_or(true)
+    }
+
+    /// Active *and* enforcement-grade (seam 6): well-formed
+    /// scope, an expiry present (pre-fix expiry-less rows never
+    /// cover a call), expiry in the future, and total lifetime
+    /// at most 30 days (a 100-year probe row covers nothing).
+    pub fn is_enforceable(&self, at_ms: i64) -> bool {
+        if self.revoked_at_ms.is_some() || !self.scope.is_well_formed() {
+            return false;
+        }
+        match self.expires_at_ms {
+            Some(exp) => {
+                exp > at_ms
+                    && exp.saturating_sub(self.created_at_ms) <= MAX_GRANT_TTL_MS
+                    && exp.saturating_sub(at_ms) <= MAX_GRANT_TTL_MS
+            }
+            None => false,
+        }
     }
 }
 
@@ -566,37 +685,231 @@ impl Default for KernelConfig {
 }
 
 impl KernelConfig {
-    /// Parse the `[kernel]` table from providers.toml-shaped config
-    /// text. Unknown/missing values keep spec defaults.
-    pub fn from_toml_str(text: &str) -> Self {
+    /// Validate a fully-built config. Called by
+    /// `KernelBuilder::build` so a programmatically invalid
+    /// config fails startup with a named error instead of
+    /// deadlocking the claim queue (writing cap 0) or expiring
+    /// live executors (lease <= heartbeat) while health stays ok.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_concurrent_runs == 0 {
+            return Err(
+                "kernel config invalid: max_concurrent_runs must be >= 1 (got 0)".to_string(),
+            );
+        }
+        if self.max_concurrent_writing_runs_per_repo == 0 {
+            return Err(
+                "kernel config invalid: max_concurrent_writing_runs_per_repo must be >= 1 (got 0)"
+                    .to_string(),
+            );
+        }
+        if self.heartbeat_secs == 0 {
+            return Err("kernel config invalid: heartbeat_secs must be >= 1 (got 0)".to_string());
+        }
+        if self.lease_secs <= self.heartbeat_secs {
+            return Err(format!(
+                "kernel config invalid: lease_secs ({}) must be > heartbeat_secs ({})",
+                self.lease_secs, self.heartbeat_secs
+            ));
+        }
+        if self.approval_timeout_secs == 0 {
+            return Err(
+                "kernel config invalid: approval_timeout_secs must be >= 1 (got 0)".to_string(),
+            );
+        }
+        if self.artifact_cap_bytes == 0 {
+            return Err(
+                "kernel config invalid: artifact_cap_bytes must be >= 1 (got 0)".to_string(),
+            );
+        }
+        if self.model_output_cap_bytes == 0 {
+            return Err(
+                "kernel config invalid: model_output_cap_bytes must be >= 1 (got 0)".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Parse the `[kernel]` table from providers.toml-shaped
+    /// config text. Missing table/keys keep documented defaults;
+    /// anything present but wrong — unparseable toml, `[kernel]`
+    /// not a table, unknown keys, non-integer or non-positive
+    /// values, lease <= heartbeat — is a named error, never a
+    /// silent default (a typo'd cap must not become a deadlock
+    /// or an unbounded scheduler).
+    pub fn from_toml_str(text: &str) -> Result<Self, String> {
+        const KNOWN_KEYS: &[&str] = &[
+            "max_concurrent_runs",
+            "max_concurrent_writing_runs_per_repo",
+            "lease_secs",
+            "heartbeat_secs",
+            "approval_timeout_secs",
+            "verification_repair_loops",
+        ];
+        let value: toml::Value = text
+            .parse()
+            .map_err(|e| format!("kernel config invalid: toml parse failed: {e}"))?;
         let mut cfg = Self::default();
-        let Ok(value) = text.parse::<toml::Value>() else {
-            return cfg;
+        let Some(kernel_value) = value.get("kernel") else {
+            return Ok(cfg);
         };
-        let Some(table) = value.get("kernel").and_then(|v| v.as_table()) else {
-            return cfg;
+        let table = kernel_value
+            .as_table()
+            .ok_or_else(|| "kernel config invalid: [kernel] must be a table".to_string())?;
+        for key in table.keys() {
+            if !KNOWN_KEYS.contains(&key.as_str()) {
+                return Err(format!(
+                    "kernel config invalid: unknown [kernel] key '{key}' (known: {})",
+                    KNOWN_KEYS.join(", ")
+                ));
+            }
+        }
+        let get_positive = |key: &str| -> Result<Option<i64>, String> {
+            match table.get(key) {
+                None => Ok(None),
+                Some(v) => {
+                    let n = v.as_integer().ok_or_else(|| {
+                        format!(
+                            "kernel config invalid: [kernel] {key} must be a positive integer (got {})",
+                            v.type_str()
+                        )
+                    })?;
+                    if n <= 0 {
+                        return Err(format!(
+                            "kernel config invalid: [kernel] {key} must be >= 1 (got {n})"
+                        ));
+                    }
+                    Ok(Some(n))
+                }
+            }
         };
-        let get_u = |key: &str| {
-            table
-                .get(key)
-                .and_then(|v| v.as_integer())
-                .filter(|v| *v > 0)
-        };
-        if let Some(v) = get_u("max_concurrent_runs") {
+        if let Some(v) = get_positive("max_concurrent_runs")? {
             cfg.max_concurrent_runs = v as usize;
         }
-        if let Some(v) = get_u("max_concurrent_writing_runs_per_repo") {
+        if let Some(v) = get_positive("max_concurrent_writing_runs_per_repo")? {
             cfg.max_concurrent_writing_runs_per_repo = v as usize;
         }
-        if let Some(v) = get_u("lease_secs") {
+        if let Some(v) = get_positive("lease_secs")? {
             cfg.lease_secs = v as u64;
         }
-        if let Some(v) = get_u("heartbeat_secs") {
+        if let Some(v) = get_positive("heartbeat_secs")? {
             cfg.heartbeat_secs = v as u64;
         }
-        if let Some(v) = get_u("approval_timeout_secs") {
+        if let Some(v) = get_positive("approval_timeout_secs")? {
             cfg.approval_timeout_secs = v as u64;
         }
-        cfg
+        // Repair-loop count is global kernel config (M10), not
+        // task policy; 0 is meaningful (no repair attempts).
+        if let Some(v) = table.get("verification_repair_loops") {
+            let n = v.as_integer().ok_or_else(|| {
+                format!(
+                    "kernel config invalid: [kernel] verification_repair_loops must be a non-negative integer (got {})",
+                    v.type_str()
+                )
+            })?;
+            if n < 0 {
+                return Err(format!(
+                    "kernel config invalid: [kernel] verification_repair_loops must be >= 0 (got {n})"
+                ));
+            }
+            cfg.verification_repair_loops = n as usize;
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod kernel_config_tests {
+    use super::*;
+
+    #[test]
+    fn config_defaults_and_valid_table_preserved() {
+        let cfg = KernelConfig::from_toml_str("").unwrap();
+        assert_eq!(cfg.max_concurrent_runs, 4);
+        assert_eq!(cfg.max_concurrent_writing_runs_per_repo, 4);
+        assert_eq!(cfg.lease_secs, 30);
+        assert_eq!(cfg.heartbeat_secs, 5);
+        assert_eq!(cfg.approval_timeout_secs, 86_400);
+        assert_eq!(cfg.verification_repair_loops, 1);
+        // M10: repair loops are global toml config; 0 disables.
+        let cfg = KernelConfig::from_toml_str("[kernel]\nverification_repair_loops = 0\n").unwrap();
+        assert_eq!(cfg.verification_repair_loops, 0);
+        let err = KernelConfig::from_toml_str("[kernel]\nverification_repair_loops = -1\n")
+            .err()
+            .unwrap();
+        assert!(err.contains("verification_repair_loops"), "{err}");
+        // No [kernel] table: other tables are not our business.
+        let cfg = KernelConfig::from_toml_str("[routing]\nfoo = 1\n").unwrap();
+        assert_eq!(cfg.max_concurrent_runs, 4);
+        let cfg = KernelConfig::from_toml_str(
+            "[kernel]\nmax_concurrent_runs = 2\nlease_secs = 60\nheartbeat_secs = 10\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.max_concurrent_runs, 2);
+        assert_eq!(cfg.lease_secs, 60);
+        assert_eq!(cfg.heartbeat_secs, 10);
+        // Untouched keys keep defaults.
+        assert_eq!(cfg.max_concurrent_writing_runs_per_repo, 4);
+        assert_eq!(cfg.approval_timeout_secs, 86_400);
+    }
+
+    #[test]
+    fn config_unknown_key_and_bad_types_named() {
+        let err = KernelConfig::from_toml_str("[kernel]\nmax_concurent_runs = 2\n")
+            .err()
+            .unwrap();
+        assert!(err.contains("max_concurent_runs"), "{err}");
+        let err = KernelConfig::from_toml_str("[kernel]\nmax_concurrent_runs = \"four\"\n")
+            .err()
+            .unwrap();
+        assert!(err.contains("max_concurrent_runs"), "{err}");
+        let err = KernelConfig::from_toml_str("[kernel]\nlease_secs = 1.5\n")
+            .err()
+            .unwrap();
+        assert!(err.contains("lease_secs"), "{err}");
+        let err = KernelConfig::from_toml_str("kernel = 3\n").err().unwrap();
+        assert!(err.contains("[kernel]"), "{err}");
+        let err = KernelConfig::from_toml_str("[kernel\n").err().unwrap();
+        assert!(err.contains("toml"), "{err}");
+    }
+
+    #[test]
+    fn config_non_positive_caps_and_lease_order_named() {
+        for (text, key) in [
+            ("[kernel]\nmax_concurrent_runs = 0\n", "max_concurrent_runs"),
+            (
+                "[kernel]\nmax_concurrent_writing_runs_per_repo = 0\n",
+                "max_concurrent_writing_runs_per_repo",
+            ),
+            ("[kernel]\nheartbeat_secs = 0\n", "heartbeat_secs"),
+            (
+                "[kernel]\napproval_timeout_secs = -5\n",
+                "approval_timeout_secs",
+            ),
+        ] {
+            let err = KernelConfig::from_toml_str(text).err().unwrap();
+            assert!(err.contains(key), "{text} -> {err}");
+        }
+        // lease == heartbeat and lease < heartbeat both refuse,
+        // including against the default heartbeat.
+        let err = KernelConfig::from_toml_str("[kernel]\nlease_secs = 5\nheartbeat_secs = 5\n")
+            .err()
+            .unwrap();
+        assert!(err.contains("lease_secs"), "{err}");
+        let err = KernelConfig::from_toml_str("[kernel]\nlease_secs = 3\n")
+            .err()
+            .unwrap();
+        assert!(err.contains("lease_secs"), "{err}");
+        // Programmatic validation catches the same shapes.
+        let cfg = KernelConfig {
+            max_concurrent_writing_runs_per_repo: 0,
+            ..KernelConfig::default()
+        };
+        assert!(cfg
+            .validate()
+            .err()
+            .unwrap()
+            .contains("max_concurrent_writing_runs_per_repo"));
+        assert!(KernelConfig::default().validate().is_ok());
     }
 }

@@ -263,6 +263,18 @@ impl From<rusqlite::Error> for StoreError {
 
 pub type StoreResult<T> = std::result::Result<T, StoreError>;
 
+/// Outcome of `KernelStore::try_admit_run`: approval re-entry
+/// either holds a slot (transition committed), waits queued in
+/// `waiting_approval` because a cap is full, or discovers the
+/// run was cancelled / already terminal while parked.
+#[derive(Debug, Clone)]
+pub enum Admission {
+    Admitted(RunRow),
+    Queued { reason: String },
+    Cancelled,
+    Terminal(String),
+}
+
 fn other<T>(r: Result<T>) -> StoreResult<T> {
     r.map_err(StoreError::Other)
 }
@@ -947,39 +959,40 @@ fn command_hash(parts: &[&str]) -> String {
     sha256_hex(parts.join("\u{1f}").as_bytes())
 }
 
-/// Reject degenerate grant scopes at mint time (H2): an empty
-/// scope is a wildcard under any matching semantics, and an
-/// empty path matches everything under prefix rules.
-fn validate_grant_scope(scope: &GrantScope) -> StoreResult<()> {
-    if scope.tool_name.is_none()
-        && scope.risk_class.is_none()
-        && scope.path.is_none()
-        && scope.network_destination.is_none()
-        && scope.max_estimated_cost_usd.is_none()
-        && scope.capability.is_none()
-    {
-        return Err(StoreError::Validation(
-            "grant scope is empty; an empty scope would match everything".into(),
-        ));
-    }
-    if let Some(path) = &scope.path {
-        if path.trim().is_empty() {
-            return Err(StoreError::Validation(
-                "grant scope path must not be empty".into(),
-            ));
+/// Already-active identical checkout grant (task/run NULL,
+/// same capability+path, enforceable), if one exists.
+fn active_checkout_grant_tx(
+    tx: &Transaction,
+    scope: &GrantScope,
+    at_ms: i64,
+) -> StoreResult<Option<GrantRow>> {
+    let mut stmt = tx.prepare(
+        "SELECT * FROM grants WHERE task_id IS NULL AND run_id IS NULL AND revoked_at_ms IS NULL ORDER BY created_at_ms",
+    )?;
+    let rows = stmt.query_map([], grant_from_row)?;
+    for row in rows {
+        let grant = row?;
+        if grant.scope == *scope && grant.is_enforceable(at_ms) {
+            return Ok(Some(grant));
         }
     }
-    if let Some(cap) = scope.max_estimated_cost_usd {
-        if !cap.is_finite() || cap < 0.0 {
-            return Err(StoreError::Validation(
-                "grant scope max_estimated_cost_usd must be finite and non-negative".into(),
-            ));
-        }
-    }
-    Ok(())
+    Ok(None)
 }
 
-/// Run/task grants minted through the store must expire (H2).
+/// Reject degenerate grant scopes at mint time (seam 6): the
+/// store enforces exactly the well-formedness the executor
+/// honors — empty/root-path/capability-only (non-checkout)/
+/// destructive-without-hash scopes never persist.
+fn validate_grant_scope(scope: &GrantScope) -> StoreResult<()> {
+    match scope.well_formed_error() {
+        Some(reason) => Err(StoreError::Validation(reason)),
+        None => Ok(()),
+    }
+}
+
+/// Grants minted through the store must expire, at most 30
+/// days out (seam 6: a 100-year expiry is rejected at mint,
+/// not merely ignored at enforcement).
 fn require_grant_expiry(expires_at_ms: Option<i64>, what: &str) -> StoreResult<i64> {
     match expires_at_ms {
         None => Err(StoreError::Validation(format!(
@@ -987,6 +1000,9 @@ fn require_grant_expiry(expires_at_ms: Option<i64>, what: &str) -> StoreResult<i
         ))),
         Some(exp) if exp <= now_ms() => Err(StoreError::Validation(format!(
             "{what} expiry {exp} is not in the future"
+        ))),
+        Some(exp) if exp > now_ms() + MAX_GRANT_TTL_MS => Err(StoreError::Validation(format!(
+            "{what} expiry {exp} exceeds the 30-day grant ceiling"
         ))),
         Some(exp) => Ok(exp),
     }
@@ -997,63 +1013,10 @@ fn require_grant_expiry(expires_at_ms: Option<i64>, what: &str) -> StoreResult<i
 /// is a 400-able Validation error, never a silent downgrade.
 fn validate_create_request(req: &CreateTaskRequest) -> StoreResult<()> {
     let routing = req.merged_routing();
-    if !routing.is_object() {
-        return Err(StoreError::Validation(
-            "routing must be a JSON object".into(),
-        ));
-    }
-    if let Some(tier) = routing.get("minimum_tier") {
-        match tier.as_str() {
-            Some(t) if valid_minimum_tier(t) => {}
-            _ => {
-                return Err(StoreError::Validation(format!(
-                    "invalid minimum_tier {tier}; expected one of {MINIMUM_TIERS:?}"
-                )))
-            }
-        }
-    }
-    for key in ["allowed_entries", "denied_entries"] {
-        if let Some(value) = routing.get(key) {
-            let ok = value
-                .as_array()
-                .map(|items| items.iter().all(|item| item.is_string()))
-                .unwrap_or(false);
-            if !ok {
-                return Err(StoreError::Validation(format!(
-                    "routing.{key} must be an array of strings"
-                )));
-            }
-        }
-    }
-    if let Some(value) = routing.get("requires_vision") {
-        if !value.is_boolean() {
-            return Err(StoreError::Validation(
-                "routing.requires_vision must be a boolean".into(),
-            ));
-        }
-    }
-    for key in ["minimum_context_tokens", "max_attempts"] {
-        if let Some(value) = routing.get(key) {
-            match value.as_u64() {
-                Some(n) if n > 0 => {}
-                _ => {
-                    return Err(StoreError::Validation(format!(
-                        "routing.{key} must be a positive integer"
-                    )))
-                }
-            }
-        }
-    }
-    if let Some(value) = routing.get("requested_model") {
-        match value.as_str() {
-            Some(model) if !model.trim().is_empty() => {}
-            _ => {
-                return Err(StoreError::Validation(
-                    "routing.requested_model must be a non-empty string".into(),
-                ))
-            }
-        }
-    }
+    // Nested routing keys allowlisted + typed (M9): unknown
+    // nested field or wrong-typed value is a named 400, never
+    // a silent drop/default.
+    validate_routing_value(&routing).map_err(StoreError::Validation)?;
     for spec in &req.verification {
         if spec.name.trim().is_empty() {
             return Err(StoreError::Validation(
@@ -1113,7 +1076,13 @@ fn session_conflict(session_id: &str, active: &RunRow) -> StoreError {
 
 impl KernelStore {
     fn create_request_hash(req: &CreateTaskRequest) -> String {
-        sha256_hex(serde_json::to_string(req).unwrap_or_default().as_bytes())
+        // Grant expiry is server-computed for explicit
+        // checkout-grant creates (now + 24h); excluding it
+        // keeps a same-key retry replaying instead of
+        // conflicting on a fresh timestamp.
+        let mut req = req.clone();
+        req.grant_expires_at_ms = None;
+        sha256_hex(serde_json::to_string(&req).unwrap_or_default().as_bytes())
     }
 
     /// Idempotency replay for create, checked before repo/workspace
@@ -1226,12 +1195,26 @@ impl KernelStore {
             ],
         )?;
         for scope in &req.grants {
+            // Checkout-scoped grants persist task/run NULL so
+            // they cover later tasks/turns in the same checkout
+            // until expiry/revoke (seam 5); an already-active
+            // identical checkout grant is reused, not duplicated.
+            if scope.is_checkout_scope() {
+                if let Some(existing) = active_checkout_grant_tx(&tx, scope, now)? {
+                    let _ = existing;
+                    continue;
+                }
+            }
             let grant_id = new_id("grant");
             tx.execute(
                 "INSERT INTO grants(id, task_id, run_id, scope_json, source, expires_at_ms, created_at_ms) VALUES(?1, ?2, NULL, ?3, 'cli', ?4, ?5)",
                 params![
                     grant_id,
-                    task_id,
+                    if scope.is_checkout_scope() {
+                        None::<String>
+                    } else {
+                        Some(task_id.clone())
+                    },
                     serde_json::to_string(scope).unwrap_or_else(|_| "{}".into()),
                     req.grant_expires_at_ms,
                     now
@@ -1248,6 +1231,7 @@ impl KernelStore {
                     "grant_id": grant_id,
                     "scope": scope,
                     "source": "cli",
+                    "grant_for": if scope.is_checkout_scope() { "checkout" } else { "task" },
                     "expires_at_ms": req.grant_expires_at_ms,
                 }),
             )?;
@@ -1911,22 +1895,165 @@ impl KernelStore {
             .count() as i64)
     }
 
+    /// Atomically re-acquire admission for a waiting-approval
+    /// run (verdict 3 / H10): global `max_concurrent_runs` and
+    /// the per-repo / exclusive-workspace writing bucket are
+    /// checked and the transition to `target_status`
+    /// (preparing/running/verifying) commits in ONE
+    /// transaction, adopting boot_id/worker/lease/heartbeat in
+    /// the same transaction (H8). Check-then-transition in
+    /// separate store calls let two approved same-bucket runs
+    /// both run; this is the only re-entry path. When a cap is
+    /// full the run stays `waiting_approval` (`Queued`) and the
+    /// caller polls — queued re-entry waits, never
+    /// over-admits. A run already in an active status already
+    /// holds its slot and is re-adopted in place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_admit_run(
+        &self,
+        run_id: &str,
+        target_status: &str,
+        worker_id: &str,
+        boot_id: &str,
+        lease_ms: i64,
+        max_concurrent_runs: usize,
+        max_writing_per_repo: usize,
+        reason: &str,
+    ) -> StoreResult<Admission> {
+        if !matches!(target_status, "preparing" | "running" | "verifying") {
+            return Err(StoreError::Validation(format!(
+                "admission target must be preparing/running/verifying (got {target_status})"
+            )));
+        }
+        if max_concurrent_runs == 0 || max_writing_per_repo == 0 {
+            return Err(StoreError::Validation(
+                "admission caps must be >= 1 (max_concurrent_runs and max_concurrent_writing_runs_per_repo)"
+                    .to_string(),
+            ));
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        self.reconcile_cancel_requested_tx(&tx)?;
+        let run = get_run_tx(&tx, run_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
+        if run.cancel_requested || run.status == "cancelled" {
+            tx.commit()?;
+            return Ok(Admission::Cancelled);
+        }
+        if run_is_terminal(&run.status) {
+            tx.commit()?;
+            return Ok(Admission::Terminal(run.status));
+        }
+        let already_active = matches!(run.status.as_str(), "preparing" | "running" | "verifying");
+        if !already_active && run.status != "waiting_approval" {
+            return Err(StoreError::InvalidTransition(format!(
+                "run {run_id} is {}; only waiting_approval runs re-enter through admission",
+                run.status
+            )));
+        }
+        if !already_active {
+            let active: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM runs
+                 WHERE status IN ('preparing','running','verifying') AND id != ?1",
+                params![run_id],
+                |row| row.get(0),
+            )?;
+            if active as usize >= max_concurrent_runs {
+                tx.commit()?;
+                return Ok(Admission::Queued {
+                    reason: format!(
+                        "global max_concurrent_runs {max_concurrent_runs} reached ({active} active)"
+                    ),
+                });
+            }
+            let task = get_task_tx(&tx, &run.task_id)?
+                .ok_or_else(|| StoreError::NotFound(run.task_id.clone()))?;
+            if let Some((bucket, limit)) = writing_bucket(
+                &task.workspace_mode,
+                task.repo_key.as_deref(),
+                task.repo_path.as_deref(),
+                run.workspace_path.as_deref(),
+            ) {
+                let limit = if limit == usize::MAX {
+                    max_writing_per_repo
+                } else {
+                    limit
+                };
+                let occupied = active_writing_buckets_tx(&tx, Some(run_id))?
+                    .iter()
+                    .filter(|b| *b == &bucket)
+                    .count();
+                if occupied >= limit {
+                    tx.commit()?;
+                    return Ok(Admission::Queued {
+                        reason: format!("writing bucket full ({occupied}/{limit} active writers)"),
+                    });
+                }
+            }
+        }
+        let now = now_ms();
+        tx.execute(
+            "UPDATE runs SET worker_id = ?1, boot_id = ?2,
+               lease_expires_at_ms = ?3, heartbeat_at_ms = ?4,
+               started_at_ms = COALESCE(started_at_ms, ?4)
+             WHERE id = ?5",
+            params![worker_id, boot_id, now + lease_ms, now, run_id],
+        )?;
+        if run.status != target_status {
+            self.transition_run_tx(
+                &tx,
+                &run,
+                target_status,
+                "kernel",
+                reason,
+                json!({
+                    "admission": true,
+                    "boot_id": boot_id,
+                    "lease_expires_at_ms": now + lease_ms,
+                }),
+            )?;
+        }
+        let admitted = get_run_tx(&tx, run_id)?.expect("admitted run exists");
+        tx.commit()?;
+        Ok(Admission::Admitted(admitted))
+    }
+
     /// Transactionally claim the next queued run honoring the
-    /// per-repo writing limit and existing-checkout/shared-
-    /// workspace exclusivity (M14). Candidates are scanned in
-    /// priority order in batches until one is claimable, so
-    /// capped runs never head-of-line block claimable ones
-    /// behind them. Returns None when nothing claimable.
+    /// global concurrency cap, the per-repo writing limit, and
+    /// existing-checkout/shared-workspace exclusivity (M14).
+    /// The global cap is checked inside the claim transaction:
+    /// checking `active_run_count` in a separate call raced
+    /// approval re-entry admission and could over-admit.
+    /// Candidates are scanned in priority order in batches
+    /// until one is claimable, so capped runs never
+    /// head-of-line block claimable ones behind them. Returns
+    /// None when nothing claimable.
     pub fn claim_next_run(
         &self,
         worker_id: &str,
         boot_id: &str,
         lease_ms: i64,
+        max_concurrent_runs: usize,
         max_writing_per_repo: usize,
     ) -> StoreResult<Option<RunRow>> {
+        if max_concurrent_runs == 0 || max_writing_per_repo == 0 {
+            return Err(StoreError::Validation(
+                "claim caps must be >= 1 (max_concurrent_runs and max_concurrent_writing_runs_per_repo)"
+                    .to_string(),
+            ));
+        }
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         self.reconcile_cancel_requested_tx(&tx)?;
+        let active: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM runs WHERE status IN ('preparing','running','verifying')",
+            [],
+            |row| row.get(0),
+        )?;
+        if active as usize >= max_concurrent_runs {
+            tx.commit()?;
+            return Ok(None);
+        }
         let occupied = active_writing_buckets_tx(&tx, None)?;
         let mut offset: i64 = 0;
         loop {
@@ -2056,14 +2183,28 @@ impl KernelStore {
         actor: &str,
         idempotency_key: Option<&str>,
     ) -> StoreResult<RunRow> {
+        Ok(self
+            .request_cancel_with_key_seq(run_id, actor, idempotency_key)?
+            .0)
+    }
+
+    /// Cancel plus the seq of this command's own
+    /// `run.cancel_requested` event (None for duplicate/
+    /// terminal no-op cancels, which append nothing).
+    pub fn request_cancel_with_key_seq(
+        &self,
+        run_id: &str,
+        actor: &str,
+        idempotency_key: Option<&str>,
+    ) -> StoreResult<(RunRow, Option<i64>)> {
         let request_hash = command_hash(&["cancel_run", run_id, actor]);
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         if let Some(key) = idempotency_key {
-            if command_replay_tx(&tx, key, &request_hash)?.is_some() {
+            if let Some(resp) = command_replay_tx(&tx, key, &request_hash)? {
                 let run = get_run_tx(&tx, run_id)?
                     .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
-                return Ok(run);
+                return Ok((run, resp["event_seq"].as_i64()));
             }
         }
         let run = get_run_tx(&tx, run_id)?
@@ -2080,7 +2221,7 @@ impl KernelStore {
                 )?;
                 tx.commit()?;
             }
-            return Ok(run);
+            return Ok((run, None));
         }
         if run.cancel_requested {
             // Duplicate cancel of an active run: already flagged
@@ -2096,13 +2237,13 @@ impl KernelStore {
                 )?;
                 tx.commit()?;
             }
-            return Ok(run);
+            return Ok((run, None));
         }
         tx.execute(
             "UPDATE runs SET cancel_requested = 1 WHERE id = ?1",
             params![run_id],
         )?;
-        self.append_event_tx(
+        let seq = self.append_event_tx(
             &tx,
             Some(&run.task_id),
             Some(run_id),
@@ -2134,11 +2275,11 @@ impl KernelStore {
                 "cancel_run",
                 Some(run_id),
                 &request_hash,
-                json!({"run_id": run_id, "status": updated.status}),
+                json!({"run_id": run_id, "status": updated.status, "event_seq": seq}),
             )?;
         }
         tx.commit()?;
-        Ok(updated)
+        Ok((updated, Some(seq)))
     }
 
     /// Queue a human message for a run (M11): terminal runs
@@ -2225,6 +2366,24 @@ impl KernelStore {
         fresh_worktree: bool,
         force: bool,
     ) -> StoreResult<(RunRow, bool)> {
+        let (run, replayed, _seq) = self.queue_resume_run_with_options_seq(
+            from_run_id,
+            idempotency_key,
+            fresh_worktree,
+            force,
+        )?;
+        Ok((run, replayed))
+    }
+
+    /// Resume plus the seq of this command's own
+    /// `run.resumed` event (replay returns the original seq).
+    pub fn queue_resume_run_with_options_seq(
+        &self,
+        from_run_id: &str,
+        idempotency_key: Option<&str>,
+        fresh_worktree: bool,
+        force: bool,
+    ) -> StoreResult<(RunRow, bool, Option<i64>)> {
         let request_hash = command_hash(&[
             "resume_run",
             from_run_id,
@@ -2238,7 +2397,7 @@ impl KernelStore {
                 let run_id = resp["run_id"].as_str().unwrap_or_default();
                 let run = get_run_tx(&tx, run_id)?
                     .ok_or_else(|| StoreError::NotFound(run_id.to_string()))?;
-                return Ok((run, true));
+                return Ok((run, true, resp["event_seq"].as_i64()));
             }
         }
         let from = get_run_tx(&tx, from_run_id)?
@@ -2267,6 +2426,24 @@ impl KernelStore {
         fresh_worktree: bool,
         force: bool,
     ) -> StoreResult<(RunRow, bool)> {
+        let (run, replayed, _seq) = self.queue_run_for_task_seq(
+            task_id,
+            from_run_id,
+            idempotency_key,
+            fresh_worktree,
+            force,
+        )?;
+        Ok((run, replayed))
+    }
+
+    pub fn queue_run_for_task_seq(
+        &self,
+        task_id: &str,
+        from_run_id: Option<&str>,
+        idempotency_key: Option<&str>,
+        fresh_worktree: bool,
+        force: bool,
+    ) -> StoreResult<(RunRow, bool, Option<i64>)> {
         let request_hash = command_hash(&[
             "queue_run_for_task",
             task_id,
@@ -2281,7 +2458,7 @@ impl KernelStore {
                 let run_id = resp["run_id"].as_str().unwrap_or_default();
                 let run = get_run_tx(&tx, run_id)?
                     .ok_or_else(|| StoreError::NotFound(run_id.to_string()))?;
-                return Ok((run, true));
+                return Ok((run, true, resp["event_seq"].as_i64()));
             }
         }
         let task = get_task_tx(&tx, task_id)?
@@ -2326,7 +2503,7 @@ impl KernelStore {
         force: bool,
         idempotency_key: Option<&str>,
         request_hash: &str,
-    ) -> StoreResult<(RunRow, bool)> {
+    ) -> StoreResult<(RunRow, bool, Option<i64>)> {
         if run_is_live(&from.status) {
             return Err(StoreError::InvalidTransition(format!(
                 "run {} is {} (live); cannot resume a live run",
@@ -2416,7 +2593,7 @@ impl KernelStore {
             "UPDATE tasks SET status = 'queued', updated_at_ms = ?1, completed_at_ms = NULL WHERE id = ?2",
             params![now, from.task_id],
         )?;
-        self.append_event_tx(
+        let seq = self.append_event_tx(
             tx,
             Some(&from.task_id),
             Some(&run_id),
@@ -2441,11 +2618,11 @@ impl KernelStore {
                 "resume_run",
                 Some(&run_id),
                 request_hash,
-                json!({"run_id": run_id}),
+                json!({"run_id": run_id, "event_seq": seq}),
             )?;
         }
         let run = get_run_tx(tx, &run_id)?.expect("inserted");
-        Ok((run, false))
+        Ok((run, false, Some(seq)))
     }
 
     pub fn active_run_for_session(&self, session_id: &str) -> StoreResult<Option<RunRow>> {
@@ -2457,6 +2634,48 @@ impl KernelStore {
                 run_from_row,
             )
             .optional()?)
+    }
+
+    /// Latest run (any status) bound to a web session, for
+    /// session-cache sync-from-checkpoint on load (M12).
+    pub fn latest_run_for_session(&self, session_id: &str) -> StoreResult<Option<RunRow>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT * FROM runs WHERE session_id = ?1 ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+                params![session_id],
+                run_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Generic idempotency replay/record for commands whose
+    /// effect lives outside a single store transaction
+    /// (process kill/input, M11). Callers serialize keyed
+    /// commands in-process; the record is the durable replay.
+    pub fn command_replay(&self, key: &str, request_hash: &str) -> StoreResult<Option<Value>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        command_replay_tx(&tx, key, request_hash)
+    }
+
+    pub fn command_record(
+        &self,
+        key: &str,
+        kind: &str,
+        target_id: Option<&str>,
+        request_hash: &str,
+        response: Value,
+    ) -> StoreResult<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        command_record_tx(&tx, key, kind, target_id, request_hash, response)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn command_request_hash(parts: &[&str]) -> String {
+        command_hash(parts)
     }
 
     // ---- tool calls ----
@@ -2647,6 +2866,52 @@ impl KernelStore {
             .optional()?)
     }
 
+    /// Latest non-tool approval (`tool_call_id IS NULL`) for
+    /// this run matching kind + requested scope + detail
+    /// exactly, in any decidable/decided state. Restart reuse
+    /// for approved-once prep/verification approvals: an
+    /// approved decision is reused instead of re-parking and
+    /// re-spending the human's answer, a pending one stays
+    /// answerable under its original expiry, and a
+    /// denied/expired one surfaces as that outcome instead of
+    /// being re-asked fresh past its timeout. Cancelled
+    /// approvals are not reused (the run was cancelled).
+    pub fn reusable_non_tool_approval(
+        &self,
+        run_id: &str,
+        kind: &str,
+        requested_scope_json: &str,
+        detail_json: &str,
+    ) -> StoreResult<Option<ApprovalRow>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT * FROM approvals
+                 WHERE run_id = ?1 AND tool_call_id IS NULL AND kind = ?2
+                   AND requested_scope_json = ?3 AND detail_json = ?4
+                   AND status IN ('pending','approved','denied','expired')
+                 ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+                params![run_id, kind, requested_scope_json, detail_json],
+                approval_from_row,
+            )
+            .optional()?)
+    }
+
+    /// All approvals recorded for a run, oldest first
+    /// (diagnostics/tests: restart reuse must not mint a
+    /// second approval for the same logical step).
+    pub fn approvals_for_run(&self, run_id: &str) -> StoreResult<Vec<ApprovalRow>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT * FROM approvals WHERE run_id = ?1 ORDER BY created_at_ms, rowid")?;
+        let rows = stmt.query_map(params![run_id], approval_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn decide_approval(
         &self,
         approval_id: &str,
@@ -2671,8 +2936,13 @@ impl KernelStore {
 
     /// Decide an approval (H2/H9/M11).
     ///
-    /// - `grant_for` must be "once" | "run" | "task"; anything
-    ///   else is a Validation error, not a silent "once".
+    /// - `grant_for` must be "once" | "run" | "task" |
+    ///   "checkout"; anything else is a Validation error, not
+    ///   a silent "once". "checkout" mints a task/run-NULL
+    ///   checkout-scoped grant (capability+path) that covers
+    ///   benign calls in that checkout across tasks/turns
+    ///   until expiry/revoke (seam 5); it is only valid when
+    ///   the requested scope is itself checkout-shaped.
     /// - Already approved/denied approvals return the existing
     ///   decision (idempotent re-decide, spec §7.10). Cancelled
     ///   approvals refuse with InvalidTransition, as does a
@@ -2684,7 +2954,8 @@ impl KernelStore {
     ///   requested scope (narrower or equal on every dimension
     ///   the request named; path may narrow to a subpath, cost
     ///   cap may only shrink). Wider scopes are Validation.
-    /// - Run/task grants require a future expiry.
+    /// - Run/task/checkout grants require a future expiry at
+    ///   most 30 days out.
     /// - With an idempotency key, replay returns the original
     ///   decision and key reuse with a different decision
     ///   conflicts; lookup precedes validation.
@@ -2700,6 +2971,34 @@ impl KernelStore {
         grant_expires_at_ms: Option<i64>,
         idempotency_key: Option<&str>,
     ) -> StoreResult<ApprovalRow> {
+        Ok(self
+            .decide_approval_with_key_seq(
+                approval_id,
+                approve,
+                decided_by,
+                note,
+                grant_scope,
+                grant_for,
+                grant_expires_at_ms,
+                idempotency_key,
+            )?
+            .0)
+    }
+
+    /// Decide plus the seq of this command's own decision
+    /// event (None for an already-decided no-op re-decide).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_approval_with_key_seq(
+        &self,
+        approval_id: &str,
+        approve: bool,
+        decided_by: &str,
+        note: Option<&str>,
+        grant_scope: Option<GrantScope>,
+        grant_for: &str,
+        grant_expires_at_ms: Option<i64>,
+        idempotency_key: Option<&str>,
+    ) -> StoreResult<(ApprovalRow, Option<i64>)> {
         let scope_json = grant_scope
             .as_ref()
             .map(|s| serde_json::to_string(s).unwrap_or_default())
@@ -2719,15 +3018,15 @@ impl KernelStore {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         if let Some(key) = idempotency_key {
-            if command_replay_tx(&tx, key, &request_hash)?.is_some() {
+            if let Some(resp) = command_replay_tx(&tx, key, &request_hash)? {
                 let approval = get_approval_tx(&tx, approval_id)?
                     .ok_or_else(|| StoreError::NotFound(format!("approval {approval_id}")))?;
-                return Ok(approval);
+                return Ok((approval, resp["event_seq"].as_i64()));
             }
         }
-        if !matches!(grant_for, "once" | "run" | "task") {
+        if !matches!(grant_for, "once" | "run" | "task" | "checkout") {
             return Err(StoreError::Validation(format!(
-                "invalid grant scope '{grant_for}'; expected once, run, or task"
+                "invalid grant scope '{grant_for}'; expected once, run, task, or checkout"
             )));
         }
         let approval = get_approval_tx(&tx, approval_id)?
@@ -2745,7 +3044,7 @@ impl KernelStore {
                     )?;
                     tx.commit()?;
                 }
-                return Ok(approval);
+                return Ok((approval, None));
             }
             "cancelled" => {
                 return Err(StoreError::InvalidTransition(format!(
@@ -2766,7 +3065,7 @@ impl KernelStore {
                     "UPDATE approvals SET status = 'expired', decided_at_ms = ?1 WHERE id = ?2",
                     params![now, approval_id],
                 )?;
-                self.append_event_tx(
+                let seq = self.append_event_tx(
                     &tx,
                     approval.task_id.as_deref(),
                     approval.run_id.as_deref(),
@@ -2782,14 +3081,15 @@ impl KernelStore {
                         "decide_approval",
                         Some(approval_id),
                         &request_hash,
-                        json!({"approval_id": approval_id, "status": "expired"}),
+                        json!({"approval_id": approval_id, "status": "expired", "event_seq": seq}),
                     )?;
                 }
                 tx.commit()?;
                 drop(conn);
-                return self
+                let approval = self
                     .get_approval(approval_id)?
-                    .ok_or_else(|| StoreError::NotFound(approval_id.to_string()));
+                    .ok_or_else(|| StoreError::NotFound(approval_id.to_string()))?;
+                return Ok((approval, Some(seq)));
             }
         }
         // Refuse decisions for terminal/cancel-requested runs
@@ -2812,6 +3112,11 @@ impl KernelStore {
                 }
             }
         }
+        if approve && grant_for != "once" && grant_scope.is_none() {
+            return Err(StoreError::Validation(format!(
+                "{grant_for} grant from approval requires an explicit grant scope"
+            )));
+        }
         if approve {
             if let Some(scope) = &grant_scope {
                 validate_grant_scope(scope)?;
@@ -2822,7 +3127,13 @@ impl KernelStore {
                         ))
                     })?;
                 validate_scope_subset(scope, &requested)?;
-                if grant_for == "run" || grant_for == "task" {
+                if grant_for == "checkout" && !scope.is_checkout_scope() {
+                    return Err(StoreError::Validation(
+                        "checkout grant requires a checkout-shaped scope (capability + checkout path)"
+                            .into(),
+                    ));
+                }
+                if matches!(grant_for, "run" | "task" | "checkout") {
                     require_grant_expiry(
                         grant_expires_at_ms,
                         &format!("{grant_for} grant from approval"),
@@ -2844,46 +3155,63 @@ impl KernelStore {
                 approval_id
             ],
         )?;
+        let mut minted_grant_id: Option<String> = None;
         if approve {
             if let Some(scope) = &grant_scope {
-                if grant_for == "run" || grant_for == "task" {
-                    let grant_id = new_id("grant");
-                    tx.execute(
-                        "INSERT INTO grants(id, task_id, run_id, scope_json, source, approval_id, expires_at_ms, created_at_ms)
-                         VALUES(?1, ?2, ?3, ?4, 'approval', ?5, ?6, ?7)",
-                        params![
-                            grant_id,
-                            approval.task_id,
-                            if grant_for == "run" {
-                                approval.run_id.clone()
-                            } else {
-                                None
-                            },
-                            serde_json::to_string(scope).unwrap_or_else(|_| "{}".into()),
-                            approval_id,
-                            grant_expires_at_ms,
-                            now
-                        ],
-                    )?;
-                    self.append_event_tx(
-                        &tx,
-                        approval.task_id.as_deref(),
-                        approval.run_id.as_deref(),
-                        "grant.created",
-                        "human",
-                        Some(decided_by),
-                        json!({
-                            "grant_id": grant_id,
-                            "approval_id": approval_id,
-                            "grant_for": grant_for,
-                            "scope": scope,
-                            "expires_at_ms": grant_expires_at_ms,
-                        }),
-                    )?;
+                if matches!(grant_for, "run" | "task" | "checkout") {
+                    // Reuse an identical active checkout grant
+                    // instead of stacking duplicates per turn.
+                    let existing = if grant_for == "checkout" {
+                        active_checkout_grant_tx(&tx, scope, now)?
+                    } else {
+                        None
+                    };
+                    if let Some(existing) = existing {
+                        minted_grant_id = Some(existing.id);
+                    } else {
+                        let grant_id = new_id("grant");
+                        tx.execute(
+                            "INSERT INTO grants(id, task_id, run_id, scope_json, source, approval_id, expires_at_ms, created_at_ms)
+                             VALUES(?1, ?2, ?3, ?4, 'approval', ?5, ?6, ?7)",
+                            params![
+                                grant_id,
+                                if grant_for == "checkout" {
+                                    None
+                                } else {
+                                    approval.task_id.clone()
+                                },
+                                if grant_for == "run" {
+                                    approval.run_id.clone()
+                                } else {
+                                    None
+                                },
+                                serde_json::to_string(scope).unwrap_or_else(|_| "{}".into()),
+                                approval_id,
+                                grant_expires_at_ms,
+                                now
+                            ],
+                        )?;
+                        self.append_event_tx(
+                            &tx,
+                            approval.task_id.as_deref(),
+                            approval.run_id.as_deref(),
+                            "grant.created",
+                            "human",
+                            Some(decided_by),
+                            json!({
+                                "grant_id": grant_id,
+                                "approval_id": approval_id,
+                                "grant_for": grant_for,
+                                "scope": scope,
+                                "expires_at_ms": grant_expires_at_ms,
+                            }),
+                        )?;
+                        minted_grant_id = Some(grant_id);
+                    }
                 }
             }
         }
-        self.append_event_tx(
+        let seq = self.append_event_tx(
             &tx,
             approval.task_id.as_deref(),
             approval.run_id.as_deref(),
@@ -2894,7 +3222,7 @@ impl KernelStore {
             },
             "human",
             Some(decided_by),
-            json!({"approval_id": approval_id, "grant_for": grant_for, "note": note}),
+            json!({"approval_id": approval_id, "grant_for": grant_for, "grant_id": minted_grant_id, "note": note}),
         )?;
         if let Some(key) = idempotency_key {
             command_record_tx(
@@ -2903,13 +3231,15 @@ impl KernelStore {
                 "decide_approval",
                 Some(approval_id),
                 &request_hash,
-                json!({"approval_id": approval_id, "status": status}),
+                json!({"approval_id": approval_id, "status": status, "event_seq": seq}),
             )?;
         }
         tx.commit()?;
         drop(conn);
-        self.get_approval(approval_id)?
-            .ok_or_else(|| StoreError::NotFound(approval_id.to_string()))
+        let approval = self
+            .get_approval(approval_id)?
+            .ok_or_else(|| StoreError::NotFound(approval_id.to_string()))?;
+        Ok((approval, Some(seq)))
     }
 
     /// Mint a grant directly (H2). The grant must bind to a
@@ -2952,8 +3282,16 @@ impl KernelStore {
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 id,
-                task_id,
-                run_id,
+                if scope.is_checkout_scope() {
+                    None
+                } else {
+                    Some(task_id)
+                },
+                if scope.is_checkout_scope() {
+                    None
+                } else {
+                    run_id
+                },
                 serde_json::to_string(scope).unwrap_or_else(|_| "{}".into()),
                 source,
                 expires,
@@ -2974,6 +3312,96 @@ impl KernelStore {
         Ok(grant)
     }
 
+    /// Mint or reuse the checkout-scoped grant for an explicit
+    /// recorded approval mode (`harness ui --yes`, cli
+    /// grant-at-create flag): task/run NULL, expiring,
+    /// revocable, evented. Returns (grant, minted).
+    pub fn ensure_checkout_grant(
+        &self,
+        scope: &GrantScope,
+        source: &str,
+        expires_at_ms: Option<i64>,
+    ) -> StoreResult<(GrantRow, bool)> {
+        validate_grant_scope(scope)?;
+        if !scope.is_checkout_scope() {
+            return Err(StoreError::Validation(
+                "checkout grant requires a checkout-shaped scope (capability + checkout path)"
+                    .into(),
+            ));
+        }
+        let expires = require_grant_expiry(expires_at_ms, "checkout grant")?;
+        let now = now_ms();
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        if let Some(existing) = active_checkout_grant_tx(&tx, scope, now)? {
+            return Ok((existing, false));
+        }
+        let id = new_id("grant");
+        tx.execute(
+            "INSERT INTO grants(id, task_id, run_id, scope_json, source, expires_at_ms, created_at_ms)
+             VALUES(?1, NULL, NULL, ?2, ?3, ?4, ?5)",
+            params![
+                id,
+                serde_json::to_string(scope).unwrap_or_else(|_| "{}".into()),
+                source,
+                expires,
+                now
+            ],
+        )?;
+        self.append_event_tx(
+            &tx,
+            None,
+            None,
+            "grant.created",
+            "human",
+            None,
+            json!({
+                "grant_id": id,
+                "scope": scope,
+                "source": source,
+                "grant_for": "checkout",
+                "expires_at_ms": expires,
+            }),
+        )?;
+        let grant = get_grant_tx(&tx, &id)?.expect("inserted");
+        tx.commit()?;
+        Ok((grant, true))
+    }
+
+    /// Active checkout grant covering `checkout` for
+    /// `capability`, if any (web turn approval-mode surfacing).
+    pub fn active_checkout_grant(
+        &self,
+        capability: &str,
+        checkout: &Path,
+    ) -> StoreResult<Option<GrantRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT * FROM grants WHERE task_id IS NULL AND run_id IS NULL AND revoked_at_ms IS NULL ORDER BY created_at_ms",
+        )?;
+        let rows = stmt.query_map([], grant_from_row)?;
+        let now = now_ms();
+        for row in rows {
+            let grant = row?;
+            if grant.is_enforceable(now)
+                && grant.scope.is_checkout_scope()
+                && grant.scope.capability.as_deref() == Some(capability)
+                && grant
+                    .scope
+                    .path
+                    .as_deref()
+                    .map(|path| {
+                        let bound = Path::new(path);
+                        checkout == bound || checkout.starts_with(bound)
+                    })
+                    .unwrap_or(false)
+            {
+                return Ok(Some(grant));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn get_grant(&self, grant_id: &str) -> StoreResult<Option<GrantRow>> {
         let conn = self.lock();
         Ok(conn
@@ -2985,16 +3413,65 @@ impl KernelStore {
             .optional()?)
     }
 
+    /// Grants applying to a run: task/run-bound grants plus
+    /// checkout-scoped grants (task/run NULL) whose path covers
+    /// this task's repo — those are the grants that persist
+    /// across web turns for the same checkout (seam 5).
     pub fn grants_for(&self, task_id: &str, run_id: &str) -> StoreResult<Vec<GrantRow>> {
         let conn = self.lock();
+        let repo_path: Option<String> = conn
+            .query_row(
+                "SELECT repo_path FROM tasks WHERE id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let repo_canonical = repo_path.as_deref().map(|repo| {
+            Path::new(repo)
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(repo))
+        });
         let mut stmt = conn.prepare(
-            "SELECT * FROM grants WHERE task_id = ?1 AND (run_id IS NULL OR run_id = ?2) ORDER BY created_at_ms",
+            "SELECT * FROM grants WHERE (task_id = ?1 AND (run_id IS NULL OR run_id = ?2))
+                OR (task_id IS NULL AND run_id IS NULL)
+             ORDER BY created_at_ms",
         )?;
         let rows = stmt.query_map(params![task_id, run_id], grant_from_row)?;
         let mut out = Vec::new();
         for row in rows {
+            let grant = row?;
+            if grant.task_id.is_none() {
+                // Checkout grant: only when it covers this
+                // task's checkout (never leak other checkouts'
+                // grants into a run's grant list).
+                let covers = match (&repo_canonical, grant.scope.path.as_deref()) {
+                    (Some(repo), Some(path)) if grant.scope.is_checkout_scope() => {
+                        let bound = Path::new(path);
+                        repo.as_path() == bound || repo.starts_with(bound)
+                    }
+                    _ => false,
+                };
+                if !covers {
+                    continue;
+                }
+            }
+            out.push(grant);
+        }
+        Ok(out)
+    }
+
+    /// All grants, newest last (checkout grants included, for
+    /// list/revoke surfaces without a task/run context).
+    pub fn list_grants(&self, limit: i64) -> StoreResult<Vec<GrantRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT * FROM grants ORDER BY created_at_ms DESC LIMIT ?1")?;
+        let rows = stmt.query_map(params![limit.clamp(1, 1000)], grant_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
             out.push(row?);
         }
+        out.reverse();
         Ok(out)
     }
 
@@ -3002,20 +3479,26 @@ impl KernelStore {
     /// same transaction. Idempotent: revoking an already-revoked
     /// grant returns false and appends nothing.
     pub fn revoke_grant(&self, grant_id: &str) -> StoreResult<bool> {
+        Ok(self.revoke_grant_seq(grant_id)?.0)
+    }
+
+    /// Revoke plus the seq of this command's own
+    /// `grant.revoked` event (None when nothing was revoked).
+    pub fn revoke_grant_seq(&self, grant_id: &str) -> StoreResult<(bool, Option<i64>)> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let grant = get_grant_tx(&tx, grant_id)?;
         let Some(grant) = grant else {
-            return Ok(false);
+            return Ok((false, None));
         };
         if grant.revoked_at_ms.is_some() {
-            return Ok(false);
+            return Ok((false, None));
         }
         tx.execute(
             "UPDATE grants SET revoked_at_ms = ?1 WHERE id = ?2 AND revoked_at_ms IS NULL",
             params![now_ms(), grant_id],
         )?;
-        self.append_event_tx(
+        let seq = self.append_event_tx(
             &tx,
             grant.task_id.as_deref(),
             grant.run_id.as_deref(),
@@ -3025,7 +3508,7 @@ impl KernelStore {
             json!({"grant_id": grant_id}),
         )?;
         tx.commit()?;
-        Ok(true)
+        Ok((true, Some(seq)))
     }
 
     /// Append a `grant.expired` event for every grant whose
@@ -3077,59 +3560,20 @@ impl KernelStore {
     }
 }
 
-/// Decided scope must be a subset of the requested scope (H2):
-/// every dimension the request named must be named by the
-/// decision with an equal-or-narrower value (path may narrow to
-/// a subpath, cost cap may only shrink, capability must match
-/// exactly). Extra restriction dimensions (path, cost cap) may
-/// be added; extra authorization dimensions (capability, tool,
-/// risk, network) the request never named may not.
+/// Decided scope must be a subset of the requested scope
+/// (seam 6): shared `GrantScope::is_subset_of` so store, http,
+/// and executor enforce identical dimension rules (command
+/// hash, path bounds, network, cost, capability, checkout
+/// shape). Wider scopes are Validation.
 fn validate_scope_subset(decided: &GrantScope, requested: &GrantScope) -> StoreResult<()> {
-    let wider = |dimension: &str| {
-        StoreError::Validation(format!(
-            "decided grant scope is wider than requested on {dimension}; only narrower scopes may be granted"
+    if decided.is_subset_of(requested) {
+        Ok(())
+    } else {
+        Err(StoreError::Validation(
+            "decided grant scope is wider than requested; only narrower scopes may be granted"
+                .into(),
         ))
-    };
-    if decided.capability != requested.capability {
-        return Err(wider("capability"));
     }
-    for (dimension, decided_value, requested_value) in [
-        ("tool_name", &decided.tool_name, &requested.tool_name),
-        ("risk_class", &decided.risk_class, &requested.risk_class),
-        (
-            "network_destination",
-            &decided.network_destination,
-            &requested.network_destination,
-        ),
-    ] {
-        match (decided_value, requested_value) {
-            (Some(d), Some(r)) if d == r => {}
-            (None, None) => {}
-            _ => return Err(wider(dimension)),
-        }
-    }
-    match (&decided.path, &requested.path) {
-        (Some(d), Some(r)) => {
-            let decided_path = Path::new(d);
-            let requested_path = Path::new(r);
-            if !(decided_path == requested_path || decided_path.starts_with(requested_path)) {
-                return Err(wider("path"));
-            }
-        }
-        (Some(_), None) => {} // added restriction narrows
-        (None, Some(_)) => return Err(wider("path")),
-        (None, None) => {}
-    }
-    match (
-        decided.max_estimated_cost_usd,
-        requested.max_estimated_cost_usd,
-    ) {
-        (Some(d), Some(r)) if d <= r => {}
-        (Some(_), None) => {}
-        (None, None) => {}
-        _ => return Err(wider("max_estimated_cost_usd")),
-    }
-    Ok(())
 }
 
 fn get_approval_tx(tx: &Transaction, id: &str) -> StoreResult<Option<ApprovalRow>> {
@@ -3378,6 +3822,24 @@ impl KernelStore {
         let mut stmt = conn
             .prepare("SELECT * FROM processes WHERE run_id = ?1 ORDER BY created_at_ms, rowid")?;
         let rows = stmt.query_map(params![run_id], process_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Every process spawned by any run of the task (H7):
+    /// required-process settle is task-wide, so a required
+    /// process from a prior run cannot be bypassed by resuming
+    /// into a new run that never spawned it.
+    pub fn processes_for_task(&self, task_id: &str) -> StoreResult<Vec<ProcessRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT p.* FROM processes p JOIN runs r ON r.id = p.run_id
+             WHERE r.task_id = ?1 ORDER BY p.created_at_ms, p.rowid",
+        )?;
+        let rows = stmt.query_map(params![task_id], process_from_row)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);

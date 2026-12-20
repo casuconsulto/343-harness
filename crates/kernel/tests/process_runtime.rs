@@ -565,7 +565,7 @@ fn lane_c_kernel(home: &Path, calls: Arc<AtomicUsize>) -> Kernel {
         })
         .build()
         .unwrap();
-    kernel.start();
+    kernel.start().unwrap();
     kernel
 }
 
@@ -652,7 +652,7 @@ async fn workspace_mcp_config_never_executes_in_kernel_run() {
         events.iter().any(|e| e.kind == "run.mcp_config_not_loaded"),
         "mcp skip event recorded"
     );
-    kernel.shutdown();
+    kernel.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -682,7 +682,7 @@ async fn existing_checkout_approval_counts_active_while_running() {
     assert_eq!(run.status, "running");
     assert!(kernel.store().active_run_count().unwrap() >= 1);
     lane_c_wait(&kernel, &created.run.id, &["succeeded_unverified"]).await;
-    kernel.shutdown();
+    kernel.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -714,7 +714,7 @@ async fn budget_not_reset_on_resume() {
         calls_before,
         "no new inference spend after resume with exhausted budget"
     );
-    kernel.shutdown();
+    kernel.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -741,7 +741,7 @@ async fn queued_message_delivered_not_lost() {
         "queued message reached the model: {:?}",
         run.result_summary
     );
-    kernel.shutdown();
+    kernel.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -781,7 +781,7 @@ async fn verification_in_read_only_requires_approval() {
         .verifications_for_run(&created.run.id)
         .unwrap();
     assert!(verifications.iter().all(|v| v.status != "running"));
-    kernel.shutdown();
+    kernel.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -819,7 +819,7 @@ async fn optional_verification_infra_failure_does_not_block() {
         "optional failure mentioned: {:?}",
         run.result_summary
     );
-    kernel.shutdown();
+    kernel.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -849,7 +849,7 @@ async fn keep_alive_requires_approval() {
         processes.iter().all(|p| !p.keep_alive_after_run),
         "no keep-alive process without approval"
     );
-    kernel.shutdown();
+    kernel.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -871,7 +871,7 @@ async fn required_background_process_gates_completion() {
     assert_eq!(processes.len(), 1);
     assert_eq!(processes[0].status, "running");
     kernel.process_kill(&processes[0].id).await.unwrap();
-    kernel.shutdown();
+    kernel.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -902,5 +902,49 @@ async fn agent_kills_own_background_process_without_approval() {
         "background process killed: {}",
         processes[0].status
     );
-    kernel.shutdown();
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn m11_process_input_kill_idempotency_keys() {
+    let home = temp_dir("home-proc-idem");
+    let repo = lane_c_repo("repo-proc-idem");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let kernel = lane_c_kernel(&home, calls);
+    let mut req = lane_c_request("REQUIRED_BG", &repo, WorkspaceMode::Worktree);
+    req.budget.max_wall_secs = 3;
+    let created = kernel.create_task(&req, None).unwrap();
+    lane_c_wait(&kernel, &created.run.id, &["needs_attention"]).await;
+    let processes = kernel.store().processes_for_run(&created.run.id).unwrap();
+    assert_eq!(processes.len(), 1);
+    let pid = processes[0].id.clone();
+    let first = kernel
+        .process_input_with_key(&pid, "hello\n", Some("in-1"))
+        .await
+        .unwrap();
+    assert_eq!(first["replayed"], false);
+    assert!(first["event_seq"].as_i64().is_some());
+    let replay = kernel
+        .process_input_with_key(&pid, "hello\n", Some("in-1"))
+        .await
+        .unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["event_seq"], first["event_seq"]);
+    // Same key, different data: conflict, not silent re-apply.
+    assert!(kernel
+        .process_input_with_key(&pid, "different\n", Some("in-1"))
+        .await
+        .is_err());
+    let kill = kernel
+        .process_kill_with_key(&pid, Some("kill-1"))
+        .await
+        .unwrap();
+    assert_eq!(kill["replayed"], false);
+    let kill_replay = kernel
+        .process_kill_with_key(&pid, Some("kill-1"))
+        .await
+        .unwrap();
+    assert_eq!(kill_replay["replayed"], true);
+    assert_eq!(kill_replay["event_seq"], kill["event_seq"]);
+    kernel.shutdown().await.unwrap();
 }
