@@ -21,6 +21,7 @@ mod loop_runner;
 mod server;
 mod tui;
 mod ui;
+mod views_api;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -130,6 +131,11 @@ enum Commands {
     Kernel {
         #[command(subcommand)]
         command: cli_kernel::KernelCommands,
+    },
+    /// Representation layer: view registry + live patch loop
+    Views {
+        #[command(subcommand)]
+        command: cli_kernel::ViewsCommands,
     },
 }
 
@@ -320,6 +326,7 @@ async fn main() -> anyhow::Result<()> {
                 cli.config.as_deref(),
                 &resolved_token,
             )?;
+            let views_config = views_api::load_views_config(cli.config.as_deref())?;
             server::run_server(
                 router,
                 kernel,
@@ -330,6 +337,7 @@ async fn main() -> anyhow::Result<()> {
                 PermissionPolicy::Ask,
                 allow_insecure_local_network,
                 signals,
+                views_config,
             )
             .await?;
         }
@@ -401,6 +409,7 @@ async fn main() -> anyhow::Result<()> {
                 cli.config.as_deref(),
                 &resolved_token,
             )?;
+            let views_config = views_api::load_views_config(cli.config.as_deref())?;
             server::run_server(
                 router,
                 kernel,
@@ -411,6 +420,7 @@ async fn main() -> anyhow::Result<()> {
                 policy,
                 allow_insecure_local_network,
                 signals,
+                views_config,
             )
             .await?;
         }
@@ -426,6 +436,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Kernel { command } => {
             cli_kernel::run_kernel_command(command).await?;
+        }
+        Commands::Views { command } => {
+            cli_kernel::run_views_command(command).await?;
         }
         Commands::Tui {
             session_id,

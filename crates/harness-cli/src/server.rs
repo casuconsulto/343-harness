@@ -1,4 +1,5 @@
 use crate::kernel_api;
+use crate::views_api;
 use agy_session::discovery::list_agy_sessions;
 use agy_session::importer::import_agy_session;
 use agy_session::models::{
@@ -50,6 +51,9 @@ pub(crate) struct AppState {
     /// holding axum's graceful drain open for their 3600s
     /// lifetime cap (rereview3 verdict 1).
     pub(crate) stream_shutdown: Arc<StreamShutdown>,
+    /// Slice 3 [views] config (representation layer): enabled,
+    /// bundle size cap, skin auto-apply, view token ttl.
+    pub(crate) views_config: views_api::ViewsConfig,
 }
 
 /// Sticky shutdown flag for long-lived streams: `close` wakes
@@ -1388,6 +1392,7 @@ pub async fn run_server(
     default_policy: PermissionPolicy,
     allow_insecure: bool,
     mut signals: ShutdownSignals,
+    views_config: views_api::ViewsConfig,
 ) -> anyhow::Result<()> {
     let api_token = normalize_api_token(api_token);
     let addr = validate_bind(host, port, api_token.as_deref(), allow_insecure)?;
@@ -1431,7 +1436,17 @@ pub async fn run_server(
         sessions: Arc::new(Mutex::new(HashMap::new())),
         command_lock: Arc::new(Mutex::new(())),
         stream_shutdown: stream_shutdown.clone(),
+        views_config,
     };
+    // Slice 3: register the shipped base chat (only built-in)
+    // idempotently before serving; operator pins survive. A
+    // registration failure is a named startup failure, never a
+    // silently empty registry.
+    if let Err(e) = views_api::ensure_builtin_chat(&state) {
+        signal_pump.abort();
+        shutdown_task.abort();
+        return Err(anyhow::anyhow!("views startup failed: {e}"));
+    }
 
     let app = Router::new()
         .route("/", get(handle_index))
@@ -1538,6 +1553,72 @@ pub async fn run_server(
             "/api/kernel/recover/dry-run",
             get(kernel_api::handle_kernel_recover_dry_run),
         )
+        // Slice 3 representation layer: shell + bundle serving,
+        // registry/patch contract, snapshot, sessions, export.
+        .route("/views", get(views_api::handle_views_index))
+        // Shipped shell/shared/chat assets (embedded, strict
+        // CSP). Static segments win over {view_id}; bundle and
+        // versioned paths under a reserved name delegate to the
+        // registry handlers inside views_api.
+        .route("/views/shell", get(views_api::handle_views_index))
+        .route("/views/shell/{*path}", get(views_api::handle_shell_asset))
+        .route("/views/shared/{*path}", get(views_api::handle_shared_asset))
+        .route("/views/chat/{*path}", get(views_api::handle_chat_asset))
+        .route("/views/{view_id}", get(views_api::handle_view_shell))
+        .route(
+            "/views/{view_id}/bundle",
+            get(views_api::handle_view_bundle),
+        )
+        .route(
+            "/views/{view_id}/v/{version}/{*path}",
+            get(views_api::handle_view_asset),
+        )
+        .route(
+            "/api/views",
+            get(views_api::handle_list_views).post(views_api::handle_register_view),
+        )
+        .route("/api/views/snapshot", get(views_api::handle_views_snapshot))
+        .route("/api/views/{view_id}", get(views_api::handle_get_view))
+        .route(
+            "/api/views/{view_id}/session",
+            post(views_api::handle_mint_view_session),
+        )
+        .route(
+            "/api/views/{view_id}/session/revoke",
+            post(views_api::handle_revoke_view_session),
+        )
+        .route(
+            "/api/views/{view_id}/patch/describe",
+            post(views_api::handle_patch_describe),
+        )
+        .route(
+            "/api/views/{view_id}/patch/propose",
+            post(views_api::handle_patch_propose),
+        )
+        .route(
+            "/api/views/{view_id}/patches/{patch_id}/apply",
+            post(views_api::handle_patch_apply),
+        )
+        .route(
+            "/api/views/{view_id}/rollback",
+            post(views_api::handle_view_rollback),
+        )
+        .route("/api/views/{view_id}/pin", post(views_api::handle_view_pin))
+        .route(
+            "/api/views/{view_id}/retire",
+            post(views_api::handle_view_retire),
+        )
+        .route(
+            "/api/views/{view_id}/export",
+            get(views_api::handle_view_export),
+        )
+        // View-session capability gate on every route (existing
+        // kernel routes included); operator/anonymous pass
+        // through to the handlers' own auth.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            views_api::view_capability_middleware,
+        ))
         .layer(middleware::from_fn(log_requests))
         .with_state(state);
 
@@ -1847,6 +1928,7 @@ mod tests {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             command_lock: Arc::new(Mutex::new(())),
             stream_shutdown: crate::server::StreamShutdown::new(),
+            views_config: crate::views_api::ViewsConfig::default(),
         }
     }
 
