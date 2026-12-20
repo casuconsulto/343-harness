@@ -686,7 +686,7 @@ function showApproval(turnId, ev) {
     ? `Checkout approval: benign write/shell in ${scopePath}`
     : `Approval Required: ${ev.name}`;
   const note = checkout
-    ? 'Once covers benign write/patch/shell/process in this checkout for this run. Always covers this checkout for 24h across turns. Destructive/outside/secret/protected actions always ask separately.'
+    ? 'Once covers benign write/patch/shell/process in this checkout for this run. Always covers this checkout for 24h across turns. Destructive/outside/secret actions always ask separately. Protected-path writes are denied outright.'
     : 'Always-run covers this exact tool/scope for this run (24h). Always-task covers this task/turn only (24h); the next web turn asks again.';
   const buttons = checkout
     ? `

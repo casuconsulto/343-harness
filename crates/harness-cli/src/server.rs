@@ -23,8 +23,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tools::gate::PermissionPolicy;
 use tracing::{info, warn};
 
@@ -42,6 +44,50 @@ pub(crate) struct AppState {
     /// and creates cannot interleave (B4/H11 defense in depth; the
     /// store transaction + single-instance lock are authoritative).
     pub(crate) command_lock: Arc<Mutex<()>>,
+    /// Closed the moment a shutdown signal lands, before the
+    /// http drain: both SSE surfaces (`/api/events/stream`,
+    /// `/api/agent/events`) end their streams on it instead of
+    /// holding axum's graceful drain open for their 3600s
+    /// lifetime cap (rereview3 verdict 1).
+    pub(crate) stream_shutdown: Arc<StreamShutdown>,
+}
+
+/// Sticky shutdown flag for long-lived streams: `close` wakes
+/// every current waiter and every future `wait_closed` returns
+/// immediately, so a stream opened during the drain also ends
+/// at once instead of re-pinning it.
+#[derive(Default)]
+pub(crate) struct StreamShutdown {
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl StreamShutdown {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn wait_closed(&self) {
+        loop {
+            // Register the waiter before checking the flag so a
+            // close racing the check cannot be missed.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            if notified.as_mut().enable() || self.is_closed() {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 /// Consistent error body: {"error": {"code", "message"}} (lows).
@@ -1126,11 +1172,37 @@ impl ShutdownSignal {
             ShutdownSignal::Terminate => "SIGTERM",
         }
     }
+
+    /// Exit code for the second-signal force exit: the shell
+    /// convention 128 + signal number, so a forced stop is
+    /// distinguishable from a graceful rc=0 in the journal.
+    pub(crate) fn force_exit_code(self) -> i32 {
+        match self {
+            ShutdownSignal::Interrupt => 130,
+            ShutdownSignal::Terminate => 143,
+        }
+    }
 }
+
+/// Bounded http drain after the first shutdown signal
+/// (rereview3 verdict 1): SSE streams are closed first, so
+/// this only bounds genuinely stuck non-SSE requests, whose
+/// connections are dropped when it expires.
+pub(crate) const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Outer guard around the awaited kernel shutdown, whose own
+/// budget is `kernel::kernel::SHUTDOWN_TIMEOUT` (15s). The
+/// guard exists so total stop stays bounded even if kernel
+/// shutdown wedges past its budget (e.g. lock contention):
+/// worst case drain 5s + guard 20s = 25s, inside the
+/// documented systemd `TimeoutStopSec=30` and well under the
+/// 90s systemd default.
+pub(crate) const KERNEL_SHUTDOWN_GUARD: Duration = Duration::from_secs(20);
 
 /// First of the two signal futures to resolve wins. Factored
 /// generic over the futures so the selection is testable
 /// deterministically without raising real signals in-process.
+#[cfg(test)]
 pub(crate) async fn first_shutdown_signal<I, T>(interrupt: I, terminate: T) -> ShutdownSignal
 where
     I: std::future::Future<Output = ()>,
@@ -1142,39 +1214,84 @@ where
     }
 }
 
-/// Wait for SIGINT or (unix) SIGTERM. A SIGTERM stream that
-/// fails to register degrades to ctrl-c only with a loud log,
-/// never a silent hang or a panic.
-pub(crate) async fn wait_for_shutdown_signal() -> ShutdownSignal {
+/// Registered SIGINT/SIGTERM streams. Registration happens
+/// before the kernel is built/started (main serve/ui arms),
+/// so a signal in the startup window is queued by the tokio
+/// signal driver and acted on by `run_server` instead of
+/// default-killing the process mid-startup (rereview3
+/// verdict 1). `next` is callable repeatedly: first call is
+/// the graceful stop, second is the force exit. A stream
+/// that fails to register degrades with a loud log, never a
+/// silent hang or a panic; with no unix streams at all it
+/// falls back to ctrl-c.
+pub(crate) struct ShutdownSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        match signal(SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                return first_shutdown_signal(
-                    async {
-                        let _ = tokio::signal::ctrl_c().await;
-                    },
-                    async move {
-                        let _ = terminate.recv().await;
-                    },
-                )
-                .await;
-            }
-            Err(e) => {
-                warn!("could not register SIGTERM handler ({e}); ctrl-c only");
+    interrupt: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    pub(crate) fn register() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let interrupt = match signal(SignalKind::interrupt()) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    warn!("could not register SIGINT handler ({e})");
+                    None
+                }
+            };
+            let terminate = match signal(SignalKind::terminate()) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    warn!("could not register SIGTERM handler ({e}); ctrl-c only");
+                    None
+                }
+            };
+            Self {
+                interrupt,
+                terminate,
             }
         }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
     }
-    let _ = tokio::signal::ctrl_c().await;
-    ShutdownSignal::Interrupt
+
+    pub(crate) async fn next(&mut self) -> ShutdownSignal {
+        #[cfg(unix)]
+        {
+            match (&mut self.interrupt, &mut self.terminate) {
+                (Some(interrupt), Some(terminate)) => {
+                    return tokio::select! {
+                        _ = interrupt.recv() => ShutdownSignal::Interrupt,
+                        _ = terminate.recv() => ShutdownSignal::Terminate,
+                    };
+                }
+                (Some(interrupt), None) => {
+                    let _ = interrupt.recv().await;
+                    return ShutdownSignal::Interrupt;
+                }
+                (None, Some(terminate)) => {
+                    let _ = terminate.recv().await;
+                    return ShutdownSignal::Terminate;
+                }
+                (None, None) => {}
+            }
+        }
+        let _ = tokio::signal::ctrl_c().await;
+        ShutdownSignal::Interrupt
+    }
 }
 
 /// Run `shutdown` once `signal` resolves, handing it which
-/// signal fired. `run_server` wires the real signal future and
-/// the awaited kernel shutdown through this, so the
-/// signal→shutdown invocation is unit-provable with injected
-/// futures instead of by killing a test process.
+/// signal fired. Test seam proving signal→kernel-shutdown
+/// invocation with injected futures instead of by killing a
+/// test process (production sequence: `shutdown_signal_task`).
+#[cfg(test)]
 pub(crate) async fn shutdown_after_signal<S, F, Fut, R>(signal: S, shutdown: F) -> R
 where
     S: std::future::Future<Output = ShutdownSignal>,
@@ -1183,6 +1300,81 @@ where
 {
     let fired = signal.await;
     shutdown(fired).await
+}
+
+/// The shutdown sequence on signals, factored over a channel
+/// so it is unit-testable without raising real signals: the
+/// first signal records itself, closes the SSE streams
+/// first, then triggers axum's graceful http stop; a second
+/// signal force-exits immediately (the operator/systemd
+/// escape hatch when graceful shutdown wedges — previously
+/// swallowed by the unbounded drain, rereview3 verdict 1).
+/// Production feeds the channel from pre-registered
+/// `ShutdownSignals` and passes `std::process::exit` as
+/// `force_exit`.
+pub(crate) async fn shutdown_signal_task<E>(
+    mut signals: mpsc::Receiver<ShutdownSignal>,
+    stream_shutdown: Arc<StreamShutdown>,
+    fired: Arc<std::sync::Mutex<Option<ShutdownSignal>>>,
+    http_stop: oneshot::Sender<()>,
+    force_exit: E,
+) where
+    E: FnOnce(ShutdownSignal),
+{
+    let Some(sig) = signals.recv().await else {
+        return;
+    };
+    *fired.lock().unwrap_or_else(|e| e.into_inner()) = Some(sig);
+    info!(
+        "received {}; closing sse streams, stopping http server, then awaited kernel shutdown (second signal force-exits)",
+        sig.name()
+    );
+    // SSE first: ending both stream surfaces is what lets
+    // the graceful http drain finish at all.
+    stream_shutdown.close();
+    let _ = http_stop.send(());
+    if let Some(second) = signals.recv().await {
+        warn!(
+            "received second {}; force-exiting now (graceful shutdown abandoned)",
+            second.name()
+        );
+        force_exit(second);
+    }
+}
+
+/// How the bounded http drain ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServeOutcome {
+    /// Server stopped on its own / drained within the bound.
+    Stopped,
+    /// Drain bound expired after the shutdown signal; the
+    /// serve future was dropped (connections cut) so kernel
+    /// shutdown can still run inside the stop budget.
+    DrainTimedOut,
+}
+
+/// Run the axum serve future, bounding only the drain that
+/// follows the shutdown signal (`stream_shutdown` closing):
+/// before any signal the server runs unbounded, after it the
+/// drain gets `drain_timeout` and no more.
+pub(crate) async fn serve_with_bounded_drain<F>(
+    serve: F,
+    stream_shutdown: Arc<StreamShutdown>,
+    drain_timeout: Duration,
+) -> std::io::Result<ServeOutcome>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    tokio::pin!(serve);
+    let drain_deadline = async {
+        stream_shutdown.wait_closed().await;
+        tokio::time::sleep(drain_timeout).await;
+    };
+    tokio::pin!(drain_deadline);
+    tokio::select! {
+        result = &mut serve => result.map(|()| ServeOutcome::Stopped),
+        _ = &mut drain_deadline => Ok(ServeOutcome::DrainTimedOut),
+    }
 }
 
 pub async fn run_server(
@@ -1194,13 +1386,40 @@ pub async fn run_server(
     default_workspace: PathBuf,
     default_policy: PermissionPolicy,
     allow_insecure: bool,
+    mut signals: ShutdownSignals,
 ) -> anyhow::Result<()> {
     let api_token = normalize_api_token(api_token);
     let addr = validate_bind(host, port, api_token.as_deref(), allow_insecure)?;
+    // Signal pump + shutdown task arm before kernel start:
+    // handlers were registered in main before the kernel was
+    // even built, so a startup-window signal is queued, and
+    // the first thing it does here is close SSE streams and
+    // stop http — never default-kill (rereview3 verdict 1).
+    let stream_shutdown = StreamShutdown::new();
+    let fired = Arc::new(std::sync::Mutex::new(None::<ShutdownSignal>));
+    let (signal_tx, signal_rx) = mpsc::channel::<ShutdownSignal>(4);
+    let signal_pump = tokio::spawn(async move {
+        loop {
+            let sig = signals.next().await;
+            if signal_tx.send(sig).await.is_err() {
+                break;
+            }
+        }
+    });
+    let (http_stop_tx, http_stop_rx) = oneshot::channel::<()>();
+    let shutdown_task = tokio::spawn(shutdown_signal_task(
+        signal_rx,
+        stream_shutdown.clone(),
+        fired.clone(),
+        http_stop_tx,
+        |sig| std::process::exit(sig.force_exit_code()),
+    ));
     // Lane B: start failure must not serve.
-    kernel
-        .start()
-        .map_err(|e| anyhow::anyhow!("kernel start failed: {e}"))?;
+    if let Err(e) = kernel.start() {
+        signal_pump.abort();
+        shutdown_task.abort();
+        return Err(anyhow::anyhow!("kernel start failed: {e}"));
+    }
     let kernel_for_shutdown = kernel.clone();
     let state = AppState {
         router,
@@ -1210,6 +1429,7 @@ pub async fn run_server(
         default_policy,
         sessions: Arc::new(Mutex::new(HashMap::new())),
         command_lock: Arc::new(Mutex::new(())),
+        stream_shutdown: stream_shutdown.clone(),
     };
 
     let app = Router::new()
@@ -1320,7 +1540,14 @@ pub async fn run_server(
         .layer(middleware::from_fn(log_requests))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            signal_pump.abort();
+            shutdown_task.abort();
+            return Err(e.into());
+        }
+    };
     println!("343-harness listening on http://{}", addr);
     println!("  GET  /                     (Embedded Web UI)");
     println!("  POST /v1/chat/completions  (OpenAI-compatible, model optional)");
@@ -1330,36 +1557,58 @@ pub async fn run_server(
     println!("  GET  /health               (liveness status only; detail: GET /api/health, authenticated)");
     info!("Listening on http://{}", addr);
 
-    // SIGINT and SIGTERM both stop the http server, then the
-    // awaited kernel shutdown runs before exit (systemd stop
-    // is SIGTERM; rereview2 verdict 1). The shutdown closure
-    // is invoked through shutdown_after_signal so the wiring
-    // is unit-tested, not just eyeballed.
-    let fired = std::sync::Arc::new(std::sync::Mutex::new(None::<ShutdownSignal>));
-    let fired_in_signal = fired.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_after_signal(
-            wait_for_shutdown_signal(),
-            move |sig| {
-                *fired_in_signal.lock().unwrap_or_else(|e| e.into_inner()) = Some(sig);
-                info!(
-                    "received {}; stopping http server, then awaited kernel shutdown",
-                    sig.name()
-                );
-                std::future::ready(())
-            },
-        ))
-        .await?;
+    // SIGINT and SIGTERM both close the SSE streams first,
+    // stop the http server inside a bounded drain, then run
+    // the awaited kernel shutdown before exit (systemd stop
+    // is SIGTERM; rereview3 verdict 1). Worst-case stop:
+    // drain 5s + kernel guard 20s = 25s, inside the
+    // documented TimeoutStopSec=30. A second signal at any
+    // point in that sequence force-exits (shutdown task).
+    let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let _ = http_stop_rx.await;
+    });
+    let serve_result = serve_with_bounded_drain(
+        async move { serve.await },
+        stream_shutdown.clone(),
+        HTTP_DRAIN_TIMEOUT,
+    )
+    .await;
     let sig = fired
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .map(|s| s.name())
         .unwrap_or("server exit");
-    info!("http server stopped ({sig}); running awaited kernel shutdown");
-    kernel_for_shutdown
-        .shutdown()
+    match &serve_result {
+        Ok(ServeOutcome::Stopped) => {
+            info!("http server stopped ({sig}); running awaited kernel shutdown");
+        }
+        Ok(ServeOutcome::DrainTimedOut) => {
+            warn!(
+                "http drain exceeded {:?} after {sig}; connections dropped, running awaited kernel shutdown",
+                HTTP_DRAIN_TIMEOUT
+            );
+        }
+        Err(e) => {
+            warn!("http server error ({sig}): {e}; running awaited kernel shutdown");
+        }
+    }
+    // Kernel shutdown runs even if http failed/timed out, and
+    // is itself outer-bounded so total stop cannot wedge.
+    let kernel_result = tokio::time::timeout(KERNEL_SHUTDOWN_GUARD, kernel_for_shutdown.shutdown())
         .await
-        .map_err(|e| anyhow::anyhow!("kernel shutdown failed: {e}"))?;
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "kernel shutdown exceeded outer guard {:?}; exiting with lock unreleased by us (os releases on exit)",
+                KERNEL_SHUTDOWN_GUARD
+            )
+        })
+        .and_then(|r| r.map_err(|e| anyhow::anyhow!("kernel shutdown failed: {e}")));
+    signal_pump.abort();
+    shutdown_task.abort();
+    kernel_result?;
+    if let Err(e) = serve_result {
+        return Err(e.into());
+    }
     info!("kernel shutdown complete; exiting");
     Ok(())
 }
@@ -1596,6 +1845,7 @@ mod tests {
             default_policy: PermissionPolicy::Ask,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             command_lock: Arc::new(Mutex::new(())),
+            stream_shutdown: crate::server::StreamShutdown::new(),
         }
     }
 
@@ -1915,5 +2165,399 @@ mod tests {
     fn web_ui_telemetry_uses_authenticated_health_detail() {
         assert!(INDEX_HTML.contains("api('/api/health')"));
         assert!(!INDEX_HTML.contains("fetch('/health')"));
+    }
+
+    #[test]
+    fn checkout_card_says_protected_writes_denied() {
+        // Rereview3 verdict 9: protected-path writes are
+        // denied outright (policy.rs), not carded.
+        assert!(
+            INDEX_HTML.contains("Protected-path writes are denied outright"),
+            "checkout card must name protected writes as denied"
+        );
+        assert!(
+            !INDEX_HTML.contains("secret/protected actions always ask separately"),
+            "checkout card must not claim protected actions ask separately"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_shutdown_close_wakes_waiters_and_is_sticky() {
+        let shutdown = StreamShutdown::new();
+        assert!(!shutdown.is_closed());
+        let waiter = {
+            let shutdown = shutdown.clone();
+            tokio::spawn(async move { shutdown.wait_closed().await })
+        };
+        // Give the waiter a chance to register, then close:
+        // it must wake, and later waiters return immediately
+        // (a stream opened during the drain ends at once).
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        shutdown.close();
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter wakes on close")
+            .unwrap();
+        assert!(shutdown.is_closed());
+        tokio::time::timeout(Duration::from_secs(2), shutdown.wait_closed())
+            .await
+            .expect("sticky: wait after close returns immediately");
+    }
+
+    #[tokio::test]
+    async fn shutdown_signal_task_first_closes_sse_second_force_exits() {
+        // Rereview3 verdict 1: first signal closes SSE
+        // streams and stops http; second signal force-exits
+        // instead of being swallowed by the drain.
+        let (signal_tx, signal_rx) = mpsc::channel::<ShutdownSignal>(4);
+        let stream_shutdown = StreamShutdown::new();
+        let fired = Arc::new(std::sync::Mutex::new(None::<ShutdownSignal>));
+        let (http_stop_tx, http_stop_rx) = oneshot::channel::<()>();
+        let forced = Arc::new(std::sync::Mutex::new(None::<ShutdownSignal>));
+        let forced_in = forced.clone();
+        let task = tokio::spawn(shutdown_signal_task(
+            signal_rx,
+            stream_shutdown.clone(),
+            fired.clone(),
+            http_stop_tx,
+            move |sig| {
+                *forced_in.lock().unwrap() = Some(sig);
+            },
+        ));
+
+        signal_tx.send(ShutdownSignal::Terminate).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), http_stop_rx)
+            .await
+            .expect("first signal stops http")
+            .unwrap();
+        assert!(stream_shutdown.is_closed(), "first signal closes SSE");
+        assert_eq!(*fired.lock().unwrap(), Some(ShutdownSignal::Terminate));
+        assert_eq!(*forced.lock().unwrap(), None, "no force exit yet");
+
+        signal_tx.send(ShutdownSignal::Interrupt).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("second signal completes the task")
+            .unwrap();
+        assert_eq!(
+            *forced.lock().unwrap(),
+            Some(ShutdownSignal::Interrupt),
+            "second signal force-exits with its own signal"
+        );
+        assert_eq!(ShutdownSignal::Terminate.force_exit_code(), 143);
+        assert_eq!(ShutdownSignal::Interrupt.force_exit_code(), 130);
+    }
+
+    #[tokio::test]
+    async fn bounded_drain_caps_stuck_serve_after_signal_only() {
+        // Serve future that never finishes (the old SSE-pinned
+        // drain shape): after the signal closes streams, the
+        // drain bound expires and control returns so kernel
+        // shutdown can run.
+        let stream_shutdown = StreamShutdown::new();
+        let closer = {
+            let stream_shutdown = stream_shutdown.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                stream_shutdown.close();
+            })
+        };
+        let started = std::time::Instant::now();
+        let outcome = serve_with_bounded_drain(
+            std::future::pending::<std::io::Result<()>>(),
+            stream_shutdown.clone(),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        closer.await.unwrap();
+        assert_eq!(outcome, ServeOutcome::DrainTimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "drain returned promptly after bound: {:?}",
+            started.elapsed()
+        );
+
+        // A serve future that stops on its own is Stopped,
+        // signal or not; one that finishes inside the drain
+        // bound after the signal is also Stopped.
+        let outcome = serve_with_bounded_drain(
+            std::future::ready(Ok(())),
+            StreamShutdown::new(),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, ServeOutcome::Stopped);
+
+        let stream_shutdown = StreamShutdown::new();
+        stream_shutdown.close();
+        let outcome = serve_with_bounded_drain(
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(())
+            },
+            stream_shutdown,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, ServeOutcome::Stopped);
+    }
+
+    /// Rereview3 verdict 1 regression, end to end: spawn the
+    /// real binary (serve and ui), attach an SSE stream, send
+    /// SIGTERM, and require a bounded graceful exit with the
+    /// instance lock released (proven by the next spawn on
+    /// the same home starting). A double SIGTERM must also
+    /// exit bounded — rc 0 if graceful won the race, 143 if
+    /// the second signal force-exited (the deterministic
+    /// second-signal logic is unit-tested above). No runs
+    /// are started, so there are no child processes to reap
+    /// in this scenario; reaping is kernel shutdown's
+    /// awaited path, which this proves is reached.
+    #[cfg(unix)]
+    #[test]
+    fn binary_sigterm_with_sse_attached_exits_bounded_and_releases_lock() {
+        use std::io::{Read, Write};
+        use std::process::{Child, Command, Stdio};
+
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        fn free_port() -> u16 {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        }
+
+        fn log_tail(path: &Path) -> String {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            text.chars()
+                .rev()
+                .take(2000)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect()
+        }
+
+        fn wait_health(port: u16, child: &mut ChildGuard, log: &Path) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    panic!("harness exited early ({status}); log:\n{}", log_tail(log));
+                }
+                if let Ok(mut sock) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = sock.write_all(b"GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+                    let mut buf = String::new();
+                    if sock.read_to_string(&mut buf).is_ok() && buf.contains(" 200 ") {
+                        return;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "harness did not become healthy; log:\n{}",
+                    log_tail(log)
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        fn attach_sse(port: u16) -> std::net::TcpStream {
+            let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            sock.write_all(
+                b"GET /api/events/stream HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n",
+            )
+            .unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut chunk).expect("sse headers arrive");
+                assert!(n > 0, "sse stream closed before headers");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let head = String::from_utf8_lossy(&buf);
+            assert!(head.contains(" 200 "), "sse status: {head}");
+            assert!(head.contains("text/event-stream"), "sse headers: {head}");
+            sock
+        }
+
+        fn send_term(pid: u32) {
+            let status = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .unwrap();
+            assert!(status.success(), "kill -TERM {pid} failed");
+        }
+
+        fn wait_exit(
+            child: &mut ChildGuard,
+            bound: Duration,
+            log: &Path,
+        ) -> (std::process::ExitStatus, Duration) {
+            let started = std::time::Instant::now();
+            loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    return (status, started.elapsed());
+                }
+                assert!(
+                    started.elapsed() < bound,
+                    "harness still alive {:?} after SIGTERM (bound {:?}); log:\n{}",
+                    started.elapsed(),
+                    bound,
+                    log_tail(log)
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        // Which binary to spawn: `cargo test` alone does not
+        // refresh the profile dir's plain `harness` binary,
+        // and a shared target dir can hold another checkout's
+        // build — spawning a stale binary would test the
+        // wrong code (observed: pre-fix binary dying by
+        // default SIGTERM). So: HARNESS_TEST_BIN wins when
+        // set (point it at a fresh `cargo build` output);
+        // otherwise use the profile binary only if it is at
+        // least as new as this test exe, else skip loudly.
+        let exe = std::env::current_exe().unwrap();
+        let bin = match std::env::var_os("HARNESS_TEST_BIN") {
+            Some(path) => {
+                let bin = PathBuf::from(path);
+                assert!(
+                    bin.is_file(),
+                    "HARNESS_TEST_BIN={} is not a file",
+                    bin.display()
+                );
+                bin
+            }
+            None => {
+                let cand = exe
+                    .ancestors()
+                    .skip(1)
+                    .map(|dir| dir.join("harness"))
+                    .find(|cand| cand.is_file() && cand != &exe);
+                let fresh = cand.as_ref().is_some_and(|cand| {
+                    let bin_mtime = std::fs::metadata(cand).and_then(|m| m.modified());
+                    let exe_mtime = std::fs::metadata(&exe).and_then(|m| m.modified());
+                    matches!((bin_mtime, exe_mtime), (Ok(b), Ok(e)) if b >= e)
+                });
+                if !fresh {
+                    eprintln!(
+                        "skipping binary SIGTERM test: no fresh harness binary \
+                         (run `cargo build -p harness-cli --bin harness` first, \
+                         or set HARNESS_TEST_BIN)"
+                    );
+                    return;
+                }
+                cand.unwrap()
+            }
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "harness-sigterm-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let home = root.join("state");
+        let work = root.join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        let spawn = |mode: &str, extra: &[&str]| -> (ChildGuard, u16, PathBuf) {
+            let port = free_port();
+            let log = root.join(format!("{mode}-{port}.log"));
+            let log_file = std::fs::File::create(&log).unwrap();
+            let log_err = log_file.try_clone().unwrap();
+            let mut cmd = Command::new(&bin);
+            cmd.arg("--config")
+                .arg(root.join("nonexistent-providers.toml"))
+                .arg(mode)
+                .args(extra)
+                .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+                .current_dir(&work)
+                .env("HARNESS_HOME", &home)
+                .env("HOME", &root)
+                .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+                .env("XDG_DATA_HOME", root.join("xdg-data"))
+                .env_remove("HARNESS_PORT")
+                .env_remove("HARNESS_API_TOKEN")
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(log_err));
+            let child = cmd.spawn().expect("spawn harness binary");
+            (ChildGuard(child), port, log)
+        };
+
+        // serve + ui, each with SSE attached: SIGTERM exits
+        // rc=0 well inside the 25s worst-case stop budget,
+        // and the SSE socket reaches EOF. Sequential spawns
+        // on the same home prove the lock was released.
+        for (mode, extra) in [("serve", &[][..]), ("ui", &["--no-open"][..])] {
+            let (mut child, port, log) = spawn(mode, extra);
+            wait_health(port, &mut child, &log);
+            let mut sse = attach_sse(port);
+            send_term(child.0.id());
+            let (status, elapsed) = wait_exit(&mut child, Duration::from_secs(25), &log);
+            assert!(
+                status.success(),
+                "{mode} SIGTERM exit not graceful: {status}; log:\n{}",
+                log_tail(&log)
+            );
+            assert!(
+                elapsed < Duration::from_secs(10),
+                "{mode} stop took {elapsed:?} with SSE attached"
+            );
+            sse.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match sse.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) => panic!("{mode} sse socket did not EOF after exit: {e}"),
+                }
+            }
+        }
+
+        // Double SIGTERM: bounded exit either way (graceful
+        // rc=0 or force-exit 143).
+        let (mut child, port, log) = spawn("serve", &[]);
+        wait_health(port, &mut child, &log);
+        let _sse = attach_sse(port);
+        send_term(child.0.id());
+        send_term(child.0.id());
+        let (status, elapsed) = wait_exit(&mut child, Duration::from_secs(25), &log);
+        assert!(
+            status.success() || status.code() == Some(143),
+            "double SIGTERM exit: {status}; log:\n{}",
+            log_tail(&log)
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "double SIGTERM stop took {elapsed:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stop_budget_fits_documented_timeout_stop_sec() {
+        // docs/kernel.md deploy section: TimeoutStopSec=30.
+        // Worst case = http drain + kernel outer guard; the
+        // nominal kernel budget must also fit with headroom.
+        assert_eq!(HTTP_DRAIN_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(kernel::kernel::SHUTDOWN_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(KERNEL_SHUTDOWN_GUARD, Duration::from_secs(20));
+        assert!(HTTP_DRAIN_TIMEOUT + KERNEL_SHUTDOWN_GUARD < Duration::from_secs(30));
+        assert!(HTTP_DRAIN_TIMEOUT + kernel::kernel::SHUTDOWN_TIMEOUT < Duration::from_secs(30));
     }
 }

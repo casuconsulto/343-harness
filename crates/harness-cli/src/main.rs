@@ -308,6 +308,11 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or(8085);
             let resolved_token = token.or_else(|| std::env::var("HARNESS_API_TOKEN").ok());
             let ws = std::env::current_dir().unwrap_or_default();
+            // Register SIGINT/SIGTERM before building/starting
+            // the kernel: a startup-window signal queues for
+            // run_server's graceful sequence instead of
+            // default-killing mid-startup (rereview3 verdict 1).
+            let signals = server::ShutdownSignals::register();
             let router = RouterService::try_new(router_config.clone())?;
             let kernel = build_kernel(
                 &router,
@@ -324,6 +329,7 @@ async fn main() -> anyhow::Result<()> {
                 ws,
                 PermissionPolicy::Ask,
                 allow_insecure_local_network,
+                signals,
             )
             .await?;
         }
@@ -385,6 +391,9 @@ async fn main() -> anyhow::Result<()> {
                 });
             }
 
+            // Register SIGINT/SIGTERM before building/starting
+            // the kernel (see serve arm; rereview3 verdict 1).
+            let signals = server::ShutdownSignals::register();
             let router = RouterService::try_new(router_config.clone())?;
             let kernel = build_kernel(
                 &router,
@@ -401,6 +410,7 @@ async fn main() -> anyhow::Result<()> {
                 ws,
                 policy,
                 allow_insecure_local_network,
+                signals,
             )
             .await?;
         }

@@ -149,9 +149,14 @@ silent behavior:
     run holds its lease until operator action. a `setsid`
     grandchild escapes process-tree kill and can hold output
     pipes past finalize (post-finalize output events are
-    suppressed). shutdown stays bounded and keeps the
-    instance lock on timeout rather than releasing it under
-    live work.
+    suppressed). shutdown stays bounded with named numbers:
+    on SIGTERM/SIGINT the sse streams close first, the http
+    drain gets at most 5s, then awaited kernel shutdown runs
+    inside its 15s budget (20s outer guard) — worst-case
+    stop 25s, inside `TimeoutStopSec=30` (deploy section
+    below). a second signal force-exits. kernel shutdown
+    keeps the instance lock on timeout rather than releasing
+    it under live work.
 
 ## trust model
 
@@ -244,8 +249,20 @@ silent behavior:
   server-derived seed checkpoint are excluded from request
   hashes; keys are trimmed, capped, empty = unkeyed).
   duplicate/no-op commands report `event_seq: null`.
-  residual: a web-turn retry after restart still needs the
-  session loaded to rebuild the create request. process
+  residuals: a web-turn retry after restart still needs the
+  session loaded to rebuild the create request; and the
+  web-turn replay's `approval_mode` / `grants` /
+  `grant_note` are derived from current state (the
+  currently active checkout grant), not stored from the
+  original response — the turn/run/task ids and
+  `event_seq` are the original's, but if the checkout
+  grant was revoked or minted since, the replayed
+  approval fields say so rather than repeating the
+  original. exception: replay-before-guards does not hold
+  once shutdown drain has begun (kernel closed) — a keyed
+  retry in that window can conflict/error instead of
+  replaying; retry after restart with the same key to get
+  the replay. process
   input/kill with a key record the command (input: byte count
   only, never the data) and replay without re-applying; same
   key with different input data conflicts. command responses
@@ -264,7 +281,9 @@ silent behavior:
   redacted and capped; raw store/sqlite detail never reaches
   the wire. list `cursor` is rejected explicitly where
   unsupported (events paginate with `after_seq`); sse streams
-  batch reads, bound consecutive db errors, and cap lifetime —
+  batch reads, bound consecutive db errors, cap lifetime, and
+  close immediately on shutdown signal (`stream_closed` /
+  `turn_finished`, reason `server shutting down`) —
   reconnect with `after_seq`.
 - cleanup is explicit and guarded: `POST /api/runs/{id}/cleanup`
   / `harness runs cleanup` refuses active runs, keeps the
@@ -338,6 +357,40 @@ out-of-range values are named startup errors
 silent defaults. `verification_repair_loops` is global kernel
 config (default 1, 0 disables repair loops), not a per-task
 policy. kernel start failure refuses to serve; SIGTERM and SIGINT
-both run awaited kernel shutdown before exit (systemd stop
-included) and its error is surfaced; `/health` reports 503
-`status: "closed"` after shutdown.
+both run the bounded stop sequence below before exit (systemd
+stop included) and kernel shutdown's error is surfaced;
+`/health` reports 503 `status: "closed"` after shutdown.
+
+## deploy / systemd stop
+
+set `TimeoutStopSec=30` explicitly in the unit. the stop
+sequence on SIGTERM (systemd stop) or SIGINT, identical for
+`serve` and `ui`:
+
+1. signal handlers are registered before the kernel is built
+   or started, so a signal in the startup window queues for
+   this sequence instead of default-killing mid-startup.
+2. both sse surfaces (`/api/events/stream`,
+   `/api/agent/events`) close first — an attached browser
+   cannot hold the stop open.
+3. axum's graceful http drain is bounded at **5s**; stuck
+   non-sse connections are dropped when it expires.
+4. awaited kernel shutdown (abort scheduler/executors,
+   kill/reap non-keep-alive children, release the instance
+   lock only when nothing can still write) runs inside its
+   **15s** budget, with a 20s outer guard in the server so
+   total stop stays bounded even if kernel shutdown wedges
+   past its budget.
+
+worst case is 5s + 20s = **25s**, so `TimeoutStopSec=30`
+covers the bounded drain + kernel shutdown budget with
+headroom and sits well under the 90s systemd default —
+systemd should never need to SIGKILL a healthy stop. a
+second SIGTERM/SIGINT at any point force-exits immediately
+(rc 143 / 130), abandoning graceful shutdown; that is the
+operator escape hatch, not the normal path. journal shape
+of a healthy stop: `received SIGTERM; closing sse streams,
+stopping http server, then awaited kernel shutdown` →
+`http server stopped (SIGTERM); running awaited kernel
+shutdown` → `kernel shutdown complete; exiting`, rc=0,
+typically under a second with a browser attached.

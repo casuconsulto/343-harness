@@ -1194,7 +1194,9 @@ pub async fn handle_events(
 /// consecutive db errors are bounded and end the stream with an
 /// error event the client can resume from (after_seq), and the
 /// stream has a hard lifetime cap so slow consumers cannot pin it
-/// forever (lows).
+/// forever (lows). A shutdown signal closes it immediately
+/// (stream_closed, reason "server shutting down") so it cannot
+/// hold the http drain open (rereview3 verdict 1).
 pub async fn handle_events_stream(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1225,6 +1227,24 @@ pub async fn handle_events_stream(
                 return None;
             }
             loop {
+                // Shutdown closes the stream first, ahead of
+                // buffered events and the lifetime cap.
+                if st.state.stream_shutdown.is_closed() {
+                    st.done = true;
+                    let data = json!({
+                        "type": "stream_closed",
+                        "reason": "server shutting down; reconnect with after_seq",
+                        "after_seq": st.seq,
+                    });
+                    return Some((
+                        Ok::<SseEvent, Infallible>(
+                            SseEvent::default()
+                                .event("stream_closed")
+                                .data(data.to_string()),
+                        ),
+                        st,
+                    ));
+                }
                 if let Some(event) = st.buffer.pop_front() {
                     st.seq = event.seq;
                     let data = event_json(&st.state, &event).to_string();
@@ -1255,7 +1275,11 @@ pub async fn handle_events_stream(
                     Ok(events) => {
                         st.consecutive_errors = 0;
                         if events.is_empty() {
-                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            let shutdown = st.state.stream_shutdown.clone();
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                                _ = shutdown.wait_closed() => {}
+                            }
                         } else {
                             st.buffer.extend(events);
                         }
@@ -1278,10 +1302,13 @@ pub async fn handle_events_stream(
                                 st,
                             ));
                         }
-                        tokio::time::sleep(Duration::from_millis(
-                            200 * u64::from(st.consecutive_errors),
-                        ))
-                        .await;
+                        let shutdown = st.state.stream_shutdown.clone();
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(
+                                200 * u64::from(st.consecutive_errors),
+                            )) => {}
+                            _ = shutdown.wait_closed() => {}
+                        }
                     }
                 }
             }
@@ -2486,6 +2513,11 @@ fn translate_event(state: &AppState, event: &EventRow) -> Option<Value> {
     }
 }
 
+/// Web-ui EventSource stream for one turn. Like
+/// `/api/events/stream`, a shutdown signal closes it
+/// immediately (turn_finished, reason "server shutting
+/// down") so an attached browser cannot hold the http
+/// drain open (rereview3 verdict 1).
 pub async fn handle_agent_events_compat(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2538,6 +2570,20 @@ pub async fn handle_agent_events_compat(
                 return None;
             }
             loop {
+                // Shutdown closes the stream first, ahead of
+                // buffered events and the lifetime cap.
+                if st.state.stream_shutdown.is_closed() {
+                    st.done = true;
+                    let data = json!({
+                        "type": "turn_finished",
+                        "cancelled": true,
+                        "reason": "server shutting down",
+                    });
+                    return Some((
+                        Ok::<SseEvent, Infallible>(SseEvent::default().data(data.to_string())),
+                        st,
+                    ));
+                }
                 if let Some(translated) = st.buffer.pop_front() {
                     if translated.get("type").and_then(|v| v.as_str()) == Some("turn_finished") {
                         st.done = true;
@@ -2607,7 +2653,11 @@ pub async fn handle_agent_events_compat(
                         ));
                     }
                     Some(_) => {
-                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let shutdown = st.state.stream_shutdown.clone();
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                            _ = shutdown.wait_closed() => {}
+                        }
                     }
                     None => return None,
                 }
@@ -2892,6 +2942,7 @@ mod tests {
             default_policy: tools::gate::PermissionPolicy::Ask,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             command_lock: Arc::new(Mutex::new(())),
+            stream_shutdown: crate::server::StreamShutdown::new(),
         }
     }
 
@@ -3068,6 +3119,95 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         assert!(check_auth(&HeaderMap::new(), &state.api_token).is_err());
+    }
+
+    #[tokio::test]
+    async fn sse_streams_close_on_shutdown_signal() {
+        // Rereview3 verdict 1: both SSE surfaces end promptly
+        // when the shutdown flag closes, instead of pinning
+        // the http drain for their 3600s lifetime cap.
+        let state = test_state(None);
+
+        // /api/events/stream
+        let resp = handle_events_stream(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Query(ListQuery {
+                status: None,
+                task_id: None,
+                limit: None,
+                after_seq: None,
+                cursor: None,
+                token: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let closer = {
+            let shutdown = state.stream_shutdown.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                shutdown.close();
+            })
+        };
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(5),
+            axum::body::to_bytes(resp.into_body(), usize::MAX),
+        )
+        .await
+        .expect("events stream ends on shutdown, not at lifetime cap")
+        .unwrap();
+        closer.await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("stream_closed"), "{text}");
+        assert!(text.contains("server shutting down"), "{text}");
+
+        // /api/agent/events (ui EventSource): fresh state so
+        // its shutdown flag starts open; a queued (kernel not
+        // started) run keeps the stream live until shutdown.
+        let state = test_state(None);
+        let ws = temp_workspace();
+        let resp = handle_create_task(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({
+                "prompt": "x",
+                "repo_path": ws.display().to_string(),
+                "workspace_mode": "read_only_shared",
+            })),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let run_id = value["run"]["id"].as_str().unwrap().to_string();
+        let resp = handle_agent_events_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Query(AgentEventsCompatQuery {
+                turn_id: run_id,
+                token: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let closer = {
+            let shutdown = state.stream_shutdown.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                shutdown.close();
+            })
+        };
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(5),
+            axum::body::to_bytes(resp.into_body(), usize::MAX),
+        )
+        .await
+        .expect("agent events stream ends on shutdown, not at lifetime cap")
+        .unwrap();
+        closer.await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("turn_finished"), "{text}");
+        assert!(text.contains("server shutting down"), "{text}");
     }
 
     async fn seed_session(state: &AppState, session_id: &str, workspace: PathBuf) {
@@ -4106,6 +4246,7 @@ mod tests {
             default_policy: tools::gate::PermissionPolicy::Ask,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             command_lock: Arc::new(Mutex::new(())),
+            stream_shutdown: crate::server::StreamShutdown::new(),
         }
     }
 
