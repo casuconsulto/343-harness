@@ -57,16 +57,16 @@ pub fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
 }
 
 /// NUL-separated git output as strings (paths with spaces or
-/// newlines survive; `-z` output is never quoted).
-fn git_z(cwd: &Path, args: &[&str]) -> Vec<String> {
-    match git_bytes(cwd, args) {
-        Ok(bytes) => bytes
-            .split(|b| *b == 0)
-            .filter(|p| !p.is_empty())
-            .map(|p| String::from_utf8_lossy(p).to_string())
-            .collect(),
-        Err(_) => Vec::new(),
-    }
+/// newlines survive; `-z` output is never quoted). Errors are
+/// returned, not swallowed: diff capture records them in the
+/// summary `error` field (H13).
+fn git_z(cwd: &Path, args: &[&str]) -> Result<Vec<String>> {
+    let bytes = git_bytes(cwd, args)?;
+    Ok(bytes
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).to_string())
+        .collect())
 }
 
 pub fn is_git_work_tree(path: &Path) -> bool {
@@ -354,33 +354,76 @@ pub struct DiffCapture {
 pub fn capture_diff(workspace: &Path, base_commit: Option<&str>, cap_bytes: usize) -> DiffCapture {
     if !is_git_work_tree(workspace) {
         return DiffCapture {
-            summary: json!({"git": false, "note": "workspace is not a git work tree; no diff captured"}),
+            summary: json!({"git": false, "error": Value::Null, "errors": [], "note": "workspace is not a git work tree; no diff captured"}),
             patch: Vec::new(),
             changed_files: Vec::new(),
             head_commit: None,
         };
     }
-    let status = git(workspace, &["status", "--porcelain=v2"]).unwrap_or_default();
-    let head = git(workspace, &["rev-parse", "HEAD"]).ok();
+    // H13: git failures are recorded, never swallowed into a
+    // clean-looking empty diff. Every failed subcommand lands
+    // in `errors` and the joined `error` summary field.
+    let mut errors: Vec<String> = Vec::new();
+    fn record(errors: &mut Vec<String>, label: &str, result: Result<String>) -> String {
+        match result {
+            Ok(value) => value,
+            Err(e) => {
+                errors.push(format!("{label}: {e:#}"));
+                String::new()
+            }
+        }
+    }
+    let status = record(
+        &mut errors,
+        "git status",
+        git(workspace, &["status", "--porcelain=v2"]),
+    );
+    let head = match git(workspace, &["rev-parse", "HEAD"]) {
+        Ok(head) => Some(head),
+        Err(e) => {
+            errors.push(format!("git rev-parse HEAD: {e:#}"));
+            None
+        }
+    };
     let base = base_commit.filter(|b| !b.trim().is_empty());
 
     // Committed changes base..HEAD.
     let committed_files: Vec<String> = match (base, head.as_deref()) {
-        (Some(b), Some(h)) if b != h => git_z(
-            workspace,
-            &["diff", "--name-only", "-z", &format!("{}..{}", b, h)],
-        ),
+        (Some(b), Some(h)) if b != h => {
+            match git_z(
+                workspace,
+                &["diff", "--name-only", "-z", &format!("{}..{}", b, h)],
+            ) {
+                Ok(files) => files,
+                Err(e) => {
+                    errors.push(format!("git diff --name-only {b}..{h}: {e:#}"));
+                    Vec::new()
+                }
+            }
+        }
         _ => Vec::new(),
     };
     let committed_stat = match (base, head.as_deref()) {
-        (Some(b), Some(h)) if b != h => {
-            git(workspace, &["diff", "--stat", &format!("{}..{}", b, h)]).unwrap_or_default()
-        }
+        (Some(b), Some(h)) if b != h => record(
+            &mut errors,
+            "git diff --stat (committed)",
+            git(workspace, &["diff", "--stat", &format!("{}..{}", b, h)]),
+        ),
         _ => String::new(),
     };
     // Uncommitted tracked changes vs HEAD.
-    let uncommitted_files = git_z(workspace, &["diff", "--name-only", "-z", "HEAD"]);
-    let uncommitted_stat = git(workspace, &["diff", "--stat", "HEAD"]).unwrap_or_default();
+    let uncommitted_files = match git_z(workspace, &["diff", "--name-only", "-z", "HEAD"]) {
+        Ok(files) => files,
+        Err(e) => {
+            errors.push(format!("git diff --name-only HEAD: {e:#}"));
+            Vec::new()
+        }
+    };
+    let uncommitted_stat = record(
+        &mut errors,
+        "git diff --stat HEAD",
+        git(workspace, &["diff", "--stat", "HEAD"]),
+    );
 
     // Secret-like tracked paths are excluded from the patch and
     // named in the summary instead of leaking (incl. --binary).
@@ -407,13 +450,25 @@ pub fn capture_diff(workspace: &Path, base_commit: Option<&str>, cap_bytes: usiz
         patch_args.push(format!(":(exclude){}", excluded));
     }
     let patch_arg_refs: Vec<&str> = patch_args.iter().map(|s| s.as_str()).collect();
-    let mut patch = git_bytes(workspace, &patch_arg_refs).unwrap_or_default();
+    let mut patch = match git_bytes(workspace, &patch_arg_refs) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            errors.push(format!("git diff {patch_ref}: {e:#}"));
+            Vec::new()
+        }
+    };
 
     // Untracked: symlinks recorded as target only, never read.
-    let untracked = git_z(
+    let untracked = match git_z(
         workspace,
         &["ls-files", "--others", "--exclude-standard", "-z"],
-    );
+    ) {
+        Ok(files) => files,
+        Err(e) => {
+            errors.push(format!("git ls-files --others: {e:#}"));
+            Vec::new()
+        }
+    };
     let mut untracked_list = Vec::new();
     let mut untracked_sections: Vec<u8> = Vec::new();
     for rel in &untracked {
@@ -429,23 +484,36 @@ pub fn capture_diff(workspace: &Path, base_commit: Option<&str>, cap_bytes: usiz
         }
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let secret = is_secret_like_path(rel);
-        let included = !secret
+        // Read before claiming inclusion (H13): binary content
+        // is never appended, so `content_included` must be
+        // false for it — the old code claimed true and then
+        // silently skipped non-UTF8 bytes.
+        let content = if !secret
             && (size as usize) < cap_bytes
-            && patch.len() + untracked_sections.len() < cap_bytes;
+            && patch.len() + untracked_sections.len() < cap_bytes
+        {
+            std::fs::read(&path).ok()
+        } else {
+            None
+        };
+        let binary = content
+            .as_ref()
+            .map(|bytes| bytes.contains(&0) || std::str::from_utf8(bytes).is_err())
+            .unwrap_or(false);
+        let included = content.is_some() && !binary;
         untracked_list.push(json!({
             "path": rel,
             "byte_len": size,
             "content_included": included,
+            "binary": binary,
             "secret_like": secret,
         }));
         if included {
-            if let Ok(content) = std::fs::read(&path) {
-                if std::str::from_utf8(&content).is_ok() {
-                    untracked_sections
-                        .extend_from_slice(format!("\n# untracked file: {}\n", rel).as_bytes());
-                    untracked_sections.extend_from_slice(&content);
-                    untracked_sections.push(b'\n');
-                }
+            if let Some(content) = content {
+                untracked_sections
+                    .extend_from_slice(format!("\n# untracked file: {}\n", rel).as_bytes());
+                untracked_sections.extend_from_slice(&content);
+                untracked_sections.push(b'\n');
             }
         }
     }
@@ -468,6 +536,8 @@ pub fn capture_diff(workspace: &Path, base_commit: Option<&str>, cap_bytes: usiz
     DiffCapture {
         summary: json!({
             "git": true,
+            "error": if errors.is_empty() { Value::Null } else { json!(errors.join("; ")) },
+            "errors": errors,
             "status_porcelain_v2": status,
             "diff_stat": uncommitted_stat,
             "committed_diff_stat": committed_stat,
@@ -687,5 +757,39 @@ mod tests {
             .unwrap()
             .iter()
             .any(|p| p == "committed file.txt"));
+    }
+    #[test]
+    fn diff_git_failure_is_recorded_in_error_field() {
+        let repo = make_repo("diff-bogus-base");
+        let capture = capture_diff(
+            &repo,
+            Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+            1024 * 1024,
+        );
+        assert_eq!(capture.summary["git"], true);
+        let error = capture.summary["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("diff"),
+            "bogus base must surface in error field, got: {}",
+            capture.summary
+        );
+        assert!(!capture.summary["errors"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn diff_untracked_binary_content_not_included() {
+        let repo = make_repo("diff-binary");
+        let base = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(repo.join("blob.bin"), [0u8, 159, 146, 150, 0, 1, 2]).unwrap();
+        std::fs::write(repo.join("notes.txt"), "plain text\n").unwrap();
+        let capture = capture_diff(&repo, Some(&base), 1024 * 1024);
+        let untracked = capture.summary["untracked"].as_array().unwrap();
+        let blob = untracked.iter().find(|u| u["path"] == "blob.bin").unwrap();
+        assert_eq!(blob["content_included"], false);
+        assert_eq!(blob["binary"], true);
+        let notes = untracked.iter().find(|u| u["path"] == "notes.txt").unwrap();
+        assert_eq!(notes["content_included"], true);
+        assert_eq!(notes["binary"], false);
+        assert!(capture.summary["error"].is_null(), "{}", capture.summary);
     }
 }

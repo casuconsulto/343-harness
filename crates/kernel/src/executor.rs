@@ -57,7 +57,7 @@ fn lease_ms(inner: &KernelInner) -> i64 {
     (inner.config.lease_secs * 1000) as i64
 }
 
-pub async fn scheduler_loop(inner: Arc<KernelInner>) {
+pub(crate) async fn scheduler_loop(inner: Arc<KernelInner>) {
     loop {
         if inner.is_closed() {
             return;
@@ -95,14 +95,27 @@ pub async fn scheduler_loop(inner: Arc<KernelInner>) {
         // Runs with a live executor are already attached and
         // parked; re-admitting them would hold a slot through
         // the park, so they are skipped.
+        //
+        // Already-approved waiting runs adopt AHEAD of new
+        // claim (rereview2 verdict 7): they are ready to run,
+        // and counting attached parked executors against their
+        // adoption budget starved them behind fresh queued work
+        // until approval expiry. While any approved waiting run
+        // is still unadmitted, claim is skipped this pass so a
+        // freed slot goes to it, not to new work.
+        let mut approved_waiting_unadmitted = false;
         if let Ok(waiting) = inner.store.waiting_approval_runs() {
-            // Adoption excess queues: waiting runs already
-            // attached (adopted and parked again, or claimed
-            // and parked) count against the adoption budget, so
-            // a restart with more waiting runs than
-            // max_concurrent_runs attaches only that many
-            // executors; the rest stay unadopted until one
-            // finishes.
+            let approved_ids: std::collections::HashSet<String> = inner
+                .store
+                .approved_waiting_approval_run_ids()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            // Adoption excess queues for still-pending runs:
+            // waiting runs already attached count against the
+            // pending-adoption budget, so a restart with more
+            // waiting runs than max_concurrent_runs attaches
+            // only that many parked executors.
             let attached_waiting = {
                 let active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
                 waiting
@@ -114,18 +127,30 @@ pub async fn scheduler_loop(inner: Arc<KernelInner>) {
                 .config
                 .max_concurrent_runs
                 .saturating_sub(attached_waiting);
-            for run in waiting {
+            // Approved first, then pending, each in waiting order.
+            let ordered: Vec<&RunRow> = waiting
+                .iter()
+                .filter(|run| approved_ids.contains(&run.id))
+                .chain(waiting.iter().filter(|run| !approved_ids.contains(&run.id)))
+                .collect();
+            for run in ordered {
                 if inner.is_closed() {
                     return;
                 }
-                if adoption_budget == 0 {
-                    break;
-                }
+                let approved = approved_ids.contains(&run.id);
                 let attached = executor_attached(
                     &inner.active.lock().unwrap_or_else(|e| e.into_inner()),
                     &run.id,
                 );
                 if attached {
+                    // Attached executor is in its own admission
+                    // wait; it still reserves priority over claim.
+                    if approved {
+                        approved_waiting_unadmitted = true;
+                    }
+                    continue;
+                }
+                if !approved && adoption_budget == 0 {
                     continue;
                 }
                 match inner.store.try_admit_run(
@@ -139,10 +164,16 @@ pub async fn scheduler_loop(inner: Arc<KernelInner>) {
                     "boot adoption: waiting-approval run re-acquired admission",
                 ) {
                     Ok(crate::store::Admission::Admitted(admitted)) => {
-                        adoption_budget -= 1;
+                        if !approved {
+                            adoption_budget = adoption_budget.saturating_sub(1);
+                        }
                         spawn_executor(&inner, admitted)
                     }
-                    Ok(crate::store::Admission::Queued { .. }) => {}
+                    Ok(crate::store::Admission::Queued { .. }) => {
+                        if approved {
+                            approved_waiting_unadmitted = true;
+                        }
+                    }
                     Ok(
                         crate::store::Admission::Cancelled | crate::store::Admission::Terminal(_),
                     ) => {}
@@ -155,10 +186,11 @@ pub async fn scheduler_loop(inner: Arc<KernelInner>) {
         // Claim queued runs up to capacity; the global cap is
         // checked inside the claim transaction so it cannot
         // race approval re-entry admission. Waiting-approval
-        // runs do not count against capacity.
+        // runs do not count against capacity. Skipped while an
+        // already-approved waiting run is unadmitted (above).
         loop {
-            if inner.is_closed() {
-                return;
+            if inner.is_closed() || approved_waiting_unadmitted {
+                break;
             }
             match inner.store.claim_next_run(
                 &format!("worker-{}", inner.boot_id),
@@ -241,10 +273,14 @@ fn executor_attached(
 }
 
 fn spawn_executor(inner: &Arc<KernelInner>, run: RunRow) {
+    // Closed check + insert under the same lock shutdown
+    // drains (verdict 7): checking before the lock let a spawn
+    // insert after the drain, leaving a live untracked
+    // executor past flock release.
+    let mut active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
     if inner.is_closed() {
         return;
     }
-    let mut active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
     if executor_attached(&active, &run.id) {
         return;
     }
@@ -337,11 +373,14 @@ struct RunContext {
     delivered_message_seqs: HashSet<i64>,
     checkpoint_error: Option<String>,
     /// Decided scope of the existing-checkout prep approval
-    /// for this run (seam 5): "once" covers benign write/shell
-    /// in this checkout for this run; a narrower decided scope
-    /// covers only what it names. Checkout/run/task grants are
-    /// checked separately from the store per call.
-    checkout_authorization: Option<GrantScope>,
+    /// for this run (seam 5), with its approval provenance:
+    /// "once" covers benign write/shell in this checkout for
+    /// this run only while that approval is still approved and
+    /// unexpired; when the decision minted a grant, that grant
+    /// must still be enforceable (revoke/expiry cards again,
+    /// rereview2 verdict 4). A narrower decided scope covers
+    /// only what it names.
+    checkout_authorization: Option<CheckoutAuthorization>,
 }
 
 #[derive(Default, Clone)]
@@ -494,11 +533,17 @@ async fn execute_run(inner: Arc<KernelInner>, run: RunRow) -> Result<()> {
         // the heartbeat with the executor; it cannot extend a
         // lease past the instance lock.
         let key = format!("{}:heartbeat", run.id);
-        inner
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.clone(), heartbeat_handle);
+        {
+            // Insert-under-lock with closed check: a heartbeat
+            // registered after shutdown's drain would extend
+            // leases untracked past the lock.
+            let mut active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.is_closed() {
+                heartbeat_handle.abort();
+            } else {
+                active.insert(key.clone(), heartbeat_handle);
+            }
+        }
         HeartbeatGuard {
             inner: inner.clone(),
             key,
@@ -567,7 +612,7 @@ async fn execute_run_inner(
     let repo_canonical = PathBuf::from(&repo_path)
         .canonicalize()
         .unwrap_or_else(|_| PathBuf::from(&repo_path));
-    let mut checkout_authorization: Option<GrantScope> = None;
+    let mut checkout_authorization: Option<CheckoutAuthorization> = None;
     let prepared = match mode {
         WorkspaceMode::Worktree => {
             if worktree::is_git_work_tree(Path::new(&repo_path)) {
@@ -681,7 +726,10 @@ async fn execute_run_inner(
                         approval_id,
                         scope: decided_scope,
                     } => {
-                        checkout_authorization = Some(decided_scope);
+                        checkout_authorization = Some(CheckoutAuthorization {
+                            scope: decided_scope,
+                            approval_id: approval_id.clone(),
+                        });
                         // Prep park re-entry is admission
                         // (verdict 3): re-acquire global +
                         // exclusive-checkout slots atomically
@@ -948,13 +996,16 @@ async fn execute_run_inner(
     // bypass it into a succeeded_* finish. A required process
     // still running live under this boot is left for
     // task-wide settle at completion.
-    for process in store.processes_for_task(&task.id).unwrap_or_default() {
-        if process.required_for_completion
-            && matches!(
-                process.status.as_str(),
-                "interrupted_unknown" | "starting" | "running"
-            )
-            && !inner.processes.is_live(&process.id)
+    // Waived/superseded required processes do not block resume
+    // either (verdict 8): only current blockers gate.
+    for process in store
+        .required_process_blockers(&task.id)
+        .unwrap_or_default()
+    {
+        if matches!(
+            process.status.as_str(),
+            "interrupted_unknown" | "starting" | "running"
+        ) && !inner.processes.is_live(&process.id)
         {
             return finish_attention(
                 &inner,
@@ -2253,106 +2304,70 @@ enum RequiredOutcome {
 /// still running at claimed completion are waited on, bounded
 /// by remaining wall (cap 120s); still running, failed,
 /// killed, or unknown required processes block success with
-/// needs_attention. Checking only the current run let resume
-/// bypass a prior run's running/failed required process into
-/// succeeded_* (verdict 4).
+/// needs_attention — unless explicitly waived by a human or
+/// superseded by a later required process exiting 0 (verdict
+/// 8; gate lives in the store). Checking only the current run
+/// let resume bypass a prior run's running/failed required
+/// process into succeeded_* (verdict 4).
 async fn settle_required_processes(ctx: &mut RunContext, budget: &Budget) -> RequiredOutcome {
-    let required: Vec<ProcessRow> = ctx
-        .inner
-        .store
-        .processes_for_task(&ctx.task.id)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|p| p.required_for_completion)
-        .collect();
-    for process in required {
-        match process.status.as_str() {
-            "exited" => {
-                if process.exit_code != Some(0) {
-                    return RequiredOutcome::Attention(
-                        "required_process_failed".to_string(),
-                        format!(
-                            "required process {} exited with code {:?}",
-                            process.id, process.exit_code
-                        ),
-                    );
-                }
-            }
-            "killed" | "failed" | "interrupted_unknown" => {
+    // Wait on live required processes first (bounded by
+    // remaining wall, cap 120s): a rerun still running may
+    // exit 0 and supersede an earlier failure, so judging the
+    // old failure before the rerun finishes would brick the
+    // very path verdict 8 opens. Poll, do not wait(): wait
+    // kills on timeout, and a required process must survive
+    // into needs_attention for inspection/resume.
+    let deadline = Instant::now() + ctx.wall.remaining(budget).min(Duration::from_secs(120));
+    loop {
+        if ctx.cancel.is_cancelled() || cancel_requested(ctx) {
+            return RequiredOutcome::Cancelled;
+        }
+        let blockers = ctx
+            .inner
+            .store
+            .required_process_blockers(&ctx.task.id)
+            .unwrap_or_default();
+        if blockers.is_empty() {
+            return RequiredOutcome::Ok;
+        }
+        // Any live running blocker is waited on before judging
+        // failures: it may exit 0 and supersede them.
+        if let Some(process) = blockers.iter().find(|p| {
+            matches!(p.status.as_str(), "starting" | "running")
+                && ctx.inner.processes.is_live(&p.id)
+        }) {
+            if Instant::now() >= deadline {
                 return RequiredOutcome::Attention(
-                    "required_process_failed".to_string(),
+                    "required_process_running".to_string(),
                     format!(
-                        "required process {} ended as {}",
-                        process.id, process.status
+                        "required process {} still running after bounded wait",
+                        process.id
                     ),
                 );
             }
-            "starting" | "running" => {
-                if !ctx.inner.processes.is_live(&process.id) {
-                    return RequiredOutcome::Attention(
-                        "required_process_unknown".to_string(),
-                        format!(
-                            "required process {} is {} but not managed by this boot",
-                            process.id, process.status
-                        ),
-                    );
-                }
-                let wait = ctx.wall.remaining(budget).min(Duration::from_secs(120));
-                if wait.is_zero() {
-                    return RequiredOutcome::Attention(
-                        "required_process_running".to_string(),
-                        format!(
-                            "required process {} still running and wall budget exhausted",
-                            process.id
-                        ),
-                    );
-                }
-                // Poll, do not wait(): wait kills on timeout, and
-                // a required process must survive into
-                // needs_attention for inspection/resume.
-                let deadline = Instant::now() + wait;
-                loop {
-                    if ctx.cancel.is_cancelled() || cancel_requested(ctx) {
-                        return RequiredOutcome::Cancelled;
-                    }
-                    let row = ctx.inner.store.get_process(&process.id).ok().flatten();
-                    let status = row.as_ref().map(|r| r.status.clone());
-                    let exit_code = row.as_ref().and_then(|r| r.exit_code);
-                    match status.as_deref() {
-                        Some("exited") => {
-                            if exit_code != Some(0) {
-                                return RequiredOutcome::Attention(
-                                    "required_process_failed".to_string(),
-                                    format!("required process {} exited nonzero", process.id),
-                                );
-                            }
-                            break;
-                        }
-                        Some(status @ ("killed" | "failed" | "interrupted_unknown")) => {
-                            let status = status.to_string();
-                            return RequiredOutcome::Attention(
-                                "required_process_failed".to_string(),
-                                format!("required process {} ended as {}", process.id, status),
-                            );
-                        }
-                        _ => {}
-                    }
-                    if Instant::now() >= deadline {
-                        return RequiredOutcome::Attention(
-                            "required_process_running".to_string(),
-                            format!(
-                                "required process {} still running after bounded wait",
-                                process.id
-                            ),
-                        );
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            }
-            _ => {}
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
         }
+        let process = &blockers[0];
+        if matches!(process.status.as_str(), "starting" | "running") {
+            return RequiredOutcome::Attention(
+                "required_process_unknown".to_string(),
+                format!(
+                    "required process {} is {} but not managed by this boot",
+                    process.id, process.status
+                ),
+            );
+        }
+        // Failed and neither waived nor superseded by a later
+        // required exit-0 (verdict 8 gate in store).
+        return RequiredOutcome::Attention(
+            "required_process_failed".to_string(),
+            format!(
+                "required process {} ended as {} (exit {:?}); waive it explicitly or rerun a required process to exit 0",
+                process.id, process.status, process.exit_code
+            ),
+        );
     }
-    RequiredOutcome::Ok
 }
 
 fn persist_usage(ctx: &mut RunContext) {
@@ -2514,6 +2529,77 @@ impl Authorization {
 /// instead of executing under the requested scope.
 fn scope_covers(approved: &GrantScope, requested: &GrantScope) -> bool {
     approved.matches(requested)
+}
+
+/// Existing-checkout prep authorization with provenance
+/// (rereview2 verdict 4). The in-memory scope alone never
+/// authorizes: every covered call rechecks the durable
+/// approval (still approved, unexpired) and, when the
+/// decision minted a grant, that grant's enforceability — so
+/// revoking/expiring the always-checkout grant, or the
+/// approve-once approval expiring while the run parks
+/// elsewhere, cards again instead of running on memory.
+#[derive(Clone)]
+struct CheckoutAuthorization {
+    scope: GrantScope,
+    approval_id: String,
+}
+
+fn checkout_authorization_covers(ctx: &RunContext, requested: &GrantScope) -> bool {
+    match &ctx.checkout_authorization {
+        Some(auth) => checkout_authorization_valid(
+            &ctx.inner.store,
+            &ctx.task.id,
+            &ctx.run.id,
+            auth,
+            requested,
+            now_ms(),
+        ),
+        None => false,
+    }
+}
+
+fn checkout_authorization_valid(
+    store: &crate::store::KernelStore,
+    task_id: &str,
+    run_id: &str,
+    auth: &CheckoutAuthorization,
+    requested: &GrantScope,
+    at_ms: i64,
+) -> bool {
+    if !scope_covers(&auth.scope, requested) {
+        return false;
+    }
+    // Approval must still be approved and unexpired at call
+    // time (approve-once is bound to its approval expiry).
+    match store.get_approval(&auth.approval_id) {
+        Ok(Some(approval)) => {
+            if approval.status != "approved" {
+                return false;
+            }
+            if let Some(exp) = approval.expires_at_ms {
+                if exp <= at_ms {
+                    return false;
+                }
+            }
+        }
+        _ => return false,
+    }
+    // If the decision minted a grant (run/task/checkout), that
+    // grant is the live authority: revoked/expired means card
+    // again, even though the approval row stays "approved".
+    let minted: Vec<GrantRow> = store
+        .grants_for(task_id, run_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|g| g.approval_id.as_deref() == Some(auth.approval_id.as_str()))
+        .collect();
+    if !minted.is_empty() {
+        return minted
+            .iter()
+            .any(|g| g.is_enforceable(at_ms) && g.scope.matches(requested));
+    }
+    true
 }
 
 /// Executor-side classification layered over policy::classify:
@@ -2680,11 +2766,7 @@ async fn handle_tool_call(
                 .grants_for(&ctx.task.id, &ctx.run.id)
                 .unwrap_or_default();
             if grants.iter().any(|g| grant_row_covers(g, &scope))
-                || ctx
-                    .checkout_authorization
-                    .as_ref()
-                    .map(|approved| scope_covers(approved, &scope))
-                    .unwrap_or(false)
+                || checkout_authorization_covers(ctx, &scope)
             {
                 return execute_with_recheck(
                     ctx,
@@ -2890,10 +2972,29 @@ async fn execute_tool_call(
             risk_class,
             scope,
         } => {
-            let covered = authorization
-                .scope()
-                .map(|approved| scope_covers(approved, &scope))
-                .unwrap_or(false);
+            let covered = match authorization {
+                // Approved for this call: decided scope bounds it
+                // (approval rechecked by the caller pre-execute).
+                Authorization::Approved(approved) => scope_covers(approved, &scope),
+                // Grant/checkout-covered: recheck durable state
+                // at execute time, not the classification-time
+                // snapshot — a grant revoked/expired between
+                // classification and execution cards again
+                // (verdict 4). The requested scope covering
+                // itself proves nothing.
+                Authorization::GrantCovered(approved) => {
+                    scope_covers(approved, &scope)
+                        && (ctx
+                            .inner
+                            .store
+                            .grants_for(&ctx.task.id, &ctx.run.id)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|g| grant_row_covers(g, &scope))
+                            || checkout_authorization_covers(ctx, &scope))
+                }
+                Authorization::Allow => false,
+            };
             if !covered {
                 return Ok(ExecuteOutcome::TargetChanged {
                     summary,
@@ -3357,6 +3458,12 @@ async fn process_control_tool(ctx: &RunContext, args: &Value) -> ToolExecutionRe
         _ => return ToolExecutionResult::error(format!("process {} not found", process_id)),
     }
     match action {
+        // Verdict 8: waiving a failed required process is an
+        // explicit human act via the kernel command surface;
+        // the agent tool surface cannot waive, ever.
+        "waive" | "waive_required_process" => ToolExecutionResult::error(
+            "required-process waive is a human decision; the agent cannot waive its own required process",
+        ),
         "poll" | "read" => match ctx.inner.processes.poll(&process_id) {
             Ok(value) => ToolExecutionResult::success(value.to_string()),
             Err(e) => ToolExecutionResult::error(format!("{e:#}")),
@@ -3467,7 +3574,7 @@ async fn authorize_verification(
             ctx.mode.as_str(),
             command_text
         ),
-        json!({"verification": spec.name, "command": command_text, "mode": ctx.mode.as_str()}),
+        verification_approval_detail(spec, ctx.mode, &ctx.workspace, &command_text),
         &scope,
         &cancel,
         Some(&mut ctx.wall),
@@ -3505,6 +3612,25 @@ async fn authorize_verification(
         )),
         ApprovalOutcome::Cancelled => Err("cancelled".to_string()),
     }
+}
+
+/// Verification approval detail = the full spec json (argv
+/// array, shell, cwd, timeout, required) plus mode/workspace
+/// (rereview2 §2): the old argv.join(" ") detail collided
+/// (["a b","c"] vs ["a","b c"]) and ignored cwd, so a
+/// different verification could reuse another's decision.
+fn verification_approval_detail(
+    spec: &VerificationSpec,
+    mode: WorkspaceMode,
+    workspace: &Path,
+    command_text: &str,
+) -> Value {
+    json!({
+        "verification_spec": spec,
+        "command": command_text,
+        "mode": mode.as_str(),
+        "workspace": workspace.display().to_string(),
+    })
 }
 
 async fn run_verification(
@@ -3722,6 +3848,12 @@ async fn kill_before_terminal(ctx: &RunContext, preserve_required: bool) {
 }
 
 async fn finish_terminal(ctx: &mut RunContext, status: &str, summary: &str) -> Result<()> {
+    // H9 cancel recheck at the terminal edge: a cancel that
+    // landed during final inference/verification (router
+    // ignored the token) must not finish succeeded_*.
+    if status.starts_with("succeeded") && (ctx.cancel.is_cancelled() || cancel_requested(ctx)) {
+        return finish_cancelled_ctx(ctx).await;
+    }
     // Final task-wide required-process gate (verdict 4): a
     // succeeded_* transition must never land while any run of
     // the task has a required process that is not exited 0 —
@@ -3730,15 +3862,13 @@ async fn finish_terminal(ctx: &mut RunContext, status: &str, summary: &str) -> R
     // verification timing) can already-be-succeeded when a
     // required process later fails.
     if status.starts_with("succeeded") {
+        // Waive/supersede-aware gate (verdict 8), same store
+        // helper as settle so the two edges cannot disagree.
         let blockers: Vec<ProcessRow> = ctx
             .inner
             .store
-            .processes_for_task(&ctx.task.id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| p.required_for_completion)
-            .filter(|p| !(p.status == "exited" && p.exit_code == Some(0)))
-            .collect();
+            .required_process_blockers(&ctx.task.id)
+            .unwrap_or_default();
         if let Some(process) = blockers.first() {
             let kind = match process.status.as_str() {
                 "starting" | "running" if ctx.inner.processes.is_live(&process.id) => {
@@ -3761,6 +3891,19 @@ async fn finish_terminal(ctx: &mut RunContext, status: &str, summary: &str) -> R
     kill_before_terminal(ctx, false).await;
     capture_diff_artifact(ctx);
     checkpoint_ctx_best_effort(ctx);
+    // Cancel that landed during kill/diff capture still wins
+    // over succeeded_* (H9).
+    if status.starts_with("succeeded") && (ctx.cancel.is_cancelled() || cancel_requested(ctx)) {
+        let _ = ctx.inner.store.transition_run(
+            &ctx.run.id,
+            "cancelled",
+            "kernel",
+            "cancelled",
+            json!({}),
+        );
+        ctx.inner.notify.notify_waiters();
+        return Ok(());
+    }
     ctx.usage.wall_secs = ctx.wall.used().as_secs();
     let _ = ctx.inner.store.update_run_fields(
         &ctx.run.id,
@@ -4163,5 +4306,157 @@ mod tests {
         assert!(outcome.unwrap_err().contains("panicked"));
         let ok = guarded(async { 41 + 1 }).await.unwrap();
         assert_eq!(ok, 42);
+    }
+    #[test]
+    fn verification_detail_is_full_spec_no_argv_join_collision() {
+        let spec = |argv: Vec<&str>, cwd: &str| VerificationSpec {
+            name: "check".to_string(),
+            argv: argv.into_iter().map(|a| a.to_string()).collect(),
+            shell: None,
+            cwd: cwd.to_string(),
+            timeout_secs: 60,
+            required: true,
+        };
+        let workspace = Path::new("/tmp/ws-detail");
+        let a = verification_approval_detail(
+            &spec(vec!["a b", "c"], "."),
+            WorkspaceMode::ReadOnlyShared,
+            workspace,
+            "a b c",
+        );
+        let b = verification_approval_detail(
+            &spec(vec!["a", "b c"], "."),
+            WorkspaceMode::ReadOnlyShared,
+            workspace,
+            "a b c",
+        );
+        assert_ne!(a, b, "argv join collision must not reuse a decision");
+        let other_cwd = verification_approval_detail(
+            &spec(vec!["a b", "c"], "sub"),
+            WorkspaceMode::ReadOnlyShared,
+            workspace,
+            "a b c",
+        );
+        assert_ne!(a, other_cwd, "cwd is part of the approval identity");
+        assert_eq!(a["verification_spec"]["cwd"], ".");
+        assert_eq!(a["verification_spec"]["argv"][0], "a b");
+    }
+
+    #[test]
+    fn checkout_authorization_rechecks_grant_revoke_and_approval_expiry() {
+        use crate::redact::Redactor;
+        use crate::store::KernelStore;
+        let home =
+            std::env::temp_dir().join(format!("kernel-exec-checkout-{}", uuid::Uuid::new_v4()));
+        let store = KernelStore::open(&home, Redactor::default()).unwrap();
+        let mut req = CreateTaskRequest::new("checkout");
+        req.repo_path = Some("/tmp/checkout-recheck".to_string());
+        let created = store.create_task(&req, None, None, None).unwrap();
+        let checkout_scope = GrantScope {
+            capability: Some("existing_checkout_write".to_string()),
+            path: Some("/tmp/checkout-recheck".to_string()),
+            ..Default::default()
+        };
+        let requested = GrantScope {
+            tool_name: Some("write_file".to_string()),
+            risk_class: Some("workspace_write".to_string()),
+            path: Some("/tmp/checkout-recheck/file.txt".to_string()),
+            capability: Some("existing_checkout_write".to_string()),
+            ..Default::default()
+        };
+        // Always-checkout: decision mints a grant; revoking it
+        // invalidates the in-memory authorization (verdict 4).
+        let approval = store
+            .create_approval(
+                &created.task.id,
+                &created.run.id,
+                None,
+                "existing_checkout",
+                "write in checkout",
+                json!({}),
+                &checkout_scope,
+                Some(now_ms() + 3_600_000),
+            )
+            .unwrap();
+        store
+            .decide_approval(
+                &approval.id,
+                true,
+                "human",
+                None,
+                Some(checkout_scope.clone()),
+                "checkout",
+                Some(now_ms() + 3_600_000),
+            )
+            .unwrap();
+        let auth = CheckoutAuthorization {
+            scope: checkout_scope.clone(),
+            approval_id: approval.id.clone(),
+        };
+        assert!(checkout_authorization_valid(
+            &store,
+            &created.task.id,
+            &created.run.id,
+            &auth,
+            &requested,
+            now_ms(),
+        ));
+        let grant = store
+            .grants_for(&created.task.id, &created.run.id)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.approval_id.as_deref() == Some(approval.id.as_str()))
+            .unwrap();
+        store.revoke_grant(&grant.id).unwrap();
+        assert!(
+            !checkout_authorization_valid(
+                &store,
+                &created.task.id,
+                &created.run.id,
+                &auth,
+                &requested,
+                now_ms(),
+            ),
+            "revoked always-checkout grant must card again"
+        );
+        // Approve-once: bound to the approval expiry.
+        let once = store
+            .create_approval(
+                &created.task.id,
+                &created.run.id,
+                None,
+                "existing_checkout",
+                "write in checkout once",
+                json!({}),
+                &checkout_scope,
+                Some(now_ms() + 1_000),
+            )
+            .unwrap();
+        store
+            .decide_approval(&once.id, true, "human", None, None, "once", None)
+            .unwrap();
+        let once_auth = CheckoutAuthorization {
+            scope: checkout_scope,
+            approval_id: once.id,
+        };
+        assert!(checkout_authorization_valid(
+            &store,
+            &created.task.id,
+            &created.run.id,
+            &once_auth,
+            &requested,
+            now_ms(),
+        ));
+        assert!(
+            !checkout_authorization_valid(
+                &store,
+                &created.task.id,
+                &created.run.id,
+                &once_auth,
+                &requested,
+                now_ms() + 2_000,
+            ),
+            "approve-once past approval expiry must card again"
+        );
     }
 }

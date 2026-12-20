@@ -642,6 +642,24 @@ pub struct ProcessRow {
     pub created_at_ms: i64,
 }
 
+/// Durable human waive of a failed required process (verdict
+/// 8): recorded as a `process.required_waived` event, never by
+/// the agent. A waived process no longer blocks `succeeded_*`;
+/// a later required process exiting 0 supersedes without a
+/// waive. Replay of the same waive returns the original record
+/// with `replayed: true` and appends no second event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequiredProcessWaive {
+    pub task_id: String,
+    pub process_id: String,
+    pub run_id: String,
+    pub actor: String,
+    pub reason: Option<String>,
+    pub waived_at_ms: i64,
+    pub event_seq: i64,
+    pub replayed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerificationRow {
     pub id: String,

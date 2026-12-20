@@ -228,6 +228,11 @@ struct LiveProcess {
     exit: Arc<Mutex<Option<Option<i32>>>>,
     done: Arc<Notify>,
     killed: Arc<AtomicBool>,
+    /// Set by the monitor when it snapshots output for
+    /// finalization: drain tasks suppress `process.output`
+    /// events from here on, so a pipe-holding grandchild
+    /// cannot append events after the row is `exited` (H15).
+    finalized: Arc<AtomicBool>,
     keep_alive_after_run: bool,
 }
 
@@ -254,6 +259,13 @@ pub struct ProcessManager {
     /// Set when shutdown begins; spawn refuses afterwards so a
     /// dying executor cannot create a child shutdown missed.
     shutting_down: Arc<AtomicBool>,
+    /// Serializes spawn registration against shutdown drain
+    /// (rereview2 verdict 7): spawn holds it from the
+    /// shutting-down check until live entry + drain/monitor
+    /// handles are tracked; shutdown sets the flag, then takes
+    /// the gate before draining, so no spawn can insert a live
+    /// child or monitor after the drain passed it.
+    spawn_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ProcessManager {
@@ -265,6 +277,7 @@ impl ProcessManager {
             live: Arc::new(Mutex::new(HashMap::new())),
             monitors: Arc::new(Mutex::new(HashMap::new())),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            spawn_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -273,6 +286,7 @@ impl ProcessManager {
     /// so monitors finalize as killed; reaping is the async
     /// shutdown finisher's job.
     pub fn signal_kill_non_keep_alive(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         for process in live.values() {
             if !process.keep_alive_after_run && !process.exited() {
@@ -336,6 +350,11 @@ impl ProcessManager {
 
     /// Spawn and register a managed process. Returns process id.
     pub async fn spawn(&self, task_id: &str, run_id: &str, spec: SpawnSpec) -> Result<String> {
+        // Hold the spawn gate for the whole registration:
+        // shutdown sets `shutting_down` then waits on this
+        // gate before draining, so a spawn either registers
+        // fully before the drain or sees the flag and refuses.
+        let _spawn_gate = self.spawn_gate.lock().await;
         if self.is_shutting_down() {
             return Err(anyhow!(
                 "kernel is shutting down; refusing to spawn a process shutdown would miss"
@@ -375,6 +394,7 @@ impl ProcessManager {
             exit: Arc::new(Mutex::new(None)),
             done: Arc::new(Notify::new()),
             killed: Arc::new(AtomicBool::new(false)),
+            finalized: Arc::new(AtomicBool::new(false)),
             keep_alive_after_run: spec.keep_alive_after_run,
         });
         self.live
@@ -500,12 +520,16 @@ impl ProcessManager {
         let mut drains: Vec<Arc<AtomicBool>> = Vec::new();
         if let Some(mut out) = child.stdout.take() {
             let buf = live.stdout_buf.clone();
+            let finalized = live.finalized.clone();
             let store = self.store.clone();
             let (tid, rid, pid_id) = (task_id.to_string(), run_id.to_string(), row.id.clone());
             let done = Arc::new(AtomicBool::new(false));
             let done_flag = done.clone();
             let handle = tokio::spawn(async move {
-                drain_stream(&mut out, buf, &store, &tid, &rid, &pid_id, "stdout").await;
+                drain_stream(
+                    &mut out, buf, &store, &tid, &rid, &pid_id, "stdout", &finalized,
+                )
+                .await;
                 done_flag.store(true, Ordering::SeqCst);
             });
             self.track_task(format!("{}:stdout", row.id), handle);
@@ -513,12 +537,16 @@ impl ProcessManager {
         }
         if let Some(mut err) = child.stderr.take() {
             let buf = live.stderr_buf.clone();
+            let finalized = live.finalized.clone();
             let store = self.store.clone();
             let (tid, rid, pid_id) = (task_id.to_string(), run_id.to_string(), row.id.clone());
             let done = Arc::new(AtomicBool::new(false));
             let done_flag = done.clone();
             let handle = tokio::spawn(async move {
-                drain_stream(&mut err, buf, &store, &tid, &rid, &pid_id, "stderr").await;
+                drain_stream(
+                    &mut err, buf, &store, &tid, &rid, &pid_id, "stderr", &finalized,
+                )
+                .await;
                 done_flag.store(true, Ordering::SeqCst);
             });
             self.track_task(format!("{}:stderr", row.id), handle);
@@ -590,6 +618,10 @@ impl ProcessManager {
         while drains.iter().any(|d| !d.load(Ordering::SeqCst)) && Instant::now() < drain_deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        // Finalization point: output events stop here (H15),
+        // before artifacts/row update, so nothing appends
+        // after the exited transition.
+        live.finalized.store(true, Ordering::SeqCst);
         let killed = live.killed.load(Ordering::SeqCst);
         let (stdout_bytes, stdout_total, stdout_truncated, stdout_omitted) = {
             let buf = live.stdout_buf.lock().unwrap_or_else(|e| e.into_inner());
@@ -697,6 +729,17 @@ impl ProcessManager {
                 None,
                 json!({}),
             );
+        }
+        // Abort drain tasks still holding pipes open (setsid
+        // pipe holder): their late bytes must not event or
+        // extend artifact totals after finalization (H15).
+        {
+            let mut monitors = self.monitors.lock().unwrap_or_else(|e| e.into_inner());
+            for stream in ["stdout", "stderr"] {
+                if let Some(handle) = monitors.remove(&format!("{process_id}:{stream}")) {
+                    handle.abort();
+                }
+            }
         }
         *live.exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit_code);
         live.done.notify_waiters();
@@ -1075,8 +1118,31 @@ impl ProcessManager {
     pub async fn shutdown(&self, timeout: Duration) -> Result<()> {
         self.shutting_down.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + timeout;
+        // Wait out any in-flight spawn registration before
+        // draining (verdict 7): a spawn that passed the flag
+        // check completes live+monitor registration under the
+        // gate, then this drain sees it. Bounded by the same
+        // deadline; on expiry the caller keeps the lock and a
+        // retry re-enters here.
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, self.spawn_gate.lock()).await {
+                Ok(_gate) => {}
+                Err(_) => {
+                    return Err(anyhow!(
+                        "process shutdown timed out after {:?}: spawn registration still in flight; instance lock must be kept",
+                        timeout
+                    ));
+                }
+            }
+        }
         // Kill non-keep-alive children first, while their
         // monitors are still alive to finalize rows/artifacts.
+        // Retry-safe (verdict 7): a previous attempt may have
+        // aborted monitors before they set `live.exit`; dead
+        // children are reaped in-memory below instead of
+        // wedging every retry on a flag nobody will set.
+        self.reap_dead_live();
         let ids: Vec<String> = {
             let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
             live.iter()
@@ -1124,9 +1190,11 @@ impl ProcessManager {
                 count
             ));
         }
-        // A non-keep-alive child that survived the kill window
-        // (uninterruptible, or kill raced spawn) is not reaped:
-        // fail loudly instead of orphaning it past the lock.
+        // Monitors are dead now. Any non-keep-alive child that
+        // is actually dead gets its in-memory exit finalized
+        // here (the aborted monitor never will); a child still
+        // alive is a survivor and fails loudly for retry.
+        self.reap_dead_live();
         let survivors: Vec<String> = {
             let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
             live.iter()
@@ -1140,7 +1208,73 @@ impl ProcessManager {
                 survivors.join(", ")
             ));
         }
+        // Keep-alive children keep running by grant; their
+        // monitors are aborted and rows stay `running` for
+        // successor recovery. Evict the live entries so this
+        // manager is idle and nothing finalizes from here.
+        {
+            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            live.retain(|_, p| !p.keep_alive_after_run);
+        }
         Ok(())
+    }
+
+    /// Finalize in-memory exit for live entries whose child is
+    /// provably dead but whose monitor was aborted before it
+    /// could set `live.exit` (shutdown timeout wedge, verdict
+    /// 7). Only used on the shutdown path, where monitors are
+    /// being torn down anyway; the durable row is left for
+    /// successor recovery if the monitor never finalized it.
+    fn reap_dead_live(&self) {
+        let entries: Vec<(String, Arc<LiveProcess>)> = {
+            let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            live.iter()
+                .filter(|(_, p)| !p.keep_alive_after_run && !p.exited())
+                .map(|(id, p)| (id.clone(), p.clone()))
+                .collect()
+        };
+        for (id, process) in entries {
+            // Only when the monitor is gone (aborted by a prior
+            // shutdown attempt or the drain above): a live
+            // monitor still owns finalizing the durable row,
+            // and reaping under it would strand the row as
+            // `running` for successor recovery.
+            let monitor_gone = self
+                .monitors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id)
+                .map(|h| h.is_finished())
+                .unwrap_or(true);
+            if !monitor_gone {
+                continue;
+            }
+            let pid = process.pid.load(Ordering::SeqCst);
+            if pid == 0 || !process_alive(pid) {
+                process.finalized.store(true, Ordering::SeqCst);
+                *process.exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
+                process.done.notify_waiters();
+                self.evict(&id);
+            }
+        }
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        // No cheap liveness probe: assume alive (fail closed,
+        // shutdown reports the survivor instead of lying).
+        true
     }
 }
 
@@ -1160,10 +1294,13 @@ async fn drain_stream<R: tokio::io::AsyncRead + Unpin>(
     run_id: &str,
     process_id: &str,
     stream: &str,
+    finalized: &AtomicBool,
 ) {
     let mut chunk = [0u8; 8192];
     let mut since_event: usize = 0;
-    let mut last_event = Instant::now();
+    // First coalesced event may fire as soon as 64KiB lands;
+    // the 1s cap applies between events.
+    let mut last_event = Instant::now() - Duration::from_secs(1);
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) => break,
@@ -1174,7 +1311,14 @@ async fn drain_stream<R: tokio::io::AsyncRead + Unpin>(
                     guard.total()
                 };
                 since_event += n;
-                if since_event >= 65_536 && last_event.elapsed() >= Duration::from_secs(1) {
+                // H15: no output events after finalization
+                // begins; the finalize event carries totals and
+                // late pipe-holder bytes are not evented past
+                // the exited row / diff capture.
+                if since_event >= 65_536
+                    && last_event.elapsed() >= Duration::from_secs(1)
+                    && !finalized.load(Ordering::SeqCst)
+                {
                     since_event = 0;
                     last_event = Instant::now();
                     let truncated = buf.lock().unwrap_or_else(|e| e.into_inner()).truncated();
@@ -1294,5 +1438,104 @@ mod tests {
             assert!(env_override_denied(key), "{key}");
         }
         assert!(!env_override_denied("MY_FLAG"));
+    }
+    #[tokio::test]
+    async fn shutdown_retry_finalizes_dead_child_with_aborted_monitor() {
+        // Wedge shape (verdict 7): monitor aborted before it
+        // set live.exit, child already dead. Retry shutdown
+        // must finalize in-memory instead of waiting forever
+        // on a flag nobody sets.
+        let home = std::env::temp_dir().join(format!("kernel-proc-wedge-{}", uuid::Uuid::new_v4()));
+        let store =
+            crate::store::KernelStore::open(&home, crate::redact::Redactor::default()).unwrap();
+        let manager = ProcessManager::new(store, "boot-test".to_string(), 1024);
+        #[cfg(unix)]
+        let pid = {
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let pid = child.id();
+            child.wait().unwrap();
+            pid
+        };
+        #[cfg(not(unix))]
+        let pid = 0;
+        let live = Arc::new(LiveProcess {
+            pid: AtomicU32::new(pid),
+            stdin: Arc::new(tokio::sync::Mutex::new(None)),
+            stdout_buf: Arc::new(Mutex::new(OutputBuffer::new(1024))),
+            stderr_buf: Arc::new(Mutex::new(OutputBuffer::new(1024))),
+            exit: Arc::new(Mutex::new(None)),
+            done: Arc::new(Notify::new()),
+            killed: Arc::new(AtomicBool::new(true)),
+            finalized: Arc::new(AtomicBool::new(false)),
+            keep_alive_after_run: false,
+        });
+        manager
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("process_wedge".to_string(), live.clone());
+        // No monitor handle tracked: it was aborted/drained by
+        // the timed-out first attempt.
+        manager
+            .shutdown(Duration::from_secs(2))
+            .await
+            .expect("retry shutdown finalizes instead of wedging");
+        assert!(live.exited());
+        assert_eq!(manager.live_count(), 0);
+        assert!(manager.is_idle());
+    }
+
+    #[tokio::test]
+    async fn drain_suppresses_output_events_after_finalize() {
+        let home = std::env::temp_dir().join(format!("kernel-proc-drain-{}", uuid::Uuid::new_v4()));
+        let store =
+            crate::store::KernelStore::open(&home, crate::redact::Redactor::default()).unwrap();
+        let created = store
+            .create_task(
+                &crate::model::CreateTaskRequest::new("drain"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let data = vec![b'x'; 70_000];
+        // Finalized: late pipe-holder bytes append no event.
+        let buf = Arc::new(Mutex::new(OutputBuffer::new(1024)));
+        let finalized = AtomicBool::new(true);
+        let mut reader: &[u8] = &data;
+        drain_stream(
+            &mut reader,
+            buf,
+            &store,
+            &created.task.id,
+            &created.run.id,
+            "process_drain",
+            "stdout",
+            &finalized,
+        )
+        .await;
+        let events = store.events_after(0, Some(&created.run.id), 100).unwrap();
+        assert!(
+            events.iter().all(|e| e.kind != "process.output"),
+            "no process.output after finalize: {:?}",
+            events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+        );
+        // Not finalized: the coalesced event does fire.
+        let buf = Arc::new(Mutex::new(OutputBuffer::new(1024)));
+        let finalized = AtomicBool::new(false);
+        let mut reader: &[u8] = &data;
+        drain_stream(
+            &mut reader,
+            buf,
+            &store,
+            &created.task.id,
+            &created.run.id,
+            "process_drain",
+            "stdout",
+            &finalized,
+        )
+        .await;
+        let events = store.events_after(0, Some(&created.run.id), 100).unwrap();
+        assert!(events.iter().any(|e| e.kind == "process.output"));
     }
 }

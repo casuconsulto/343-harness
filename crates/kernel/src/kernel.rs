@@ -29,7 +29,7 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub type RegistryFactory = Arc<dyn Fn(&Path) -> ToolRegistry + Send + Sync>;
 
-pub struct KernelInner {
+pub(crate) struct KernelInner {
     pub store: KernelStore,
     pub router: RouterService,
     pub config: KernelConfig,
@@ -65,7 +65,7 @@ pub struct KernelInner {
 }
 
 /// RAII in-flight command marker; see `inflight_commands`.
-pub struct CommandGuard {
+pub(crate) struct CommandGuard {
     inner: Arc<KernelInner>,
 }
 
@@ -82,7 +82,7 @@ impl KernelInner {
 }
 
 pub struct Kernel {
-    pub inner: Arc<KernelInner>,
+    pub(crate) inner: Arc<KernelInner>,
     /// Live Kernel clones sharing this instance. Dropping the
     /// last one shuts the instance down (B3): closed flag set
     /// synchronously, non-keep-alive children signalled, and a
@@ -117,6 +117,10 @@ impl Drop for Kernel {
         // children immediately in case no runtime survives to
         // run the finisher.
         self.inner.closed.store(true, Ordering::SeqCst);
+        // Store generation closes at Drop start: external
+        // clones taken earlier refuse mutations from here, so
+        // none can write into a successor's DB (verdict 3).
+        self.inner.store.close_for_shutdown();
         self.inner.notify.notify_waiters();
         self.inner.processes.signal_kill_non_keep_alive();
         // Fast path: nothing was ever started (or everything
@@ -193,80 +197,118 @@ impl Drop for Kernel {
 /// timeout the lock is kept, unfinished handles are retained
 /// for a retry, and Err names what is still alive.
 async fn shutdown_inner(inner: &Arc<KernelInner>, timeout: Duration) -> Result<()> {
+    // Closed at shutdown start, before the lock: external
+    // store clones and commands refuse from this moment, even
+    // while a previous shutdown attempt is still draining.
+    inner.closed.store(true, Ordering::SeqCst);
+    inner.store.close_for_shutdown();
+    inner.notify.notify_waiters();
     let _guard = inner.shutdown_lock.lock().await;
     if inner.shutdown_complete.load(Ordering::SeqCst) {
         return Ok(());
     }
     inner.closed.store(true, Ordering::SeqCst);
+    inner.store.close_for_shutdown();
     inner.notify.notify_waiters();
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut handles: Vec<(String, tokio::task::JoinHandle<()>)> = Vec::new();
-    if let Some(handle) = inner
-        .scheduler
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
-        handles.push(("__scheduler".to_string(), handle));
-    }
-    {
-        let mut active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
-        for (key, handle) in active.drain() {
-            handles.push((key, handle));
+    // Drain in passes (rereview2 verdict 7): a command that
+    // started before shutdown can insert a tracked task
+    // (cancel-kill) after the first active drain, and a spawn
+    // racing the drain can register a monitor after the first
+    // process drain. Repeat until a full pass finds no
+    // scheduler/executor/monitor work and no in-flight
+    // commands, only then release the lock.
+    loop {
+        let mut handles: Vec<(String, tokio::task::JoinHandle<()>)> = Vec::new();
+        if let Some(handle) = inner
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handles.push(("__scheduler".to_string(), handle));
         }
-    }
-    for (_, handle) in &handles {
-        handle.abort();
-    }
-    // Kill/reap children and abort+await monitors while the
-    // aborted executors wind down.
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let process_result = inner.processes.shutdown(remaining).await;
-    let mut unfinished: Vec<(String, tokio::task::JoinHandle<()>)> = Vec::new();
-    for (key, mut handle) in handles {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if tokio::time::timeout(remaining, &mut handle).await.is_err() {
-            unfinished.push((key, handle));
-        }
-    }
-    if !unfinished.is_empty() || process_result.is_err() {
-        let names: Vec<String> = unfinished.iter().map(|(k, _)| k.clone()).collect();
-        // Retain unfinished handles so a retry shutdown can
-        // await the same tasks; the lock stays held meanwhile.
-        let mut active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
-        for (key, handle) in unfinished {
-            if key == "__scheduler" {
-                *inner.scheduler.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-            } else {
-                active.insert(key, handle);
+        {
+            let mut active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, handle) in active.drain() {
+                handles.push((key, handle));
             }
         }
-        drop(active);
-        let process_detail = match &process_result {
-            Ok(()) => String::new(),
-            Err(e) => format!("; {e:#}"),
-        };
-        return Err(anyhow!(
-            "kernel shutdown timed out after {:?}: task(s) {} still alive{}; instance lock kept, successor must not open this home yet",
-            timeout,
-            if names.is_empty() {
-                "none".to_string()
-            } else {
-                names.join(", ")
-            },
-            process_detail
-        ));
-    }
-    // Drain commands that started before shutdown began.
-    while inner.inflight_commands.load(Ordering::SeqCst) > 0 {
-        if tokio::time::Instant::now() >= deadline {
+        for (_, handle) in &handles {
+            handle.abort();
+        }
+        // Kill/reap children and abort+await monitors while the
+        // aborted executors wind down.
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let process_result = inner.processes.shutdown(remaining).await;
+        let mut unfinished: Vec<(String, tokio::task::JoinHandle<()>)> = Vec::new();
+        for (key, mut handle) in handles {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if tokio::time::timeout(remaining, &mut handle).await.is_err() {
+                unfinished.push((key, handle));
+            }
+        }
+        if !unfinished.is_empty() || process_result.is_err() {
+            let names: Vec<String> = unfinished.iter().map(|(k, _)| k.clone()).collect();
+            // Retain unfinished handles so a retry shutdown can
+            // await the same tasks; the lock stays held meanwhile.
+            let mut active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, handle) in unfinished {
+                if key == "__scheduler" {
+                    *inner.scheduler.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                } else {
+                    active.insert(key, handle);
+                }
+            }
+            drop(active);
+            let process_detail = match &process_result {
+                Ok(()) => String::new(),
+                Err(e) => format!("; {e:#}"),
+            };
             return Err(anyhow!(
-                "kernel shutdown timed out after {:?}: {} command(s) still in flight; instance lock kept",
+                "kernel shutdown timed out after {:?}: task(s) {} still alive{}; instance lock kept, successor must not open this home yet",
                 timeout,
-                inner.inflight_commands.load(Ordering::SeqCst)
+                if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.join(", ")
+                },
+                process_detail
             ));
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Drain commands that started before shutdown began.
+        while inner.inflight_commands.load(Ordering::SeqCst) > 0 {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(anyhow!(
+                    "kernel shutdown timed out after {:?}: {} command(s) still in flight; instance lock kept",
+                    timeout,
+                    inner.inflight_commands.load(Ordering::SeqCst)
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Second-drain check: work inserted during the pass
+        // above (tracked task, monitor, live child) sends us
+        // around again instead of leaking past the lock.
+        let scheduler_pending = inner
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        let active_pending = !inner
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if !scheduler_pending && !active_pending && inner.processes.is_idle() {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "kernel shutdown timed out after {:?}: late-registered task(s) still draining; instance lock kept",
+                timeout
+            ));
+        }
     }
     inner.store.release_instance_lock();
     inner.shutdown_complete.store(true, Ordering::SeqCst);
@@ -319,6 +361,11 @@ impl KernelBuilder {
         let store = KernelStore::open(&home, Redactor::new(self.known_secrets))?;
         let boot_id = new_id("boot");
         let recovery = store.recover(&boot_id)?;
+        // From here the store is kernel-internal: internal
+        // writes run through the shutdown drain and stop at
+        // the seal; Kernel::store() downgrades to an external
+        // clone that closes at shutdown start (verdict 3).
+        let store = store.internal_clone();
         let processes = ProcessManager::new(
             store.clone(),
             boot_id.clone(),
@@ -356,8 +403,20 @@ impl Kernel {
         KernelBuilder::new(router)
     }
 
-    pub fn store(&self) -> &KernelStore {
-        &self.inner.store
+    /// Owner store clone (verdict 3): mutations refuse from
+    /// shutdown/Drop start (shared closed flag), so a clone
+    /// taken earlier can never write into a successor
+    /// kernel's DB or re-acquire the flock. Prefer the Kernel
+    /// command surface for mutations; readers and child
+    /// agents use `read_only_store()`.
+    pub fn store(&self) -> KernelStore {
+        self.inner.store.external_clone()
+    }
+
+    /// Explicit read-only store view (children-safe api):
+    /// reads/redaction only, clones stay read-only.
+    pub fn read_only_store(&self) -> KernelStore {
+        self.inner.store.read_only_view()
     }
 
     pub fn boot_id(&self) -> &str {
@@ -393,17 +452,29 @@ impl Kernel {
     /// and swallowed: start after shutdown (terminal) or a
     /// failed instance-lock re-acquire must not serve.
     pub fn start(&self) -> Result<()> {
+        // Scheduler lock held across closed-check, lock
+        // acquire, and spawn: shutdown sets closed then takes
+        // this lock to drain, so a start racing shutdown either
+        // spawns before the drain (and is drained) or sees
+        // closed and refuses — it can never re-acquire the
+        // flock after shutdown released it (verdict 3).
+        let mut guard = self
+            .inner
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() && !self.inner.is_closed() {
+            return Ok(());
+        }
         if self.inner.is_closed() {
             return Err(anyhow!(
                 "kernel already shut down; start after shutdown is refused (shutdown is terminal for this instance)"
             ));
         }
         self.inner.store.acquire_instance_lock()?;
-        let mut guard = self
-            .inner
-            .scheduler
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        if self.inner.is_closed() {
+            return Err(anyhow!("kernel shut down during start; refusing to serve"));
+        }
         if guard.is_some() {
             return Ok(());
         }
@@ -550,11 +621,14 @@ impl Kernel {
         let handle = tokio::spawn(async move {
             processes.kill_run_processes(&rid).await;
         });
-        self.inner
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(format!("cancel-kill:{run_id}:{}", new_id("task")), handle);
+        {
+            // Insert-under-lock with the closed check inside:
+            // shutdown drains `active` under the same lock and
+            // re-drains after in-flight commands, so this task
+            // is always tracked before the lock releases.
+            let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            active.insert(format!("cancel-kill:{run_id}:{}", new_id("task")), handle);
+        }
         self.wake();
         Ok((run, seq))
     }
@@ -750,6 +824,27 @@ impl Kernel {
         if result.0 {
             self.wake();
         }
+        Ok(result)
+    }
+
+    /// Explicit human waive of a failed required process
+    /// (verdict 8): unblocks `succeeded_*` for the task.
+    /// There is deliberately no agent tool surface for this;
+    /// the store also refuses agent/model actors. Idempotent
+    /// replay returns the original record (`replayed: true`).
+    pub fn waive_required_process(
+        &self,
+        task_id: &str,
+        process_id: &str,
+        actor: &str,
+        reason: Option<&str>,
+    ) -> std::result::Result<RequiredProcessWaive, StoreError> {
+        let _command = self.ensure_open()?;
+        let result = self
+            .inner
+            .store
+            .waive_required_process(task_id, process_id, actor, reason)?;
+        self.wake();
         Ok(result)
     }
 

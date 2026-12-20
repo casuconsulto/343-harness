@@ -11,6 +11,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const SCHEMA_VERSION: i64 = 1;
@@ -321,7 +322,7 @@ pub struct InstanceLock {
 }
 
 impl InstanceLock {
-    pub fn acquire(home: &Path) -> Result<Self> {
+    pub(crate) fn acquire(home: &Path) -> Result<Self> {
         let path = home.join("kernel.lock");
         #[cfg(unix)]
         {
@@ -420,6 +421,28 @@ fn read_lock_holder(file: &mut std::fs::File) -> Option<u32> {
     text.trim().parse().ok()
 }
 
+/// Who a store clone speaks for (verdict 3, store-clone
+/// bypass). Cloning preserves access, so a read-only view can
+/// never upgrade itself. `Kernel::store()` is the owner
+/// surface (external clone, closed at shutdown start);
+/// in-process consumers that only read (child agents) get
+/// the explicit read-only view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreAccess {
+    /// Explicit read-only view/open: every mutation refuses.
+    ReadOnly,
+    /// Owner clone from `KernelStore::open`: mutations refuse
+    /// once the shared closed flag is set (shutdown/Drop start
+    /// or an explicit `close()`), so an old clone cannot write
+    /// into a successor kernel's DB.
+    External,
+    /// Kernel-internal clone (executor/process/scheduler):
+    /// mutations are allowed while shutdown drains (process
+    /// monitors finalize rows before the lock is released) and
+    /// refuse once sealed at lock release.
+    Internal,
+}
+
 #[derive(Clone)]
 pub struct KernelStore {
     conn: Arc<Mutex<Connection>>,
@@ -431,7 +454,14 @@ pub struct KernelStore {
     /// Actual schema version recorded in the DB (M15), not the
     /// binary's constant.
     db_schema_version: i64,
-    read_only: bool,
+    access: StoreAccess,
+    /// Shared generation flag: set at shutdown/Drop start.
+    /// External clones refuse mutations from that moment.
+    closed: Arc<AtomicBool>,
+    /// Shared seal: set when the instance lock is released.
+    /// Every clone, internal included, refuses mutations after
+    /// this; nothing from a dead generation writes again.
+    sealed: Arc<AtomicBool>,
 }
 
 impl KernelStore {
@@ -464,7 +494,9 @@ impl KernelStore {
             redactor,
             instance_lock: Arc::new(Mutex::new(Some(lock))),
             db_schema_version,
-            read_only: false,
+            access: StoreAccess::External,
+            closed: Arc::new(AtomicBool::new(false)),
+            sealed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -499,12 +531,95 @@ impl KernelStore {
             redactor,
             instance_lock: Arc::new(Mutex::new(None)),
             db_schema_version,
-            read_only: true,
+            access: StoreAccess::ReadOnly,
+            closed: Arc::new(AtomicBool::new(false)),
+            sealed: Arc::new(AtomicBool::new(false)),
         })
     }
 
     pub fn is_read_only(&self) -> bool {
-        self.read_only
+        self.access == StoreAccess::ReadOnly
+    }
+
+    /// Explicit read-only view of this store (children-safe
+    /// api): reads work, every mutation refuses, and cloning
+    /// the view stays read-only.
+    pub fn read_only_view(&self) -> Self {
+        let mut view = self.clone();
+        view.access = StoreAccess::ReadOnly;
+        view
+    }
+
+    /// Owner clone handed out by `Kernel::store()`: mutations
+    /// work while the generation is open and refuse from
+    /// shutdown/Drop start (closed flag), so it can never
+    /// write into a successor's DB. Readers/children use
+    /// `read_only_view()` instead.
+    pub(crate) fn external_clone(&self) -> Self {
+        let mut external = self.clone();
+        if external.access == StoreAccess::Internal {
+            external.access = StoreAccess::External;
+        }
+        external
+    }
+
+    /// Kernel-internal clone: may write during the shutdown
+    /// drain, never after the seal at lock release.
+    pub(crate) fn internal_clone(&self) -> Self {
+        let mut internal = self.clone();
+        if internal.access != StoreAccess::ReadOnly {
+            internal.access = StoreAccess::Internal;
+        }
+        internal
+    }
+
+    /// Whether this store generation is closed (shutdown/Drop
+    /// started or `close()` called): external clones refuse
+    /// mutations, and the instance lock can never be
+    /// re-acquired by this generation.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst) || self.sealed.load(Ordering::SeqCst)
+    }
+
+    /// Close this store generation to external mutations.
+    /// Kernel shutdown/Drop call this at the very start, before
+    /// draining, so a clone taken earlier cannot write into a
+    /// successor's DB. A read-only view cannot close the
+    /// generation it merely observes.
+    pub fn close(&self) {
+        if self.access != StoreAccess::ReadOnly {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn close_for_shutdown(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// Mutation gate (verdict 3). Read-only views never write;
+    /// external clones stop at closed; internal clones stop at
+    /// the seal. Idempotency replay reads are checked by
+    /// callers before this gate where a replay is a pure read.
+    fn ensure_writable(&self) -> StoreResult<()> {
+        if self.sealed.load(Ordering::SeqCst) {
+            return Err(StoreError::Conflict(
+                "kernel store is shut down (generation sealed); mutations from a previous kernel instance are refused"
+                    .to_string(),
+            ));
+        }
+        match self.access {
+            StoreAccess::ReadOnly => Err(StoreError::Conflict(
+                "kernel store is read-only; mutations require the kernel command surface"
+                    .to_string(),
+            )),
+            StoreAccess::External if self.closed.load(Ordering::SeqCst) => {
+                Err(StoreError::Conflict(
+                    "kernel store is closed (shutdown started); mutations from an old store clone are refused"
+                        .to_string(),
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Pid recorded as holding the instance lock, when this
@@ -523,7 +638,13 @@ impl KernelStore {
     /// instance, and releasing synchronously lets a successor
     /// kernel open the same home without racing task teardown.
     /// The store must not be used for writes afterwards.
-    pub fn release_instance_lock(&self) {
+    pub(crate) fn release_instance_lock(&self) {
+        // Seal before releasing: from here no clone of this
+        // generation (internal monitors included) may write,
+        // so a successor opening the home cannot race a stale
+        // writer.
+        self.closed.store(true, Ordering::SeqCst);
+        self.sealed.store(true, Ordering::SeqCst);
         let mut guard = self.instance_lock.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
     }
@@ -531,9 +652,14 @@ impl KernelStore {
     /// Re-acquire the instance lock after a release (kernel
     /// restart in-process). No-op if already held; read-only
     /// stores never take the lock.
-    pub fn acquire_instance_lock(&self) -> Result<()> {
-        if self.read_only {
+    pub(crate) fn acquire_instance_lock(&self) -> Result<()> {
+        if self.access == StoreAccess::ReadOnly {
             return Ok(());
+        }
+        if self.is_closed() {
+            return Err(anyhow!(
+                "kernel store generation is closed; a shut-down kernel cannot re-acquire the instance lock"
+            ));
         }
         let mut guard = self.instance_lock.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
@@ -790,6 +916,7 @@ impl KernelStore {
         actor_kind: &str,
         payload: Value,
     ) -> StoreResult<i64> {
+        self.ensure_writable()?;
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let seq = self.append_event_tx(&tx, task_id, run_id, kind, actor_kind, None, payload)?;
@@ -979,6 +1106,53 @@ fn active_checkout_grant_tx(
     Ok(None)
 }
 
+/// Identical-checkout-grant reuse extends expiry (rereview2
+/// seam 5 low): re-approving "always" for 24h must mean 24h
+/// from now, not whatever minutes remained on the reused row.
+/// Extension is capped at created + 30d so the row stays
+/// enforceable; returns the (possibly extended) grant.
+fn extend_checkout_grant_tx(
+    store: &KernelStore,
+    tx: &Transaction,
+    existing: GrantRow,
+    requested_expires_at_ms: Option<i64>,
+    task_id: Option<&str>,
+    run_id: Option<&str>,
+) -> StoreResult<GrantRow> {
+    let Some(requested) = requested_expires_at_ms else {
+        return Ok(existing);
+    };
+    let cap = existing.created_at_ms.saturating_add(MAX_GRANT_TTL_MS);
+    let extended = requested.min(cap);
+    if existing
+        .expires_at_ms
+        .map(|exp| exp >= extended)
+        .unwrap_or(false)
+    {
+        return Ok(existing);
+    }
+    tx.execute(
+        "UPDATE grants SET expires_at_ms = ?1 WHERE id = ?2",
+        params![extended, existing.id],
+    )?;
+    store.append_event_tx(
+        tx,
+        task_id,
+        run_id,
+        "grant.expiry_extended",
+        "human",
+        None,
+        json!({
+            "grant_id": existing.id,
+            "previous_expires_at_ms": existing.expires_at_ms,
+            "expires_at_ms": extended,
+        }),
+    )?;
+    let mut grant = existing;
+    grant.expires_at_ms = Some(extended);
+    Ok(grant)
+}
+
 /// Reject degenerate grant scopes at mint time (seam 6): the
 /// store enforces exactly the well-formedness the executor
 /// honors — empty/root-path/capability-only (non-checkout)/
@@ -1082,6 +1256,10 @@ impl KernelStore {
         // conflicting on a fresh timestamp.
         let mut req = req.clone();
         req.grant_expires_at_ms = None;
+        // Seed checkpoint is server-derived (web turn seeds from
+        // the latest checkpoint); a retry after the checkpoint
+        // advanced must replay, not conflict on its own success.
+        req.seed_session_json = None;
         sha256_hex(serde_json::to_string(&req).unwrap_or_default().as_bytes())
     }
 
@@ -1124,6 +1302,7 @@ impl KernelStore {
         repo_key: Option<&str>,
         base_commit: Option<&str>,
     ) -> StoreResult<CreatedTask> {
+        self.ensure_writable()?;
         let request_hash = Self::create_request_hash(req);
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -1201,7 +1380,14 @@ impl KernelStore {
             // identical checkout grant is reused, not duplicated.
             if scope.is_checkout_scope() {
                 if let Some(existing) = active_checkout_grant_tx(&tx, scope, now)? {
-                    let _ = existing;
+                    extend_checkout_grant_tx(
+                        self,
+                        &tx,
+                        existing,
+                        req.grant_expires_at_ms,
+                        Some(&task_id),
+                        Some(&run_id),
+                    )?;
                     continue;
                 }
             }
@@ -1394,6 +1580,7 @@ impl KernelStore {
         reason: &str,
         extra: Value,
     ) -> StoreResult<RunRow> {
+        self.ensure_writable()?;
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let run = get_run_tx(&tx, run_id)?
@@ -1480,6 +1667,7 @@ impl KernelStore {
         failure: Option<(&str, &str)>,
         usage_json: Option<&str>,
     ) -> StoreResult<()> {
+        self.ensure_writable()?;
         let conn = self.lock();
         conn.execute(
             "UPDATE runs SET
@@ -1515,6 +1703,7 @@ impl KernelStore {
         task_id: &str,
         session_json: &str,
     ) -> StoreResult<i64> {
+        self.ensure_writable()?;
         let redacted = self.redactor.redact(session_json);
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -1827,6 +2016,7 @@ impl KernelStore {
     }
 
     pub fn reconcile_cancel_requested(&self) -> StoreResult<Vec<String>> {
+        self.ensure_writable()?;
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let reconciled = self.reconcile_cancel_requested_tx(&tx)?;
@@ -1920,6 +2110,7 @@ impl KernelStore {
         max_writing_per_repo: usize,
         reason: &str,
     ) -> StoreResult<Admission> {
+        self.ensure_writable()?;
         if !matches!(target_status, "preparing" | "running" | "verifying") {
             return Err(StoreError::Validation(format!(
                 "admission target must be preparing/running/verifying (got {target_status})"
@@ -2036,6 +2227,7 @@ impl KernelStore {
         max_concurrent_runs: usize,
         max_writing_per_repo: usize,
     ) -> StoreResult<Option<RunRow>> {
+        self.ensure_writable()?;
         if max_concurrent_runs == 0 || max_writing_per_repo == 0 {
             return Err(StoreError::Validation(
                 "claim caps must be >= 1 (max_concurrent_runs and max_concurrent_writing_runs_per_repo)"
@@ -2130,6 +2322,7 @@ impl KernelStore {
     }
 
     pub fn heartbeat(&self, run_id: &str, lease_ms: i64) -> StoreResult<()> {
+        self.ensure_writable()?;
         let conn = self.lock();
         let now = now_ms();
         conn.execute(
@@ -2144,6 +2337,7 @@ impl KernelStore {
     /// already left an active status, cannot extend the lease.
     /// Returns whether the heartbeat landed.
     pub fn heartbeat_for(&self, run_id: &str, boot_id: &str, lease_ms: i64) -> StoreResult<bool> {
+        self.ensure_writable()?;
         let conn = self.lock();
         let now = now_ms();
         let changed = conn.execute(
@@ -2197,6 +2391,7 @@ impl KernelStore {
         actor: &str,
         idempotency_key: Option<&str>,
     ) -> StoreResult<(RunRow, Option<i64>)> {
+        self.ensure_writable()?;
         let request_hash = command_hash(&["cancel_run", run_id, actor]);
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -2293,6 +2488,7 @@ impl KernelStore {
         actor: &str,
         idempotency_key: Option<&str>,
     ) -> StoreResult<i64> {
+        self.ensure_writable()?;
         let request_hash = command_hash(&["message_run", run_id, actor, message]);
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -2384,6 +2580,7 @@ impl KernelStore {
         fresh_worktree: bool,
         force: bool,
     ) -> StoreResult<(RunRow, bool, Option<i64>)> {
+        self.ensure_writable()?;
         let request_hash = command_hash(&[
             "resume_run",
             from_run_id,
@@ -2444,6 +2641,7 @@ impl KernelStore {
         fresh_worktree: bool,
         force: bool,
     ) -> StoreResult<(RunRow, bool, Option<i64>)> {
+        self.ensure_writable()?;
         let request_hash = command_hash(&[
             "queue_run_for_task",
             task_id,
@@ -2667,6 +2865,7 @@ impl KernelStore {
         request_hash: &str,
         response: Value,
     ) -> StoreResult<()> {
+        self.ensure_writable()?;
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         command_record_tx(&tx, key, kind, target_id, request_hash, response)?;
@@ -2689,6 +2888,7 @@ impl KernelStore {
         arguments: &Value,
         risk_class: &str,
     ) -> StoreResult<ToolCallRow> {
+        self.ensure_writable()?;
         let id = new_id("tool");
         let args_json = self.redactor.redact_value(arguments).to_string();
         let mut conn = self.lock();
@@ -2747,6 +2947,7 @@ impl KernelStore {
         event_kind: Option<&str>,
         event_payload: Value,
     ) -> StoreResult<()> {
+        self.ensure_writable()?;
         let now = now_ms();
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -2793,6 +2994,7 @@ impl KernelStore {
         requested_scope: &GrantScope,
         expires_at_ms: Option<i64>,
     ) -> StoreResult<ApprovalRow> {
+        self.ensure_writable()?;
         let id = new_id("approval");
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -2999,10 +3201,16 @@ impl KernelStore {
         grant_expires_at_ms: Option<i64>,
         idempotency_key: Option<&str>,
     ) -> StoreResult<(ApprovalRow, Option<i64>)> {
+        self.ensure_writable()?;
         let scope_json = grant_scope
             .as_ref()
             .map(|s| serde_json::to_string(s).unwrap_or_default())
             .unwrap_or_default();
+        // Grant expiry is server-computed per call (now + 24h
+        // on the web/cli approve paths); excluding it from the
+        // idempotency hash keeps a same-key retry replaying the
+        // original decision instead of conflicting on a fresh
+        // timestamp (B4, same rule as create).
         let request_hash = command_hash(&[
             "decide_approval",
             approval_id,
@@ -3011,9 +3219,6 @@ impl KernelStore {
             note.unwrap_or(""),
             &scope_json,
             grant_for,
-            &grant_expires_at_ms
-                .map(|v| v.to_string())
-                .unwrap_or_default(),
         ]);
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -3167,6 +3372,14 @@ impl KernelStore {
                         None
                     };
                     if let Some(existing) = existing {
+                        let existing = extend_checkout_grant_tx(
+                            self,
+                            &tx,
+                            existing,
+                            grant_expires_at_ms,
+                            approval.task_id.as_deref(),
+                            approval.run_id.as_deref(),
+                        )?;
                         minted_grant_id = Some(existing.id);
                     } else {
                         let grant_id = new_id("grant");
@@ -3253,6 +3466,7 @@ impl KernelStore {
         source: &str,
         expires_at_ms: Option<i64>,
     ) -> StoreResult<GrantRow> {
+        self.ensure_writable()?;
         validate_grant_scope(scope)?;
         let expires = require_grant_expiry(
             expires_at_ms,
@@ -3322,6 +3536,7 @@ impl KernelStore {
         source: &str,
         expires_at_ms: Option<i64>,
     ) -> StoreResult<(GrantRow, bool)> {
+        self.ensure_writable()?;
         validate_grant_scope(scope)?;
         if !scope.is_checkout_scope() {
             return Err(StoreError::Validation(
@@ -3334,6 +3549,9 @@ impl KernelStore {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         if let Some(existing) = active_checkout_grant_tx(&tx, scope, now)? {
+            let existing =
+                extend_checkout_grant_tx(self, &tx, existing, Some(expires), None, None)?;
+            tx.commit()?;
             return Ok((existing, false));
         }
         let id = new_id("grant");
@@ -3485,6 +3703,7 @@ impl KernelStore {
     /// Revoke plus the seq of this command's own
     /// `grant.revoked` event (None when nothing was revoked).
     pub fn revoke_grant_seq(&self, grant_id: &str) -> StoreResult<(bool, Option<i64>)> {
+        self.ensure_writable()?;
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let grant = get_grant_tx(&tx, grant_id)?;
@@ -3519,6 +3738,7 @@ impl KernelStore {
     /// scheduler may call it periodically. Returns grant ids
     /// newly evented.
     pub fn expire_grants(&self) -> StoreResult<Vec<String>> {
+        self.ensure_writable()?;
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let expired = self.expire_grants_tx(&tx)?;
@@ -3664,6 +3884,7 @@ impl KernelStore {
         summary: Option<&str>,
         metadata: Value,
     ) -> StoreResult<ArtifactRow> {
+        self.ensure_writable()?;
         let redacted = self.redactor.redact_bytes(bytes);
         let hash = sha256_hex(&redacted);
         let rel = format!("artifacts/sha256/{}/{}", &hash[..2], hash);
@@ -3778,6 +3999,7 @@ impl KernelStore {
         required_for_completion: bool,
         keep_alive_after_run: bool,
     ) -> StoreResult<ProcessRow> {
+        self.ensure_writable()?;
         let id = new_id("process");
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -3862,6 +4084,7 @@ impl KernelStore {
         event_kind: Option<&str>,
         event_payload: Value,
     ) -> StoreResult<()> {
+        self.ensure_writable()?;
         let now = now_ms();
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -3901,6 +4124,250 @@ impl KernelStore {
         Ok(())
     }
 
+    // ---- required-process waive / supersede (verdict 8) ----
+
+    /// Waive a failed required process so it no longer blocks
+    /// `succeeded_*` for its task. Explicit human act only:
+    /// there is no agent tool surface for this, and agent/model
+    /// actors are refused here too, so a future tool wiring
+    /// cannot self-waive. Durable record is a
+    /// `process.required_waived` event (actor, reason, process
+    /// id, timestamp) committed in the same transaction as the
+    /// check. Idempotent: replaying the same waive returns the
+    /// original record with `replayed: true`, no second event.
+    /// Only a required process that already failed
+    /// (exited nonzero / killed / failed / interrupted_unknown)
+    /// can be waived; a running one must finish first, and an
+    /// exited-0 one needs no waive.
+    pub fn waive_required_process(
+        &self,
+        task_id: &str,
+        process_id: &str,
+        actor: &str,
+        reason: Option<&str>,
+    ) -> StoreResult<RequiredProcessWaive> {
+        self.ensure_writable()?;
+        let actor = actor.trim();
+        if actor.is_empty()
+            || matches!(
+                actor.to_ascii_lowercase().as_str(),
+                "agent" | "model" | "tool" | "assistant"
+            )
+        {
+            return Err(StoreError::Validation(
+                "required-process waive requires an explicit human actor; the agent cannot waive its own required process"
+                    .to_string(),
+            ));
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let process = tx
+            .query_row(
+                "SELECT * FROM processes WHERE id = ?1",
+                params![process_id],
+                process_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("process {process_id}")))?;
+        let run = get_run_tx(&tx, &process.run_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("run {}", process.run_id)))?;
+        if run.task_id != task_id {
+            return Err(StoreError::Validation(format!(
+                "process {process_id} does not belong to task {task_id}"
+            )));
+        }
+        if !process.required_for_completion {
+            return Err(StoreError::Validation(format!(
+                "process {process_id} is not required_for_completion; nothing to waive"
+            )));
+        }
+        // Replay first: the original waive stands even if the
+        // retry carries a different reason.
+        if let Some(existing) = self.waive_for_process_tx(&tx, process_id)? {
+            return Ok(existing);
+        }
+        let failed = match process.status.as_str() {
+            "exited" => process.exit_code != Some(0),
+            "killed" | "failed" | "interrupted_unknown" => true,
+            _ => false,
+        };
+        if !failed {
+            return Err(StoreError::InvalidTransition(format!(
+                "required process {process_id} is {} (exit {:?}); only a failed required process can be waived",
+                process.status, process.exit_code
+            )));
+        }
+        let now = now_ms();
+        let seq = self.append_event_tx(
+            &tx,
+            Some(task_id),
+            Some(&process.run_id),
+            "process.required_waived",
+            "human",
+            Some(actor),
+            json!({
+                "process_id": process_id,
+                "task_id": task_id,
+                "run_id": process.run_id,
+                "actor": actor,
+                "reason": reason,
+                "process_status": process.status,
+                "exit_code": process.exit_code,
+                "waived_at_ms": now,
+            }),
+        )?;
+        tx.commit()?;
+        Ok(RequiredProcessWaive {
+            task_id: task_id.to_string(),
+            process_id: process_id.to_string(),
+            run_id: process.run_id.clone(),
+            actor: actor.to_string(),
+            reason: reason.map(|r| r.to_string()),
+            waived_at_ms: now,
+            event_seq: seq,
+            replayed: false,
+        })
+    }
+
+    fn waive_for_process_tx(
+        &self,
+        tx: &Transaction,
+        process_id: &str,
+    ) -> StoreResult<Option<RequiredProcessWaive>> {
+        let row: Option<(i64, Option<String>, Option<String>, String, i64)> = tx
+            .query_row(
+                "SELECT seq, task_id, run_id, payload_json, created_at_ms FROM events
+                 WHERE kind = 'process.required_waived'
+                   AND json_extract(payload_json, '$.process_id') = ?1
+                 ORDER BY seq LIMIT 1",
+                params![process_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(
+            row.map(|(seq, task_id, run_id, payload_json, created_at_ms)| {
+                let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+                RequiredProcessWaive {
+                    task_id: task_id.unwrap_or_default(),
+                    process_id: process_id.to_string(),
+                    run_id: run_id.unwrap_or_default(),
+                    actor: payload
+                        .get("actor")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    reason: payload
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .map(|r| r.to_string()),
+                    waived_at_ms: payload
+                        .get("waived_at_ms")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(created_at_ms),
+                    event_seq: seq,
+                    replayed: true,
+                }
+            }),
+        )
+    }
+
+    /// All durable required-process waives for a task, oldest
+    /// first (display/audit surface for the api lane).
+    pub fn required_process_waives(&self, task_id: &str) -> StoreResult<Vec<RequiredProcessWaive>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT seq, run_id, payload_json, created_at_ms FROM events
+             WHERE kind = 'process.required_waived' AND task_id = ?1
+             ORDER BY seq",
+        )?;
+        let rows: Vec<(i64, Option<String>, String, i64)> = stmt
+            .query_map(params![task_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|(seq, run_id, payload_json, created_at_ms)| {
+                let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+                RequiredProcessWaive {
+                    task_id: task_id.to_string(),
+                    process_id: payload
+                        .get("process_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    run_id: run_id.unwrap_or_default(),
+                    actor: payload
+                        .get("actor")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    reason: payload
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .map(|r| r.to_string()),
+                    waived_at_ms: payload
+                        .get("waived_at_ms")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(created_at_ms),
+                    event_seq: seq,
+                    replayed: false,
+                }
+            })
+            .collect())
+    }
+
+    /// Required processes of a task that still block
+    /// `succeeded_*` (verdict 8 gate, single source for settle
+    /// + terminal edge + resume-unknown check): a required
+    /// process blocks unless it exited 0, was explicitly
+    /// waived by a human, or was superseded — a *later*
+    /// required process (spawn order) exited 0. A rerun that is
+    /// still running, failed, or unknown supersedes nothing.
+    /// Running/starting required processes always block here;
+    /// settle waits on the live ones before consulting this.
+    pub fn required_process_blockers(&self, task_id: &str) -> StoreResult<Vec<ProcessRow>> {
+        let processes: Vec<ProcessRow> = self
+            .processes_for_task(task_id)?
+            .into_iter()
+            .filter(|p| p.required_for_completion)
+            .collect();
+        let waived: std::collections::HashSet<String> = self
+            .required_process_waives(task_id)?
+            .into_iter()
+            .map(|w| w.process_id)
+            .collect();
+        Ok(required_blockers(&processes, &waived))
+    }
+
+    /// Waiting-approval runs whose approval already decided
+    /// approved and which have no pending approval: ready to
+    /// run, only admission stands between them and execution.
+    /// The scheduler adopts these ahead of claiming new queued
+    /// work (boot-adoption starvation, rereview2 verdict 7).
+    pub fn approved_waiting_approval_run_ids(&self) -> StoreResult<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT r.id FROM runs r
+             WHERE r.status = 'waiting_approval'
+               AND EXISTS (SELECT 1 FROM approvals a
+                           WHERE a.run_id = r.id AND a.status = 'approved')
+               AND NOT EXISTS (SELECT 1 FROM approvals a
+                               WHERE a.run_id = r.id AND a.status = 'pending')
+             ORDER BY r.created_at_ms, r.rowid",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     // ---- verifications ----
 
     pub fn create_verification(
@@ -3910,6 +4377,7 @@ impl KernelStore {
         name: &str,
         required: bool,
     ) -> StoreResult<VerificationRow> {
+        self.ensure_writable()?;
         let id = new_id("verify");
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -3967,6 +4435,7 @@ impl KernelStore {
         artifact_id: Option<&str>,
         summary: &str,
     ) -> StoreResult<()> {
+        self.ensure_writable()?;
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         tx.execute(
@@ -4009,6 +4478,7 @@ impl KernelStore {
     /// `Kernel::build` acquires it in `KernelStore::open` before
     /// calling this.
     pub fn recover(&self, boot_id: &str) -> StoreResult<Value> {
+        self.ensure_writable()?;
         let now = now_ms();
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -4178,7 +4648,7 @@ impl KernelStore {
             // supports, so a downgrade/forward state is visible.
             "schema_version": self.db_schema_version,
             "binary_schema_version": SCHEMA_VERSION,
-            "read_only": self.read_only,
+            "read_only": self.is_read_only(),
             "instance_lock_holder_pid": self.instance_lock_holder_pid(),
             "store_path": self.home.join("kernel.sqlite3").display().to_string(),
             "queued_runs": count("SELECT COUNT(*) FROM runs WHERE status = 'queued'")?,
@@ -4244,6 +4714,39 @@ impl KernelStore {
     }
 }
 
+/// Pure required-process gate (verdict 8): see
+/// `KernelStore::required_process_blockers`. `processes` is in
+/// spawn order; supersede compares positions, never timestamps
+/// alone (same-ms spawns keep rowid order from the query).
+fn required_blockers(
+    processes: &[ProcessRow],
+    waived: &std::collections::HashSet<String>,
+) -> Vec<ProcessRow> {
+    let mut blockers = Vec::new();
+    for (index, process) in processes.iter().enumerate() {
+        if process.status == "exited" && process.exit_code == Some(0) {
+            continue;
+        }
+        if waived.contains(&process.id) {
+            continue;
+        }
+        let failed = match process.status.as_str() {
+            "exited" => process.exit_code != Some(0),
+            "killed" | "failed" | "interrupted_unknown" => true,
+            _ => false,
+        };
+        if failed
+            && processes[index + 1..]
+                .iter()
+                .any(|later| later.status == "exited" && later.exit_code == Some(0))
+        {
+            continue;
+        }
+        blockers.push(process.clone());
+    }
+    blockers
+}
+
 fn artifact_from_row(row: &rusqlite::Row) -> rusqlite::Result<ArtifactRow> {
     Ok(ArtifactRow {
         id: row.get("id")?,
@@ -4299,4 +4802,354 @@ fn verification_from_row(row: &rusqlite::Row) -> rusqlite::Result<VerificationRo
         created_at_ms: row.get("created_at_ms")?,
         finished_at_ms: row.get("finished_at_ms")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_store(label: &str) -> (PathBuf, KernelStore) {
+        let home =
+            std::env::temp_dir().join(format!("kernel-store-{}-{}", label, uuid::Uuid::new_v4()));
+        let store = KernelStore::open(&home, Redactor::default()).unwrap();
+        (home, store)
+    }
+
+    fn make_task(store: &KernelStore) -> CreatedTask {
+        store
+            .create_task(&CreateTaskRequest::new("test task"), None, None, None)
+            .unwrap()
+    }
+
+    fn make_required_process(
+        store: &KernelStore,
+        task_id: &str,
+        run_id: &str,
+        status: &str,
+        exit_code: Option<i64>,
+    ) -> ProcessRow {
+        let row = store
+            .create_process(
+                run_id,
+                task_id,
+                None,
+                "tool",
+                Some(&["false".to_string()]),
+                None,
+                None,
+                "/tmp",
+                "boot-test",
+                true,
+                false,
+            )
+            .unwrap();
+        store
+            .update_process(
+                &row.id,
+                task_id,
+                run_id,
+                status,
+                None,
+                None,
+                exit_code,
+                None,
+                None,
+                None,
+                json!({}),
+            )
+            .unwrap();
+        store.get_process(&row.id).unwrap().unwrap()
+    }
+
+    #[test]
+    fn closed_clone_cannot_write_successor_or_reacquire_lock() {
+        let (home, store) = open_store("closed-clone");
+        let created = make_task(&store);
+        let old_clone = store.clone();
+        let read_view = store.read_only_view();
+        // Read-only view: reads work, mutations refuse, and a
+        // clone of the view stays read-only.
+        assert!(read_view.get_task(&created.task.id).unwrap().is_some());
+        assert!(read_view
+            .append_event(None, None, "test.event", "human", json!({}))
+            .is_err());
+        assert!(read_view
+            .clone()
+            .append_event(None, None, "test.event", "human", json!({}))
+            .is_err());
+        // Shutdown start closes the generation to external clones.
+        store.close_for_shutdown();
+        assert!(old_clone.is_closed());
+        assert!(old_clone
+            .append_event(None, None, "test.event", "human", json!({}))
+            .is_err());
+        // Internal clone may still write during the drain, but
+        // not after the seal at lock release.
+        let internal = store.internal_clone();
+        assert!(internal
+            .append_event(None, None, "test.drain", "kernel", json!({}))
+            .is_ok());
+        store.release_instance_lock();
+        assert!(internal
+            .append_event(None, None, "test.event", "kernel", json!({}))
+            .is_err());
+        assert!(old_clone.acquire_instance_lock().is_err());
+        // Successor opens the home; the old clone still cannot
+        // write into its DB.
+        let successor = KernelStore::open(&home, Redactor::default()).unwrap();
+        assert!(old_clone
+            .append_event(None, None, "test.event", "human", json!({}))
+            .is_err());
+        assert!(successor
+            .append_event(None, None, "test.event", "human", json!({}))
+            .is_ok());
+        successor.release_instance_lock();
+    }
+
+    #[test]
+    fn decide_replay_excludes_server_computed_expiry() {
+        let (_home, store) = open_store("decide-hash");
+        let created = make_task(&store);
+        let scope = GrantScope {
+            capability: Some("existing_checkout_write".to_string()),
+            path: Some("/tmp/checkout-hash".to_string()),
+            ..Default::default()
+        };
+        let approval = store
+            .create_approval(
+                &created.task.id,
+                &created.run.id,
+                None,
+                "existing_checkout",
+                "write in checkout",
+                json!({}),
+                &scope,
+                Some(now_ms() + 3_600_000),
+            )
+            .unwrap();
+        let first = store
+            .decide_approval_with_key(
+                &approval.id,
+                true,
+                "human",
+                None,
+                Some(scope.clone()),
+                "checkout",
+                Some(now_ms() + 3_600_000),
+                Some("decide-key-1"),
+            )
+            .unwrap();
+        // Same key, fresh server-computed expiry: replay, not
+        // a 409 conflict on its own success (B4).
+        let replay = store
+            .decide_approval_with_key(
+                &approval.id,
+                true,
+                "human",
+                None,
+                Some(scope),
+                "checkout",
+                Some(now_ms() + 7_200_000),
+                Some("decide-key-1"),
+            )
+            .unwrap();
+        assert_eq!(first.id, replay.id);
+        assert_eq!(replay.status, "approved");
+        assert_eq!(store.list_grants(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn identical_checkout_grant_reuse_extends_expiry() {
+        let (_home, store) = open_store("grant-reuse");
+        let scope = GrantScope {
+            capability: Some("existing_checkout_write".to_string()),
+            path: Some("/tmp/checkout-reuse".to_string()),
+            ..Default::default()
+        };
+        let (grant, minted) = store
+            .ensure_checkout_grant(&scope, "test", Some(now_ms() + 60_000))
+            .unwrap();
+        assert!(minted);
+        let later = now_ms() + 3_600_000;
+        let (reused, minted) = store
+            .ensure_checkout_grant(&scope, "test", Some(later))
+            .unwrap();
+        assert!(!minted);
+        assert_eq!(reused.id, grant.id);
+        assert_eq!(reused.expires_at_ms, Some(later));
+    }
+
+    #[test]
+    fn queue_run_for_task_without_from_replays_same_key() {
+        let (_home, store) = open_store("queue-replay");
+        let created = make_task(&store);
+        store
+            .transition_run(
+                &created.run.id,
+                "needs_attention",
+                "kernel",
+                "test",
+                json!({}),
+            )
+            .unwrap();
+        let (run, replayed, seq) = store
+            .queue_run_for_task_seq(&created.task.id, None, Some("queue-key-1"), false, false)
+            .unwrap();
+        assert!(!replayed);
+        // Retry without from_run_id must replay the original
+        // queue, not resolve latest (the new queued run) and
+        // 409 on its own success (B4 handler shape).
+        let (retry, replayed, retry_seq) = store
+            .queue_run_for_task_seq(&created.task.id, None, Some("queue-key-1"), false, false)
+            .unwrap();
+        assert!(replayed);
+        assert_eq!(retry.id, run.id);
+        assert_eq!(retry_seq, seq);
+    }
+
+    #[test]
+    fn waive_required_process_unblocks_and_replays() {
+        let (_home, store) = open_store("waive");
+        let created = make_task(&store);
+        let failed =
+            make_required_process(&store, &created.task.id, &created.run.id, "exited", Some(1));
+        assert_eq!(
+            store
+                .required_process_blockers(&created.task.id)
+                .unwrap()
+                .len(),
+            1
+        );
+        // The agent cannot waive its own required process.
+        assert!(store
+            .waive_required_process(&created.task.id, &failed.id, "agent", None)
+            .is_err());
+        let waive = store
+            .waive_required_process(&created.task.id, &failed.id, "human", Some("known flake"))
+            .unwrap();
+        assert!(!waive.replayed);
+        assert_eq!(waive.actor, "human");
+        assert!(store
+            .required_process_blockers(&created.task.id)
+            .unwrap()
+            .is_empty());
+        // Idempotent replay: original record, no second event.
+        let replay = store
+            .waive_required_process(&created.task.id, &failed.id, "human", None)
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.event_seq, waive.event_seq);
+        assert_eq!(
+            store
+                .required_process_waives(&created.task.id)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn waive_refuses_running_and_supersede_needs_later_exit_zero() {
+        let (_home, store) = open_store("supersede");
+        let created = make_task(&store);
+        let running =
+            make_required_process(&store, &created.task.id, &created.run.id, "running", None);
+        assert!(store
+            .waive_required_process(&created.task.id, &running.id, "human", None)
+            .is_err());
+        store
+            .update_process(
+                &running.id,
+                &created.task.id,
+                &created.run.id,
+                "killed",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                json!({}),
+            )
+            .unwrap();
+        // A later required process that also fails supersedes
+        // nothing: both block.
+        let later_failed =
+            make_required_process(&store, &created.task.id, &created.run.id, "exited", Some(2));
+        assert_eq!(
+            store
+                .required_process_blockers(&created.task.id)
+                .unwrap()
+                .len(),
+            2
+        );
+        // A later required exit-0 supersedes both failures.
+        make_required_process(&store, &created.task.id, &created.run.id, "exited", Some(0));
+        assert!(store
+            .required_process_blockers(&created.task.id)
+            .unwrap()
+            .is_empty());
+        let _ = later_failed;
+    }
+
+    #[test]
+    fn approved_waiting_approval_runs_are_identified() {
+        let (_home, store) = open_store("approved-waiting");
+        let created = make_task(&store);
+        store
+            .transition_run(
+                &created.run.id,
+                "waiting_approval",
+                "kernel",
+                "test",
+                json!({}),
+            )
+            .unwrap();
+        let scope = GrantScope {
+            capability: Some("existing_checkout_write".to_string()),
+            path: Some("/tmp/checkout-waiting".to_string()),
+            ..Default::default()
+        };
+        let approval = store
+            .create_approval(
+                &created.task.id,
+                &created.run.id,
+                None,
+                "existing_checkout",
+                "write in checkout",
+                json!({}),
+                &scope,
+                Some(now_ms() + 3_600_000),
+            )
+            .unwrap();
+        // Pending: not ready.
+        assert!(store
+            .approved_waiting_approval_run_ids()
+            .unwrap()
+            .is_empty());
+        store
+            .decide_approval(&approval.id, true, "human", None, None, "once", None)
+            .unwrap();
+        assert_eq!(
+            store.approved_waiting_approval_run_ids().unwrap(),
+            vec![created.run.id.clone()]
+        );
+        // A second pending approval makes it not-ready again.
+        store
+            .create_approval(
+                &created.task.id,
+                &created.run.id,
+                None,
+                "tool",
+                "another",
+                json!({}),
+                &scope,
+                Some(now_ms() + 3_600_000),
+            )
+            .unwrap();
+        assert!(store
+            .approved_waiting_approval_run_ids()
+            .unwrap()
+            .is_empty());
+    }
 }

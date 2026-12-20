@@ -3,7 +3,7 @@
 
 use agy_session::models::{Role, ToolCall};
 use kernel::model::*;
-use kernel::{Kernel, KernelConfig};
+use kernel::{Kernel, KernelConfig, Redactor};
 use router::adapters::{AdapterRegistry, CompletionResponse, ProviderAdapter, ProviderRequest};
 use router::config::{PoolEntry, RouterConfig, RoutingConfig};
 use router::ledger::Ledger;
@@ -2219,12 +2219,16 @@ async fn approved_once_prep_and_verification_survive_restart() {
         .pending_approval_for_run(&created.run.id)
         .unwrap()
         .unwrap();
-    let store = kernel.store().clone();
     kernel.shutdown().await.unwrap();
     drop(kernel);
+    // Decide while down through a fresh store generation: an old
+    // store clone is closed at shutdown and must refuse (rereview2
+    // store-clone bypass), so this opens the db anew.
+    let store = KernelStore::open(&home, Redactor::default()).unwrap();
     store
         .decide_approval(&approval.id, true, "test", None, None, "once", None)
         .unwrap();
+    drop(store);
     let kernel2 = make_kernel(&home);
     wait_for_status(&kernel2, &created.run.id, &["succeeded_unverified"]).await;
     let approvals = kernel2.store().approvals_for_run(&created.run.id).unwrap();
@@ -2257,12 +2261,16 @@ async fn approved_once_prep_and_verification_survive_restart() {
         .pending_approval_for_run(&created.run.id)
         .unwrap()
         .unwrap();
-    let store = kernel.store().clone();
     kernel.shutdown().await.unwrap();
     drop(kernel);
+    // Decide while down through a fresh store generation: an old
+    // store clone is closed at shutdown and must refuse (rereview2
+    // store-clone bypass), so this opens the db anew.
+    let store = KernelStore::open(&home, Redactor::default()).unwrap();
     store
         .decide_approval(&approval.id, true, "test", None, None, "once", None)
         .unwrap();
+    drop(store);
     let kernel2 = make_kernel(&home);
     wait_for_status(&kernel2, &created.run.id, &["succeeded_verified"]).await;
     let approvals = kernel2.store().approvals_for_run(&created.run.id).unwrap();
