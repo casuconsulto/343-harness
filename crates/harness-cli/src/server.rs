@@ -882,6 +882,7 @@ async fn handle_chat_completions(
                             id,
                             name,
                             arguments_json: args_val,
+                            thought_signature: None,
                         })
                     })
                     .collect();

@@ -314,6 +314,7 @@ fn parse_ollama_tool_calls(val: Option<&Value>) -> Vec<ToolCall> {
                     id: format!("ollama_call_{}", idx),
                     name,
                     arguments_json: args,
+                    thought_signature: None,
                 });
             }
         }

@@ -228,6 +228,7 @@ impl ProviderAdapter for OpenAIAdapter {
                     id,
                     name,
                     arguments_json: args_json,
+                    thought_signature: None,
                 });
             }
         }

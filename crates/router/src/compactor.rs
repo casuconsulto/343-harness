@@ -293,6 +293,7 @@ mod tests {
             id: "call-1".to_string(),
             name: "read_file".to_string(),
             arguments_json: serde_json::json!({"path":"README.md"}),
+            thought_signature: None,
         });
         messages.push(assistant);
         let mut tool = msg("tool-result", Role::Tool, "tool output".to_string());

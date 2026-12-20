@@ -21,6 +21,14 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments_json: serde_json::Value,
+    /// Gemini `thoughtSignature` from the part that carried this
+    /// function call. Gemini 3.x rejects a rebuilt history whose
+    /// functionCall parts lack the signature it issued (400
+    /// "missing a thought_signature"), so it round-trips with the
+    /// call through session/checkpoint serialization. `None` for
+    /// every other provider and for pre-signature checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 /// One content part of a message, in wire order. The harness is

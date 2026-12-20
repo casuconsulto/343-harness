@@ -4291,6 +4291,7 @@ mod tests {
                         "argv": ["false"],
                         "required_for_completion": true,
                     }),
+                    thought_signature: None,
                 }]
             } else {
                 Vec::new()

@@ -224,6 +224,7 @@ impl ProviderAdapter for AnthropicAdapter {
                         id,
                         name,
                         arguments_json: input,
+                        thought_signature: None,
                     });
                 }
             }

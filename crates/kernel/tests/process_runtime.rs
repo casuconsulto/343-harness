@@ -376,6 +376,7 @@ fn lane_c_tool(name: &str, args: serde_json::Value) -> ToolCall {
         id: format!("call_{}", uuid::Uuid::new_v4()),
         name: name.to_string(),
         arguments_json: args,
+        thought_signature: None,
     }
 }
 

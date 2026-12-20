@@ -4116,6 +4116,7 @@ mod tests {
                 id: id.to_string(),
                 name: name.to_string(),
                 arguments_json: json!({}),
+                thought_signature: None,
             }],
             tool_call_id: None,
             timestamp: String::new(),
