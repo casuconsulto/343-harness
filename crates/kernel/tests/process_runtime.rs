@@ -2,7 +2,7 @@
 
 use kernel::model::*;
 use kernel::process::{ProcessManager, SpawnSpec};
-use kernel::store::KernelStore;
+use kernel::store::OwnerStore;
 use kernel::Redactor;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -14,9 +14,9 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn setup(label: &str) -> (KernelStore, ProcessManager, String, String, PathBuf) {
+fn setup(label: &str) -> (OwnerStore, ProcessManager, String, String, PathBuf) {
     let home = temp_dir(label);
-    let store = KernelStore::open(&home, Redactor::default()).unwrap();
+    let store = OwnerStore::open(&home, Redactor::default()).unwrap();
     let req: CreateTaskRequest = serde_json::from_value(serde_json::json!({
         "prompt": "proc",
         "source_kind": "http",
@@ -210,7 +210,7 @@ async fn environment_allowlist_excludes_secrets() {
 async fn over_cap_output_tail_preserved_totals_honest() {
     // Small cap so the stream exceeds it deterministically.
     let home = temp_dir("cap");
-    let store = KernelStore::open(&home, Redactor::default()).unwrap();
+    let store = OwnerStore::open(&home, Redactor::default()).unwrap();
     let req: CreateTaskRequest = serde_json::from_value(serde_json::json!({
         "prompt": "cap",
         "source_kind": "http",
@@ -605,13 +605,13 @@ fn lane_c_request(prompt: &str, repo: &Path, mode: WorkspaceMode) -> CreateTaskR
 
 async fn lane_c_wait(kernel: &Kernel, run_id: &str, statuses: &[&str]) -> RunRow {
     for _ in 0..600 {
-        let run = kernel.store().get_run(run_id).unwrap().unwrap();
+        let run = kernel.owner_store().get_run(run_id).unwrap().unwrap();
         if statuses.contains(&run.status.as_str()) {
             return run;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let run = kernel.store().get_run(run_id).unwrap().unwrap();
+    let run = kernel.owner_store().get_run(run_id).unwrap().unwrap();
     panic!(
         "run {run_id} stuck in {} ({:?} {:?}), wanted {:?}",
         run.status, run.failure_kind, run.failure_detail, statuses
@@ -646,7 +646,7 @@ async fn workspace_mcp_config_never_executes_in_kernel_run() {
     lane_c_wait(&kernel, &created.run.id, &["succeeded_unverified"]).await;
     assert!(!marker.exists(), "workspace MCP server executed");
     let events = kernel
-        .store()
+        .owner_store()
         .events_after(0, Some(&created.run.id), 200)
         .unwrap();
     assert!(
@@ -670,7 +670,7 @@ async fn existing_checkout_approval_counts_active_while_running() {
         .unwrap();
     lane_c_wait(&kernel, &created.run.id, &["waiting_approval"]).await;
     let approval = kernel
-        .store()
+        .owner_store()
         .pending_approval_for_run(&created.run.id)
         .unwrap()
         .unwrap();
@@ -681,7 +681,7 @@ async fn existing_checkout_approval_counts_active_while_running() {
     // not waiting_approval for its whole execution.
     let run = lane_c_wait(&kernel, &created.run.id, &["running"]).await;
     assert_eq!(run.status, "running");
-    assert!(kernel.store().active_run_count().unwrap() >= 1);
+    assert!(kernel.owner_store().active_run_count().unwrap() >= 1);
     lane_c_wait(&kernel, &created.run.id, &["succeeded_unverified"]).await;
     kernel.shutdown().await.unwrap();
 }
@@ -763,7 +763,7 @@ async fn verification_in_read_only_requires_approval() {
     let created = kernel.create_task(&req, None).unwrap();
     lane_c_wait(&kernel, &created.run.id, &["waiting_approval"]).await;
     let approval = kernel
-        .store()
+        .owner_store()
         .pending_approval_for_run(&created.run.id)
         .unwrap()
         .unwrap();
@@ -778,7 +778,7 @@ async fn verification_in_read_only_requires_approval() {
     );
     // Verification row not left running.
     let verifications = kernel
-        .store()
+        .owner_store()
         .verifications_for_run(&created.run.id)
         .unwrap();
     assert!(verifications.iter().all(|v| v.status != "running"));
@@ -837,7 +837,7 @@ async fn keep_alive_requires_approval() {
         .unwrap();
     lane_c_wait(&kernel, &created.run.id, &["waiting_approval"]).await;
     let approval = kernel
-        .store()
+        .owner_store()
         .pending_approval_for_run(&created.run.id)
         .unwrap()
         .unwrap();
@@ -845,7 +845,7 @@ async fn keep_alive_requires_approval() {
         .decide_approval(&approval.id, false, "test", None, None, "once", None)
         .unwrap();
     lane_c_wait(&kernel, &created.run.id, &["succeeded_unverified"]).await;
-    let processes = kernel.store().processes_for_run(&created.run.id).unwrap();
+    let processes = kernel.owner_store().processes_for_run(&created.run.id).unwrap();
     assert!(
         processes.iter().all(|p| !p.keep_alive_after_run),
         "no keep-alive process without approval"
@@ -868,7 +868,7 @@ async fn required_background_process_gates_completion() {
         Some("required_process_running")
     );
     // Required process preserved for inspection; clean it up.
-    let processes = kernel.store().processes_for_run(&created.run.id).unwrap();
+    let processes = kernel.owner_store().processes_for_run(&created.run.id).unwrap();
     assert_eq!(processes.len(), 1);
     assert_eq!(processes[0].status, "running");
     kernel.process_kill(&processes[0].id).await.unwrap();
@@ -890,13 +890,13 @@ async fn agent_kills_own_background_process_without_approval() {
     lane_c_wait(&kernel, &created.run.id, &["succeeded_unverified"]).await;
     assert!(
         kernel
-            .store()
+            .owner_store()
             .pending_approval_for_run(&created.run.id)
             .unwrap()
             .is_none(),
         "own-process kill needed no approval"
     );
-    let processes = kernel.store().processes_for_run(&created.run.id).unwrap();
+    let processes = kernel.owner_store().processes_for_run(&created.run.id).unwrap();
     assert_eq!(processes.len(), 1);
     assert!(
         matches!(processes[0].status.as_str(), "killed" | "exited"),
@@ -916,7 +916,7 @@ async fn m11_process_input_kill_idempotency_keys() {
     req.budget.max_wall_secs = 3;
     let created = kernel.create_task(&req, None).unwrap();
     lane_c_wait(&kernel, &created.run.id, &["needs_attention"]).await;
-    let processes = kernel.store().processes_for_run(&created.run.id).unwrap();
+    let processes = kernel.owner_store().processes_for_run(&created.run.id).unwrap();
     assert_eq!(processes.len(), 1);
     let pid = processes[0].id.clone();
     let first = kernel

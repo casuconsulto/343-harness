@@ -343,14 +343,14 @@ fn task_request(prompt: &str, repo: &Path) -> CreateTaskRequest {
 
 async fn wait_for_status(kernel: &Kernel, run_id: &str, statuses: &[&str]) -> RunRow {
     for _ in 0..600 {
-        let run = kernel.store().get_run(run_id).unwrap().unwrap();
+        let run = kernel.owner_store().get_run(run_id).unwrap().unwrap();
         if statuses.contains(&run.status.as_str()) {
             return run;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let run = kernel.store().get_run(run_id).unwrap().unwrap();
-    let events = kernel.store().events_after(0, Some(run_id), 50).unwrap();
+    let run = kernel.owner_store().get_run(run_id).unwrap().unwrap();
+    let events = kernel.owner_store().events_after(0, Some(run_id), 50).unwrap();
     panic!(
         "run {run_id} stuck in {} (failure: {:?} {:?}), wanted {:?}; events: {}",
         run.status,
@@ -387,10 +387,10 @@ async fn s1_01_02_durable_create_and_idempotent() {
     drop(kernel);
     // Restart: state survives exactly.
     let kernel2 = make_kernel(&home);
-    let task = kernel2.store().get_task(&created.task.id).unwrap().unwrap();
+    let task = kernel2.owner_store().get_task(&created.task.id).unwrap().unwrap();
     assert_eq!(task.status, "succeeded_unverified");
     let events = kernel2
-        .store()
+        .owner_store()
         .events_after(0, Some(&created.run.id), 100)
         .unwrap();
     assert!(events.iter().any(|e| e.kind == "task.created"));
@@ -426,11 +426,11 @@ async fn s1_03_04_concurrent_runs_worktree_isolation() {
         assert_eq!(content, format!("writer-{i}"));
         assert!(run.branch_name.unwrap().starts_with("harness/"));
         // Diff artifact captured.
-        let artifacts = kernel.store().artifacts_for_run(run_id).unwrap();
+        let artifacts = kernel.owner_store().artifacts_for_run(run_id).unwrap();
         assert!(artifacts.iter().any(|a| a.kind == "diff_summary"));
         let patch = artifacts.iter().find(|a| a.kind == "diff_patch").unwrap();
         let (_, bytes) = kernel
-            .store()
+            .owner_store()
             .read_artifact_bytes(&patch.id)
             .unwrap()
             .unwrap();
@@ -464,7 +464,7 @@ async fn s1_05_dirty_source_not_mutated() {
         std::fs::read_to_string(Path::new(&worktree).join("shared.txt")).unwrap(),
         "original\n"
     );
-    let events = kernel.store().events_after(0, Some(&run.id), 100).unwrap();
+    let events = kernel.owner_store().events_after(0, Some(&run.id), 100).unwrap();
     let prepared = events
         .iter()
         .find(|e| e.kind == "run.workspace_prepared")
@@ -483,7 +483,7 @@ async fn s1_08_unknown_tool_approval_survives_restart() {
         .unwrap();
     let run = wait_for_status(&kernel, &created.run.id, &["waiting_approval"]).await;
     let approval = kernel
-        .store()
+        .owner_store()
         .pending_approval_for_run(&run.id)
         .unwrap()
         .unwrap();
@@ -492,7 +492,7 @@ async fn s1_08_unknown_tool_approval_survives_restart() {
     drop(kernel);
     tokio::time::sleep(Duration::from_millis(100)).await;
     let kernel2 = make_kernel(&home);
-    let still = kernel2.store().get_approval(&approval.id).unwrap().unwrap();
+    let still = kernel2.owner_store().get_approval(&approval.id).unwrap().unwrap();
     assert_eq!(still.status, "pending");
     let decided = kernel2
         .decide_approval(&approval.id, true, "test", None, None, "once", None)
@@ -506,7 +506,7 @@ async fn s1_08_unknown_tool_approval_survives_restart() {
     // Run continues: unknown tool executes (not found in registry ->
     // structured error result), agent finishes.
     let run = wait_for_status(&kernel2, &created.run.id, &["succeeded_unverified"]).await;
-    let tools = kernel2.store().tool_calls_for_run(&run.id).unwrap();
+    let tools = kernel2.owner_store().tool_calls_for_run(&run.id).unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].tool_name, "mystery_tool");
     assert_eq!(tools[0].status, "failed");
@@ -528,7 +528,7 @@ async fn s1_07_06_interrupted_unknown_and_resume() {
     let created = kernel
         .create_task(&task_request("WRITE:x.txt:y", &repo), None)
         .unwrap();
-    let store = kernel.store().clone();
+    let store = kernel.owner_store().clone();
     store
         .transition_run(&created.run.id, "running", "kernel", "test", json!({}))
         .unwrap();
@@ -557,9 +557,9 @@ async fn s1_07_06_interrupted_unknown_and_resume() {
     drop(kernel);
     // New boot recovers.
     let kernel2 = make_kernel(&home);
-    let run = kernel2.store().get_run(&created.run.id).unwrap().unwrap();
+    let run = kernel2.owner_store().get_run(&created.run.id).unwrap().unwrap();
     assert_eq!(run.status, "interrupted");
-    let tools = kernel2.store().tool_calls_for_run(&run.id).unwrap();
+    let tools = kernel2.owner_store().tool_calls_for_run(&run.id).unwrap();
     assert_eq!(tools[0].status, "interrupted_unknown");
     // Resume creates a linked run that completes without replaying
     // the unknown tool call automatically (fake writes x.txt via a
@@ -577,7 +577,7 @@ async fn s1_07_06_interrupted_unknown_and_resume() {
     assert!(replayed);
     assert_eq!(replay.id, resumed.id);
     wait_for_status(&kernel2, &resumed.id, &["succeeded_unverified"]).await;
-    let tools = kernel2.store().tool_calls_for_run(&run.id).unwrap();
+    let tools = kernel2.owner_store().tool_calls_for_run(&run.id).unwrap();
     assert_eq!(tools[0].status, "interrupted_unknown");
     kernel2.shutdown().await.unwrap();
 }
@@ -600,7 +600,7 @@ async fn s1_15_16_17_verification_states() {
     let created = kernel.create_task(&req, None).unwrap();
     wait_for_status(&kernel, &created.run.id, &["succeeded_verified"]).await;
     let verifications = kernel
-        .store()
+        .owner_store()
         .verifications_for_run(&created.run.id)
         .unwrap();
     assert_eq!(verifications[0].status, "passed");
@@ -658,7 +658,7 @@ async fn s1_20_secret_hygiene() {
         .unwrap();
     wait_for_status(&kernel, &created.run.id, &["succeeded_unverified"]).await;
     let events = kernel
-        .store()
+        .owner_store()
         .events_after(0, Some(&created.run.id), 200)
         .unwrap();
     let serialized = serde_json::to_string(&events).unwrap();
@@ -667,14 +667,14 @@ async fn s1_20_secret_hygiene() {
         "secret leaked into events"
     );
     let checkpoint = kernel
-        .store()
+        .owner_store()
         .load_checkpoint(&created.run.id)
         .unwrap()
         .unwrap();
     assert!(!checkpoint.contains("test-secret-value-12345"));
-    for artifact in kernel.store().artifacts_for_run(&created.run.id).unwrap() {
+    for artifact in kernel.owner_store().artifacts_for_run(&created.run.id).unwrap() {
         let (_, bytes) = kernel
-            .store()
+            .owner_store()
             .read_artifact_bytes(&artifact.id)
             .unwrap()
             .unwrap();
@@ -699,7 +699,7 @@ async fn s1_21_path_confinement_and_read_only() {
     let run = wait_for_status(&kernel, &created.run.id, &["waiting_approval"]).await;
     assert!(!outside.exists());
     let approval = kernel
-        .store()
+        .owner_store()
         .pending_approval_for_run(&run.id)
         .unwrap()
         .unwrap();
@@ -717,7 +717,7 @@ async fn s1_21_path_confinement_and_read_only() {
         std::fs::read_to_string(repo.join("shared.txt")).unwrap(),
         "original\n"
     );
-    let tools = kernel.store().tool_calls_for_run(&created.run.id).unwrap();
+    let tools = kernel.owner_store().tool_calls_for_run(&created.run.id).unwrap();
     assert_eq!(tools[0].status, "denied");
     kernel.shutdown().await.unwrap();
 }
@@ -738,7 +738,7 @@ async fn cancel_queued_and_active() {
     assert_eq!(cancelled.status, "cancelled");
     kernel.start().unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let run = kernel.store().get_run(&created.run.id).unwrap().unwrap();
+    let run = kernel.owner_store().get_run(&created.run.id).unwrap().unwrap();
     assert_eq!(run.status, "cancelled");
     kernel.shutdown().await.unwrap();
 }
@@ -759,7 +759,7 @@ async fn shell_tool_linux_and_large_output() {
         )
         .unwrap();
     wait_for_status(&kernel, &created.run.id, &["succeeded_unverified"]).await;
-    let tools = kernel.store().tool_calls_for_run(&created.run.id).unwrap();
+    let tools = kernel.owner_store().tool_calls_for_run(&created.run.id).unwrap();
     assert_eq!(tools[0].status, "succeeded");
     let result: serde_json::Value =
         serde_json::from_str(tools[0].result_json.as_deref().unwrap()).unwrap();
@@ -770,11 +770,11 @@ async fn shell_tool_linux_and_large_output() {
 
 // ---------- lane B review-fix regression tests ----------
 
-use kernel::store::{KernelStore, StoreError};
+use kernel::store::{OwnerStore, ReadOnlyStore, StoreError};
 
-fn open_store(label: &str) -> (PathBuf, KernelStore) {
+fn open_store(label: &str) -> (PathBuf, OwnerStore) {
     let home = temp_dir(label);
-    let store = KernelStore::open(&home, kernel::Redactor::default()).unwrap();
+    let store = OwnerStore::open(&home, kernel::Redactor::default()).unwrap();
     (home, store)
 }
 
@@ -826,11 +826,10 @@ fn b3_second_kernel_same_home_fails_drop_releases() {
     let ro = Kernel::open_read_only_store(&home).unwrap();
     assert!(ro.is_read_only());
     assert!(ro.health_counts().is_ok());
-    assert!(
-        ro.create_task(&store_req("nope"), None, None, None)
-            .is_err(),
-        "read-only store must not write"
-    );
+    // Slice 2 store type split: ReadOnlyStore names no
+    // mutator, so `ro.create_task(...)` no longer compiles —
+    // the read-only guarantee is by type, not runtime refusal.
+    assert!(ro.list_tasks(None, 10).is_ok());
     drop(ro);
     // Drop (last clone) releases the lock.
     drop(kernel);
@@ -842,7 +841,7 @@ fn b3_second_kernel_same_home_fails_drop_releases() {
     drop(kernel2);
     // Read-only open of a missing home creates nothing.
     let missing = temp_dir("home-missing").join("nope");
-    assert!(KernelStore::open_read_only(&missing, kernel::Redactor::default()).is_err());
+    assert!(ReadOnlyStore::open_read_only(&missing, kernel::Redactor::default()).is_err());
     assert!(!missing.exists());
 }
 
@@ -1498,13 +1497,13 @@ fn m15_migration_downgrade_and_checksum_policy() {
     drop(store);
     sql(
         &home,
-        "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(2, 0, 'future')",
+        "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(3, 0, 'future')",
     );
-    let err = KernelStore::open(&home, kernel::Redactor::default())
+    let err = OwnerStore::open(&home, kernel::Redactor::default())
         .err()
         .expect("newer schema must refuse");
     assert!(format!("{err:#}").contains("newer"), "{err:#}");
-    assert!(KernelStore::open_read_only(&home, kernel::Redactor::default()).is_err());
+    assert!(ReadOnlyStore::open_read_only(&home, kernel::Redactor::default()).is_err());
 
     // Checksum mismatch with intact schema: forward-migration
     // acceptance with recorded update + event.
@@ -1514,9 +1513,9 @@ fn m15_migration_downgrade_and_checksum_policy() {
         &home,
         "UPDATE schema_migrations SET checksum = 'deadbeef' WHERE version = 1",
     );
-    let store = KernelStore::open(&home, kernel::Redactor::default()).unwrap();
-    assert_eq!(store.schema_version(), 1);
-    assert_eq!(store.health_counts().unwrap()["schema_version"], json!(1));
+    let store = OwnerStore::open(&home, kernel::Redactor::default()).unwrap();
+    assert_eq!(store.schema_version(), 2);
+    assert_eq!(store.health_counts().unwrap()["schema_version"], json!(2));
     let events = store.events_after(0, None, 100).unwrap();
     assert!(events.iter().any(|e| e.kind == "schema.checksum_updated"));
     drop(store);
@@ -1537,7 +1536,7 @@ fn m15_migration_downgrade_and_checksum_policy() {
         &home,
         "UPDATE schema_migrations SET checksum = 'deadbeef' WHERE version = 1; DROP TABLE grants;",
     );
-    assert!(KernelStore::open(&home, kernel::Redactor::default()).is_err());
+    assert!(OwnerStore::open(&home, kernel::Redactor::default()).is_err());
 }
 
 #[test]
@@ -1822,7 +1821,7 @@ async fn tool_park_reentry_waits_for_same_bucket_writer() {
         .unwrap();
     wait_for_status(&kernel, &a.run.id, &["waiting_approval"]).await;
     let approval = kernel
-        .store()
+        .owner_store()
         .pending_approval_for_run(&a.run.id)
         .unwrap()
         .unwrap();
@@ -1840,16 +1839,16 @@ async fn tool_park_reentry_waits_for_same_bucket_writer() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
-        kernel.store().get_run(&a.run.id).unwrap().unwrap().status,
+        kernel.owner_store().get_run(&a.run.id).unwrap().unwrap().status,
         "waiting_approval",
         "approved A must wait for the checkout writer"
     );
     assert_eq!(
-        kernel.store().get_run(&b.run.id).unwrap().unwrap().status,
+        kernel.owner_store().get_run(&b.run.id).unwrap().unwrap().status,
         "running"
     );
     let events = kernel
-        .store()
+        .owner_store()
         .events_after(0, Some(&a.run.id), 200)
         .unwrap();
     assert!(
@@ -1872,7 +1871,7 @@ async fn prep_park_reentry_respects_checkout_bucket() {
         .unwrap();
     wait_for_status(&kernel, &a.run.id, &["waiting_approval"]).await;
     let approval = kernel
-        .store()
+        .owner_store()
         .pending_approval_for_run(&a.run.id)
         .unwrap()
         .unwrap();
@@ -1891,7 +1890,7 @@ async fn prep_park_reentry_respects_checkout_bucket() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
-        kernel.store().get_run(&a.run.id).unwrap().unwrap().status,
+        kernel.owner_store().get_run(&a.run.id).unwrap().unwrap().status,
         "waiting_approval",
         "prep-approved A must wait for the checkout writer"
     );
@@ -1927,7 +1926,7 @@ async fn verification_park_reentry_respects_global_cap() {
     let a = kernel.create_task(&req, None).unwrap();
     wait_for_status(&kernel, &a.run.id, &["waiting_approval"]).await;
     let approval = kernel
-        .store()
+        .owner_store()
         .pending_approval_for_run(&a.run.id)
         .unwrap()
         .unwrap();
@@ -1942,7 +1941,7 @@ async fn verification_park_reentry_respects_global_cap() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
-        kernel.store().get_run(&a.run.id).unwrap().unwrap().status,
+        kernel.owner_store().get_run(&a.run.id).unwrap().unwrap().status,
         "waiting_approval",
         "verification-approved A must wait for the global slot"
     );
@@ -1980,7 +1979,7 @@ async fn boot_adoption_over_cap_queues_excess() {
             .iter()
             .filter(|id| {
                 kernel
-                    .store()
+                    .owner_store()
                     .get_run(id)
                     .unwrap()
                     .unwrap()
@@ -2003,13 +2002,13 @@ async fn boot_adoption_over_cap_queues_excess() {
         let adopted_id = [&a.run.id, &b.run.id]
             .into_iter()
             .find(|id| {
-                let run = kernel2.store().get_run(id).unwrap().unwrap();
+                let run = kernel2.owner_store().get_run(id).unwrap().unwrap();
                 run.boot_id.as_deref() == Some(boot2.as_str()) && run.status == "waiting_approval"
             })
             .expect("an adopted waiting run")
             .clone();
         let approval = kernel2
-            .store()
+            .owner_store()
             .pending_approval_for_run(&adopted_id)
             .unwrap()
             .unwrap();
@@ -2088,17 +2087,17 @@ async fn shutdown_kills_non_keep_alive_children() {
         .unwrap();
     wait_until("child process running", || {
         kernel
-            .store()
+            .owner_store()
             .processes_for_run(&created.run.id)
             .unwrap()
             .iter()
             .any(|p| p.status == "running" && p.pid.is_some())
     })
     .await;
-    let process = kernel.store().processes_for_run(&created.run.id).unwrap()[0].clone();
+    let process = kernel.owner_store().processes_for_run(&created.run.id).unwrap()[0].clone();
     let pid = process.pid.unwrap();
     kernel.shutdown().await.unwrap();
-    let after = kernel.store().get_process(&process.id).unwrap().unwrap();
+    let after = kernel.owner_store().get_process(&process.id).unwrap().unwrap();
     assert!(
         matches!(after.status.as_str(), "killed" | "exited"),
         "child finalized by shutdown, got {}",
@@ -2187,7 +2186,7 @@ async fn required_process_resume_bypass_gated_task_wide() {
     // exit 3) is still running; needs_attention preserves it.
     let run = wait_for_status(&kernel, &created.run.id, &["needs_attention"]).await;
     assert_eq!(run.failure_kind.as_deref(), Some("budget_exhausted"));
-    let processes = kernel.store().processes_for_task(&created.task.id).unwrap();
+    let processes = kernel.owner_store().processes_for_task(&created.task.id).unwrap();
     assert_eq!(processes.len(), 1);
     assert!(processes[0].required_for_completion);
     // Resume: the new run spawns no required process itself,
@@ -2199,7 +2198,7 @@ async fn required_process_resume_bypass_gated_task_wide() {
         Some("required_process_failed"),
         "resume must not succeed while a prior required process fails"
     );
-    let processes = kernel.store().processes_for_task(&created.task.id).unwrap();
+    let processes = kernel.owner_store().processes_for_task(&created.task.id).unwrap();
     assert_eq!(processes[0].status, "exited");
     assert_eq!(processes[0].exit_code, Some(3));
     kernel.shutdown().await.unwrap();
@@ -2216,7 +2215,7 @@ async fn approved_once_prep_and_verification_survive_restart() {
         .unwrap();
     wait_for_status(&kernel, &created.run.id, &["waiting_approval"]).await;
     let approval = kernel
-        .store()
+        .owner_store()
         .pending_approval_for_run(&created.run.id)
         .unwrap()
         .unwrap();
@@ -2225,14 +2224,14 @@ async fn approved_once_prep_and_verification_survive_restart() {
     // Decide while down through a fresh store generation: an old
     // store clone is closed at shutdown and must refuse (rereview2
     // store-clone bypass), so this opens the db anew.
-    let store = KernelStore::open(&home, Redactor::default()).unwrap();
+    let store = OwnerStore::open(&home, Redactor::default()).unwrap();
     store
         .decide_approval(&approval.id, true, "test", None, None, "once", None)
         .unwrap();
     drop(store);
     let kernel2 = make_kernel(&home);
     wait_for_status(&kernel2, &created.run.id, &["succeeded_unverified"]).await;
-    let approvals = kernel2.store().approvals_for_run(&created.run.id).unwrap();
+    let approvals = kernel2.owner_store().approvals_for_run(&created.run.id).unwrap();
     assert_eq!(
         approvals.len(),
         1,
@@ -2258,7 +2257,7 @@ async fn approved_once_prep_and_verification_survive_restart() {
     let created = kernel.create_task(&req, None).unwrap();
     wait_for_status(&kernel, &created.run.id, &["waiting_approval"]).await;
     let approval = kernel
-        .store()
+        .owner_store()
         .pending_approval_for_run(&created.run.id)
         .unwrap()
         .unwrap();
@@ -2267,14 +2266,14 @@ async fn approved_once_prep_and_verification_survive_restart() {
     // Decide while down through a fresh store generation: an old
     // store clone is closed at shutdown and must refuse (rereview2
     // store-clone bypass), so this opens the db anew.
-    let store = KernelStore::open(&home, Redactor::default()).unwrap();
+    let store = OwnerStore::open(&home, Redactor::default()).unwrap();
     store
         .decide_approval(&approval.id, true, "test", None, None, "once", None)
         .unwrap();
     drop(store);
     let kernel2 = make_kernel(&home);
     wait_for_status(&kernel2, &created.run.id, &["succeeded_verified"]).await;
-    let approvals = kernel2.store().approvals_for_run(&created.run.id).unwrap();
+    let approvals = kernel2.owner_store().approvals_for_run(&created.run.id).unwrap();
     assert_eq!(
         approvals.len(),
         1,
@@ -2309,7 +2308,7 @@ async fn expired_non_tool_approval_not_reasked_after_restart() {
     let kernel2 = make_kernel(&home);
     let run = wait_for_status(&kernel2, &created.run.id, &["needs_attention"]).await;
     assert_eq!(run.failure_kind.as_deref(), Some("approval_denied"));
-    let approvals = kernel2.store().approvals_for_run(&created.run.id).unwrap();
+    let approvals = kernel2.owner_store().approvals_for_run(&created.run.id).unwrap();
     assert_eq!(
         approvals.len(),
         1,
@@ -2355,7 +2354,7 @@ async fn checkpoint_over_5000_events_loads() {
     // old event-log sha check read the first 5000 events, found
     // A's sha, and false-corrupted B.
     kernel
-        .store()
+        .owner_store()
         .save_checkpoint(&created.run.id, &created.task.id, &session_json("v1"))
         .unwrap();
     {
@@ -2380,7 +2379,7 @@ async fn checkpoint_over_5000_events_loads() {
         tx.commit().unwrap();
     }
     kernel
-        .store()
+        .owner_store()
         .save_checkpoint(&created.run.id, &created.task.id, &session_json("v2"))
         .unwrap();
     kernel.start().unwrap();
@@ -2628,7 +2627,7 @@ async fn seam5_edit_test_turn_one_checkout_card_then_covered() {
     let created = kernel.create_task(&req, None).unwrap();
     wait_for_status(&kernel, &created.run.id, &["waiting_approval"]).await;
     let pending = kernel
-        .store()
+        .owner_store()
         .pending_approval_for_run(&created.run.id)
         .unwrap()
         .expect("one checkout card");
@@ -2657,7 +2656,7 @@ async fn seam5_edit_test_turn_one_checkout_card_then_covered() {
         "edited\n"
     );
     // Exactly one approval for the whole edit+test turn.
-    let approvals = kernel.store().list_approvals(None, 100).unwrap();
+    let approvals = kernel.owner_store().list_approvals(None, 100).unwrap();
     assert_eq!(approvals.len(), 1, "{approvals:?}");
     // Next turn on same checkout: grant covers prep + tools.
     let created2 = kernel.create_task(&req, None).unwrap();
@@ -2667,14 +2666,14 @@ async fn seam5_edit_test_turn_one_checkout_card_then_covered() {
         &["succeeded_unverified", "completed"],
     )
     .await;
-    assert_eq!(kernel.store().list_approvals(None, 100).unwrap().len(), 1);
+    assert_eq!(kernel.owner_store().list_approvals(None, 100).unwrap().len(), 1);
     // Destructive still prompts per action despite checkout grant.
     let mut req3 = task_request("SHELL:rm -rf out.txt", &repo);
     req3.workspace_mode = WorkspaceMode::ExistingCheckout;
     let created3 = kernel.create_task(&req3, None).unwrap();
     wait_for_status(&kernel, &created3.run.id, &["waiting_approval"]).await;
     let pending = kernel
-        .store()
+        .owner_store()
         .pending_approval_for_run(&created3.run.id)
         .unwrap()
         .expect("destructive card");
