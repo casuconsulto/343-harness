@@ -2,6 +2,15 @@
 //! (§8.3). Agent turns create kernel tasks/runs; turn_id is the
 //! run_id. No second in-memory turn state: events, approvals, and
 //! cancellation all read/write kernel state.
+//!
+//! Trust boundary (slice-1 review H1/H2): the http surface never
+//! accepts client-supplied grants, seed sessions, session binding,
+//! or provenance. `source_kind` is derived from the surface that
+//! authenticated the request ("http" here, "web" for the compat
+//! turn), never from the request body. Web turns create an
+//! existing-checkout task with NO grants: writes/shell in the real
+//! checkout park on a real approval card (compat approve endpoint),
+//! and "always" decisions mint expiring run/task-scoped grants.
 
 use crate::server::{check_auth, check_auth_with_query, AppState};
 use agy_session::storage::save_session;
@@ -17,21 +26,163 @@ use axum::{
 use kernel::model::*;
 use kernel::store::StoreError;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::path::Path as FsPath;
 use std::time::Duration;
 
-fn store_error_response(e: StoreError) -> Response {
-    let status = match &e {
-        StoreError::Conflict(_) | StoreError::InvalidTransition(_) => StatusCode::CONFLICT,
-        StoreError::NotFound(_) => StatusCode::NOT_FOUND,
-        StoreError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    (
-        status,
-        Json(json!({"error": {"message": e.to_string(), "type": "kernel_error"}})),
+/// Default lifetime for grants minted by an "always" approval
+/// decision when the caller does not name an expiry (compat path).
+/// The strict decision endpoint requires an explicit expiry.
+pub(crate) const DEFAULT_GRANT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+const MAX_GRANT_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+const MAX_ERROR_CHARS: usize = 500;
+
+// ---- error shape -------------------------------------------------
+// Every kernel-api error is {"error": {"code", "message", ...}} with
+// the message redacted (known secrets + patterns) and capped. Raw
+// store/sqlite detail never reaches the wire.
+
+pub(crate) fn cap_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars).collect();
+        out.push_str("…[truncated]");
+        out
+    }
+}
+
+fn redact(state: &AppState, text: &str) -> String {
+    cap_text(
+        &state.kernel.store().redactor().redact(text),
+        MAX_ERROR_CHARS,
     )
-        .into_response()
+}
+
+pub(crate) fn api_error(
+    state: &AppState,
+    status: StatusCode,
+    code: &str,
+    message: impl Into<String>,
+    extra: Value,
+) -> Response {
+    let mut error = Map::new();
+    error.insert("code".to_string(), json!(code));
+    error.insert("type".to_string(), json!(code));
+    error.insert("message".to_string(), json!(redact(state, &message.into())));
+    if let Value::Object(extra) = extra {
+        for (k, v) in extra {
+            error.insert(k, v);
+        }
+    }
+    (status, Json(json!({ "error": Value::Object(error) }))).into_response()
+}
+
+fn bad_request(state: &AppState, code: &str, message: impl Into<String>) -> Response {
+    api_error(state, StatusCode::BAD_REQUEST, code, message, json!({}))
+}
+
+/// Transitions a human may request from a run in `status`, for 409
+/// bodies. Store enforcement is authoritative; this is the api's
+/// honest mirror of the resume/message/cancel rules.
+pub(crate) fn allowed_transitions(status: &str) -> Vec<&'static str> {
+    match status {
+        "queued" | "preparing" | "running" | "verifying" => vec!["cancel", "message"],
+        "waiting_approval" => vec!["cancel", "message", "decide_approval"],
+        "needs_attention" | "interrupted" => vec!["resume", "cancel"],
+        "failed" | "cancelled" | "succeeded_unverified" => vec!["resume"],
+        "succeeded_verified" | "failed_verification" => vec!["resume_with_force"],
+        _ => vec![],
+    }
+}
+
+const RESUME_BLOCKED: &[&str] = &[
+    "queued",
+    "preparing",
+    "running",
+    "waiting_approval",
+    "verifying",
+];
+const RESUME_FORCE_ONLY: &[&str] = &["succeeded_verified", "failed_verification"];
+
+fn store_error_response(state: &AppState, e: StoreError) -> Response {
+    store_error_response_for_run(state, e, None)
+}
+
+fn store_error_response_for_run(state: &AppState, e: StoreError, run_id: Option<&str>) -> Response {
+    match &e {
+        StoreError::InvalidTransition(msg) => {
+            let mut extra = json!({});
+            if let Some(run_id) = run_id {
+                if let Ok(Some(run)) = state.kernel.store().get_run(run_id) {
+                    extra = json!({
+                        "run_id": run.id,
+                        "current_status": run.status,
+                        "allowed_transitions": allowed_transitions(&run.status),
+                    });
+                }
+            }
+            api_error(
+                state,
+                StatusCode::CONFLICT,
+                "invalid_transition",
+                msg.clone(),
+                extra,
+            )
+        }
+        StoreError::Conflict(msg) => api_error(
+            state,
+            StatusCode::CONFLICT,
+            "conflict",
+            msg.clone(),
+            json!({}),
+        ),
+        StoreError::Validation(msg) => api_error(
+            state,
+            StatusCode::BAD_REQUEST,
+            "validation",
+            msg.clone(),
+            json!({}),
+        ),
+        StoreError::SessionConflict {
+            active_run_id,
+            active_status,
+            ..
+        } => api_error(
+            state,
+            StatusCode::CONFLICT,
+            "session_turn_active",
+            "a turn is already active for this session",
+            json!({
+                "active_run_id": active_run_id,
+                "current_status": active_status,
+                "allowed_transitions": allowed_transitions(active_status),
+            }),
+        ),
+        StoreError::CheckpointCorrupt { run_id, .. } => api_error(
+            state,
+            StatusCode::CONFLICT,
+            "checkpoint_corrupt",
+            format!("run {run_id} checkpoint failed integrity verification"),
+            json!({ "run_id": run_id }),
+        ),
+        StoreError::NotFound(msg) => api_error(
+            state,
+            StatusCode::NOT_FOUND,
+            "not_found",
+            msg.clone(),
+            json!({}),
+        ),
+        StoreError::Other(_) => api_error(
+            state,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "internal kernel error",
+            json!({}),
+        ),
+    }
 }
 
 fn with_timestamps(mut value: Value) -> Value {
@@ -52,14 +203,38 @@ fn with_timestamps(mut value: Value) -> Value {
     value
 }
 
-fn task_json(task: &TaskRow) -> Value {
-    with_timestamps(serde_json::to_value(task).unwrap_or(json!({})))
+/// Serialize a row, add rfc3339 timestamps, and run the whole value
+/// through the redactor so title/source_ref/verification/detail
+/// fields cannot replay a secret that reached storage (lows).
+fn row_json(state: &AppState, value: Value) -> Value {
+    state
+        .kernel
+        .store()
+        .redactor()
+        .redact_value(&with_timestamps(value))
 }
-fn run_json(run: &RunRow) -> Value {
-    with_timestamps(serde_json::to_value(run).unwrap_or(json!({})))
+
+fn task_json(state: &AppState, task: &TaskRow) -> Value {
+    row_json(state, serde_json::to_value(task).unwrap_or(json!({})))
 }
-fn event_json(event: &EventRow) -> Value {
-    with_timestamps(serde_json::to_value(event).unwrap_or(json!({})))
+fn run_json(state: &AppState, run: &RunRow) -> Value {
+    row_json(state, serde_json::to_value(run).unwrap_or(json!({})))
+}
+fn event_json(state: &AppState, event: &EventRow) -> Value {
+    row_json(state, serde_json::to_value(event).unwrap_or(json!({})))
+}
+
+fn latest_seq(state: &AppState) -> Option<i64> {
+    state.kernel.store().latest_event_seq().ok()
+}
+
+fn idempotency_key(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| cap_text(&s, 200))
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +247,10 @@ pub struct ListQuery {
     pub limit: Option<i64>,
     #[serde(default)]
     pub after_seq: Option<i64>,
+    /// Accepted in the shape only so it can be rejected explicitly
+    /// where unsupported instead of silently ignored (lows).
+    #[serde(default)]
+    pub cursor: Option<String>,
     #[serde(default)]
     pub token: Option<String>,
 }
@@ -80,19 +259,402 @@ fn limit(q: &ListQuery) -> i64 {
     q.limit.unwrap_or(100).clamp(1, 1000)
 }
 
+fn reject_cursor(state: &AppState, q: &ListQuery) -> Option<Response> {
+    q.cursor.as_ref().map(|_| {
+        bad_request(
+            state,
+            "unsupported_cursor",
+            "cursor pagination is not supported on this list; use limit/status filters (events use after_seq)",
+        )
+    })
+}
+
+// ---- strict http create shape (H2, M9, B5) -----------------------
+
+const PRIVILEGED_CREATE_FIELDS: &[&str] = &[
+    "grants",
+    "grant_expires_at_ms",
+    "seed_session_json",
+    "source_kind",
+    "session_id",
+];
+const CREATE_FIELDS: &[&str] = &[
+    "title",
+    "prompt",
+    "source_ref",
+    "repo_path",
+    "workspace_mode",
+    "base_ref",
+    "routing",
+    "budget",
+    "verification",
+    "priority",
+    // Typed routing constraints (M9 plumbing).
+    "minimum_tier",
+    "allowed_entries",
+    "denied_entries",
+    "requires_vision",
+    "minimum_context_tokens",
+    "max_attempts",
+    "requested_model",
+];
+const VERIFICATION_FIELDS: &[&str] = &["name", "argv", "shell", "cwd", "timeout_secs", "required"];
+const BUDGET_FIELDS: &[&str] = &[
+    "max_model_steps",
+    "max_tool_calls",
+    "max_wall_secs",
+    "max_estimated_cost_usd",
+    "max_input_tokens",
+    "max_output_tokens",
+];
+pub(crate) const VALID_TIERS: &[&str] = &["weak", "standard", "strong"];
+
+fn unknown_keys(obj: &Map<String, Value>, allowed: &[&str]) -> Vec<String> {
+    obj.keys()
+        .filter(|k| !allowed.contains(&k.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Parse and validate the http create-task body. Returns the kernel
+/// request with honest provenance and redacted free-text fields, or
+/// an error response. Unknown and privileged fields are rejected,
+/// never silently dropped (B5/H2/M9).
+fn parse_http_create_task(state: &AppState, body: &Value) -> Result<CreateTaskRequest, Response> {
+    let Some(obj) = body.as_object() else {
+        return Err(bad_request(
+            state,
+            "invalid_request",
+            "request body must be a JSON object",
+        ));
+    };
+    let privileged: Vec<&str> = PRIVILEGED_CREATE_FIELDS
+        .iter()
+        .filter(|f| obj.contains_key(**f))
+        .copied()
+        .collect();
+    if !privileged.is_empty() {
+        return Err(api_error(
+            state,
+            StatusCode::BAD_REQUEST,
+            "privileged_field_rejected",
+            format!(
+                "field(s) {} are not accepted over http; grants come from approval decisions, session seeding is cli-only, provenance is derived from the authenticated surface",
+                privileged.join(", ")
+            ),
+            json!({ "fields": privileged }),
+        ));
+    }
+    let unknown = unknown_keys(obj, CREATE_FIELDS);
+    if !unknown.is_empty() {
+        return Err(api_error(
+            state,
+            StatusCode::BAD_REQUEST,
+            "unknown_field",
+            format!("unknown field(s): {}", unknown.join(", ")),
+            json!({ "fields": unknown }),
+        ));
+    }
+
+    // Routing: object, minimum_tier validated (M9 — no silent None).
+    let routing = obj.get("routing").cloned().unwrap_or(json!({}));
+    if !routing.is_object() && !routing.is_null() {
+        return Err(bad_request(
+            state,
+            "invalid_routing",
+            "routing must be an object",
+        ));
+    }
+    let routing = if routing.is_null() {
+        json!({})
+    } else {
+        routing
+    };
+    if let Some(tier) = routing.get("minimum_tier") {
+        if !tier.is_null() {
+            match tier.as_str() {
+                Some(t) if VALID_TIERS.contains(&t) => {}
+                _ => {
+                    return Err(bad_request(
+                        state,
+                        "invalid_minimum_tier",
+                        format!(
+                            "minimum_tier must be one of {}; got {}",
+                            VALID_TIERS.join("|"),
+                            cap_text(&tier.to_string(), 80)
+                        ),
+                    ))
+                }
+            }
+        }
+    }
+
+    // Budget: unknown keys rejected; an omitted cost cap defaults
+    // (explicit null is the only way to ask for no cap).
+    let mut budget_value = obj.get("budget").cloned().unwrap_or(json!({}));
+    if budget_value.is_null() {
+        budget_value = json!({});
+    }
+    let Some(budget_obj) = budget_value.as_object_mut() else {
+        return Err(bad_request(
+            state,
+            "invalid_budget",
+            "budget must be an object",
+        ));
+    };
+    let unknown = unknown_keys(budget_obj, BUDGET_FIELDS);
+    if !unknown.is_empty() {
+        return Err(api_error(
+            state,
+            StatusCode::BAD_REQUEST,
+            "unknown_field",
+            format!("unknown budget field(s): {}", unknown.join(", ")),
+            json!({ "fields": unknown }),
+        ));
+    }
+    if !budget_obj.contains_key("max_estimated_cost_usd") {
+        budget_obj.insert(
+            "max_estimated_cost_usd".to_string(),
+            json!(Budget::default().max_estimated_cost_usd),
+        );
+    }
+    if let Some(cost) = budget_obj.get("max_estimated_cost_usd") {
+        if !cost.is_null() {
+            match cost.as_f64() {
+                Some(c) if c.is_finite() && c >= 0.0 => {}
+                _ => {
+                    return Err(bad_request(
+                        state,
+                        "invalid_budget",
+                        "max_estimated_cost_usd must be a finite number >= 0, or null for no cap",
+                    ))
+                }
+            }
+        }
+    }
+    let budget: Budget = serde_json::from_value(budget_value).map_err(|e| {
+        bad_request(
+            state,
+            "invalid_budget",
+            format!("invalid budget: {}", cap_text(&e.to_string(), 200)),
+        )
+    })?;
+
+    // Verification: unknown keys rejected (the B5 `command` shape
+    // fails loudly here), exactly one of argv/shell, redacted.
+    let redactor = state.kernel.store().redactor().clone();
+    let mut verification = Vec::new();
+    if let Some(items) = obj.get("verification") {
+        let Some(items) = items.as_array() else {
+            return Err(bad_request(
+                state,
+                "invalid_verification",
+                "verification must be an array",
+            ));
+        };
+        for item in items {
+            let Some(vobj) = item.as_object() else {
+                return Err(bad_request(
+                    state,
+                    "invalid_verification",
+                    "verification entries must be objects",
+                ));
+            };
+            let unknown = unknown_keys(vobj, VERIFICATION_FIELDS);
+            if !unknown.is_empty() {
+                return Err(api_error(
+                    state,
+                    StatusCode::BAD_REQUEST,
+                    "unknown_field",
+                    format!(
+                        "unknown verification field(s): {} (use shell or argv)",
+                        unknown.join(", ")
+                    ),
+                    json!({ "fields": unknown }),
+                ));
+            }
+            let spec: VerificationSpec = serde_json::from_value(item.clone()).map_err(|e| {
+                bad_request(
+                    state,
+                    "invalid_verification",
+                    format!(
+                        "invalid verification entry: {}",
+                        cap_text(&e.to_string(), 200)
+                    ),
+                )
+            })?;
+            let has_argv = !spec.argv.is_empty();
+            let has_shell = spec
+                .shell
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if has_argv == has_shell {
+                return Err(bad_request(
+                    state,
+                    "invalid_verification",
+                    "each verification entry needs exactly one of argv (non-empty) or shell",
+                ));
+            }
+            if spec.name.trim().is_empty() {
+                return Err(bad_request(
+                    state,
+                    "invalid_verification",
+                    "verification name must be non-empty",
+                ));
+            }
+            verification.push(VerificationSpec {
+                name: redactor.redact(&spec.name),
+                argv: spec.argv.iter().map(|a| redactor.redact(a)).collect(),
+                shell: spec.shell.as_deref().map(|s| redactor.redact(s)),
+                cwd: redactor.redact(&spec.cwd),
+                timeout_secs: spec.timeout_secs,
+                required: spec.required,
+            });
+        }
+    }
+
+    let prompt = obj
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            bad_request(
+                state,
+                "invalid_request",
+                "prompt is required and must be non-empty",
+            )
+        })?
+        .to_string();
+    let workspace_mode = match obj.get("workspace_mode") {
+        None | Some(Value::Null) => WorkspaceMode::default(),
+        Some(Value::String(s)) => WorkspaceMode::parse(s).ok_or_else(|| {
+            bad_request(
+                state,
+                "invalid_workspace_mode",
+                "workspace_mode must be worktree|read_only_shared|existing_checkout",
+            )
+        })?,
+        Some(_) => {
+            return Err(bad_request(
+                state,
+                "invalid_workspace_mode",
+                "workspace_mode must be a string",
+            ));
+        }
+    };
+    let opt_string = |key: &str| -> Result<Option<String>, Response> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(bad_request(
+                state,
+                "invalid_request",
+                format!("{key} must be a string"),
+            )),
+        }
+    };
+
+    // Typed routing constraints: validated, never silently dropped.
+    let minimum_tier = match opt_string("minimum_tier")? {
+        Some(tier) if VALID_TIERS.contains(&tier.as_str()) => Some(tier),
+        Some(other) => {
+            return Err(bad_request(
+                state,
+                "invalid_minimum_tier",
+                format!(
+                    "minimum_tier must be one of {}; got {}",
+                    VALID_TIERS.join("|"),
+                    cap_text(&other, 80)
+                ),
+            ));
+        }
+        None => None,
+    };
+    let string_list = |key: &str| -> Result<Vec<String>, Response> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::new();
+                for item in items {
+                    match item.as_str() {
+                        Some(v) if !v.trim().is_empty() => out.push(v.to_string()),
+                        _ => {
+                            return Err(bad_request(
+                                state,
+                                "invalid_routing",
+                                format!("{key} must be an array of non-empty strings"),
+                            ));
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            Some(_) => Err(bad_request(
+                state,
+                "invalid_routing",
+                format!("{key} must be an array of strings"),
+            )),
+        }
+    };
+    let opt_u64 = |key: &str| -> Result<Option<u64>, Response> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+                bad_request(
+                    state,
+                    "invalid_routing",
+                    format!("{key} must be a non-negative integer"),
+                )
+            }),
+        }
+    };
+
+    Ok(CreateTaskRequest {
+        title: opt_string("title")?.map(|t| redactor.redact(&t)),
+        prompt,
+        // Honest provenance: this surface is http, whatever the
+        // client claims to be (H2).
+        source_kind: "http".to_string(),
+        source_ref: opt_string("source_ref")?.map(|t| redactor.redact(&t)),
+        repo_path: opt_string("repo_path")?,
+        workspace_mode,
+        base_ref: opt_string("base_ref")?,
+        routing,
+        budget,
+        verification,
+        priority: obj.get("priority").and_then(|v| v.as_i64()).unwrap_or(0),
+        grants: Vec::new(),
+        grant_expires_at_ms: None,
+        seed_session_json: None,
+        session_id: None,
+        minimum_tier,
+        allowed_entries: string_list("allowed_entries")?,
+        denied_entries: string_list("denied_entries")?,
+        requires_vision: obj
+            .get("requires_vision")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        minimum_context_tokens: opt_u64("minimum_context_tokens")?,
+        max_attempts: opt_u64("max_attempts")?,
+        requested_model: opt_string("requested_model")?,
+    })
+}
+
 pub async fn handle_create_task(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<CreateTaskRequest>,
+    Json(body): Json<Value>,
 ) -> Response {
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    let idempotency_key = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    match state.kernel.create_task(&req, idempotency_key.as_deref()) {
+    let req = match parse_http_create_task(&state, &body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    let key = idempotency_key(&headers);
+    match state.kernel.create_task(&req, key.as_deref()) {
         Ok(created) => (
             if created.replayed {
                 StatusCode::OK
@@ -100,14 +662,15 @@ pub async fn handle_create_task(
                 StatusCode::CREATED
             },
             Json(json!({
-                "task": task_json(&created.task),
-                "run": run_json(&created.run),
+                "task": task_json(&state, &created.task),
+                "run": run_json(&state, &created.run),
                 "event_seq": created.event_seq,
                 "replayed": created.replayed,
+                "idempotency_key": key,
             })),
         )
             .into_response(),
-        Err(e) => store_error_response(e),
+        Err(e) => store_error_response(&state, e),
     }
 }
 
@@ -119,16 +682,19 @@ pub async fn handle_list_tasks(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
+    if let Some(resp) = reject_cursor(&state, &q) {
+        return resp;
+    }
     match state
         .kernel
         .store()
         .list_tasks(q.status.as_deref(), limit(&q))
     {
         Ok(tasks) => Json(json!({
-            "tasks": tasks.iter().map(task_json).collect::<Vec<_>>()
+            "tasks": tasks.iter().map(|t| task_json(&state, t)).collect::<Vec<_>>()
         }))
         .into_response(),
-        Err(e) => store_error_response(e),
+        Err(e) => store_error_response(&state, e),
     }
 }
 
@@ -148,60 +714,231 @@ pub async fn handle_get_task(
                 .runs_for_task(&task_id)
                 .unwrap_or_default();
             Json(json!({
-                "task": task_json(&task),
-                "runs": runs.iter().map(run_json).collect::<Vec<_>>(),
+                "task": task_json(&state, &task),
+                "runs": runs.iter().map(|r| run_json(&state, r)).collect::<Vec<_>>(),
             }))
             .into_response()
         }
-        Ok(None) => store_error_response(StoreError::NotFound(format!("task {task_id}"))),
-        Err(e) => store_error_response(e),
+        Ok(None) => store_error_response(&state, StoreError::NotFound(format!("task {task_id}"))),
+        Err(e) => store_error_response(&state, e),
     }
 }
 
+// ---- resume / queue (B4) -----------------------------------------
+
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct QueueRunRequest {
     #[serde(default)]
     pub from_run_id: Option<String>,
     #[serde(default)]
     pub fresh_worktree: bool,
+    /// Explicit opt-in to resuming a succeeded_verified /
+    /// failed_verification run (parent default: terminal resume of
+    /// those states is never implicit).
+    #[serde(default)]
+    pub force: bool,
+}
+
+fn parse_queue_body(
+    state: &AppState,
+    body: Option<Json<Value>>,
+) -> Result<QueueRunRequest, Response> {
+    match body {
+        None => Ok(QueueRunRequest::default()),
+        Some(Json(value)) if value.is_null() => Ok(QueueRunRequest::default()),
+        Some(Json(value)) => serde_json::from_value(value).map_err(|e| {
+            bad_request(
+                state,
+                "invalid_request",
+                format!("invalid body: {}", cap_text(&e.to_string(), 200)),
+            )
+        }),
+    }
+}
+
+/// Api-layer resume guard (B4). The store enforces the same rule
+/// transactionally; this layer maps it to a 409 naming the current
+/// status and allowed transitions, and enforces --force semantics
+/// for verified/failed-verification terminal runs.
+fn resume_guard(state: &AppState, run: &RunRow, force: bool) -> Option<Response> {
+    if RESUME_BLOCKED.contains(&run.status.as_str()) {
+        return Some(api_error(
+            state,
+            StatusCode::CONFLICT,
+            "invalid_transition",
+            format!(
+                "run {} is {}; it already has a live executor path and cannot be resumed",
+                run.id, run.status
+            ),
+            json!({
+                "run_id": run.id,
+                "current_status": run.status,
+                "allowed_transitions": allowed_transitions(&run.status),
+            }),
+        ));
+    }
+    if RESUME_FORCE_ONLY.contains(&run.status.as_str()) && !force {
+        return Some(api_error(
+            state,
+            StatusCode::CONFLICT,
+            "invalid_transition",
+            format!(
+                "run {} is {}; resuming it requires explicit force=true",
+                run.id, run.status
+            ),
+            json!({
+                "run_id": run.id,
+                "current_status": run.status,
+                "allowed_transitions": allowed_transitions(&run.status),
+            }),
+        ));
+    }
+    // One live run per task: a sibling non-terminal run blocks resume.
+    if let Ok(runs) = state.kernel.store().runs_for_task(&run.task_id) {
+        if let Some(active) = runs
+            .iter()
+            .find(|r| r.id != run.id && RESUME_BLOCKED.contains(&r.status.as_str()))
+        {
+            return Some(api_error(
+                state,
+                StatusCode::CONFLICT,
+                "invalid_transition",
+                format!(
+                    "task {} already has active run {} ({})",
+                    run.task_id, active.id, active.status
+                ),
+                json!({
+                    "run_id": run.id,
+                    "current_status": run.status,
+                    "active_run_id": active.id,
+                    "allowed_transitions": allowed_transitions(&run.status),
+                }),
+            ));
+        }
+    }
+    None
+}
+
+async fn resume_run_response(
+    state: &AppState,
+    from_run_id: &str,
+    req: &QueueRunRequest,
+    key: Option<String>,
+) -> Response {
+    // Serialize resume/queue/turn creation in-process so the guard
+    // check and the create cannot interleave here; the store guard
+    // is the cross-process authority (single-instance lock + store
+    // transaction, B3/B4/H11).
+    let _guard = state.command_lock.lock().await;
+    let from = match state.kernel.store().get_run(from_run_id) {
+        Ok(Some(run)) => run,
+        Ok(None) => {
+            return store_error_response(state, StoreError::NotFound(format!("run {from_run_id}")));
+        }
+        Err(e) => return store_error_response(state, e),
+    };
+    // Idempotent replay: if this key already produced a run, the
+    // store returns it; the guard must not block the replay. The
+    // guard only blocks live/force-only states, and a successful
+    // first resume leaves the source in a resumable state, so
+    // checking the guard first is replay-safe except for
+    // force-only sources resumed with force — also fine, force is
+    // part of the replayed request shape the cli resends.
+    if let Some(resp) = resume_guard(state, &from, req.force) {
+        return resp;
+    }
+    match state.kernel.resume_run_with_options(
+        from_run_id,
+        key.as_deref(),
+        req.fresh_worktree,
+        req.force,
+    ) {
+        Ok((run, replayed)) => Json(json!({
+            "run": run_json(state, &run),
+            "replayed": replayed,
+            "event_seq": latest_seq(state),
+            "idempotency_key": key,
+        }))
+        .into_response(),
+        Err(e) => store_error_response_for_run(state, e, Some(from_run_id)),
+    }
 }
 
 pub async fn handle_queue_task_run(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(task_id): Path<String>,
-    Json(req): Json<QueueRunRequest>,
+    body: Option<Json<Value>>,
 ) -> Response {
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    let from_run_id = match req.from_run_id {
-        Some(id) => id,
+    let req = match parse_queue_body(&state, body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    let from_run_id = match &req.from_run_id {
+        Some(id) => {
+            // from_run_id must belong to this task (lows).
+            match state.kernel.store().get_run(id) {
+                Ok(Some(run)) if run.task_id == task_id => id.clone(),
+                Ok(Some(_)) => {
+                    return api_error(
+                        &state,
+                        StatusCode::BAD_REQUEST,
+                        "from_run_task_mismatch",
+                        format!("from_run_id {id} does not belong to task {task_id}"),
+                        json!({ "task_id": task_id, "from_run_id": id }),
+                    );
+                }
+                Ok(None) => {
+                    return store_error_response(&state, StoreError::NotFound(format!("run {id}")));
+                }
+                Err(e) => return store_error_response(&state, e),
+            }
+        }
         None => match state.kernel.store().runs_for_task(&task_id) {
             Ok(runs) => match runs.last() {
                 Some(run) => run.id.clone(),
                 None => {
-                    return store_error_response(StoreError::NotFound(format!(
-                        "task {task_id} has no runs"
-                    )))
+                    return store_error_response(
+                        &state,
+                        StoreError::NotFound(format!("task {task_id} has no runs")),
+                    )
                 }
             },
-            Err(e) => return store_error_response(e),
+            Err(e) => return store_error_response(&state, e),
         },
     };
-    let idempotency_key = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    match state
-        .kernel
-        .resume_run(&from_run_id, idempotency_key.as_deref(), req.fresh_worktree)
-    {
-        Ok((run, replayed)) => {
-            Json(json!({"run": run_json(&run), "replayed": replayed})).into_response()
-        }
-        Err(e) => store_error_response(e),
+    let key = idempotency_key(&headers);
+    resume_run_response(&state, &from_run_id, &req, key).await
+}
+
+pub async fn handle_resume_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
     }
+    let req = match parse_queue_body(&state, body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if let Some(from) = &req.from_run_id {
+        if from != &run_id {
+            return bad_request(
+                &state,
+                "from_run_task_mismatch",
+                "from_run_id in body does not match the run id in the path",
+            );
+        }
+    }
+    let key = idempotency_key(&headers);
+    resume_run_response(&state, &run_id, &req, key).await
 }
 
 pub async fn handle_list_runs(
@@ -212,16 +949,19 @@ pub async fn handle_list_runs(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
+    if let Some(resp) = reject_cursor(&state, &q) {
+        return resp;
+    }
     match state
         .kernel
         .store()
         .list_runs(q.status.as_deref(), q.task_id.as_deref(), limit(&q))
     {
         Ok(runs) => Json(json!({
-            "runs": runs.iter().map(run_json).collect::<Vec<_>>()
+            "runs": runs.iter().map(|r| run_json(&state, r)).collect::<Vec<_>>()
         }))
         .into_response(),
-        Err(e) => store_error_response(e),
+        Err(e) => store_error_response(&state, e),
     }
 }
 
@@ -235,18 +975,21 @@ pub async fn handle_get_run(
     }
     let store = state.kernel.store();
     match store.get_run(&run_id) {
-        Ok(Some(run)) => Json(json!({
-            "run": run_json(&run),
-            "task": store.get_task(&run.task_id).ok().flatten().map(|t| task_json(&t)),
-            "tool_calls": store.tool_calls_for_run(&run_id).unwrap_or_default(),
-            "artifacts": store.artifacts_for_run(&run_id).unwrap_or_default(),
-            "processes": store.processes_for_run(&run_id).unwrap_or_default(),
-            "verifications": store.verifications_for_run(&run_id).unwrap_or_default(),
-            "pending_approval": store.pending_approval_for_run(&run_id).ok().flatten(),
-        }))
-        .into_response(),
-        Ok(None) => store_error_response(StoreError::NotFound(format!("run {run_id}"))),
-        Err(e) => store_error_response(e),
+        Ok(Some(run)) => {
+            let value = json!({
+                "run": run_json(&state, &run),
+                "task": store.get_task(&run.task_id).ok().flatten().map(|t| task_json(&state, &t)),
+                "tool_calls": store.tool_calls_for_run(&run_id).unwrap_or_default(),
+                "artifacts": store.artifacts_for_run(&run_id).unwrap_or_default(),
+                "processes": store.processes_for_run(&run_id).unwrap_or_default(),
+                "verifications": store.verifications_for_run(&run_id).unwrap_or_default(),
+                "pending_approval": store.pending_approval_for_run(&run_id).ok().flatten(),
+                "grants": store.grants_for(&run.task_id, &run_id).unwrap_or_default(),
+            });
+            Json(state.kernel.store().redactor().redact_value(&value)).into_response()
+        }
+        Ok(None) => store_error_response(&state, StoreError::NotFound(format!("run {run_id}"))),
+        Err(e) => store_error_response(&state, e),
     }
 }
 
@@ -265,11 +1008,11 @@ pub async fn handle_run_events(
         .events_after(q.after_seq.unwrap_or(0), Some(&run_id), limit(&q))
     {
         Ok(events) => Json(json!({
-            "events": events.iter().map(event_json).collect::<Vec<_>>(),
+            "events": events.iter().map(|e| event_json(&state, e)).collect::<Vec<_>>(),
             "latest_seq": events.last().map(|e| e.seq),
         }))
         .into_response(),
-        Err(e) => store_error_response(e),
+        Err(e) => store_error_response(&state, e),
     }
 }
 
@@ -287,16 +1030,20 @@ pub async fn handle_events(
         .events_after(q.after_seq.unwrap_or(0), None, limit(&q))
     {
         Ok(events) => Json(json!({
-            "events": events.iter().map(event_json).collect::<Vec<_>>(),
+            "events": events.iter().map(|e| event_json(&state, e)).collect::<Vec<_>>(),
             "latest_seq": events.last().map(|e| e.seq),
         }))
         .into_response(),
-        Err(e) => store_error_response(e),
+        Err(e) => store_error_response(&state, e),
     }
 }
 
 /// SSE event stream with replay from after_seq. Polls the durable
-/// log; slow consumers simply resume from their last seq.
+/// log in batches (one query per 100 events, not per event);
+/// consecutive db errors are bounded and end the stream with an
+/// error event the client can resume from (after_seq), and the
+/// stream has a hard lifetime cap so slow consumers cannot pin it
+/// forever (lows).
 pub async fn handle_events_stream(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -305,33 +1052,90 @@ pub async fn handle_events_stream(
     if let Err(resp) = check_auth_with_query(&headers, q.token.as_deref(), &state.api_token) {
         return resp;
     }
-    let kernel = state.kernel.clone();
-    let start_seq = q.after_seq.unwrap_or(0);
-    let stream = futures_util::stream::unfold(start_seq, move |mut seq| {
-        let kernel = kernel.clone();
-        async move {
+    struct StreamState {
+        state: AppState,
+        seq: i64,
+        buffer: VecDeque<EventRow>,
+        consecutive_errors: u32,
+        deadline: tokio::time::Instant,
+        done: bool,
+    }
+    let stream = futures_util::stream::unfold(
+        StreamState {
+            state,
+            seq: q.after_seq.unwrap_or(0),
+            buffer: VecDeque::new(),
+            consecutive_errors: 0,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(3600),
+            done: false,
+        },
+        |mut st| async move {
+            if st.done {
+                return None;
+            }
             loop {
-                match kernel.store().events_after(seq, None, 100) {
-                    Ok(events) if !events.is_empty() => {
-                        // Emit one event per unfold step; batch
-                        // remainder is re-read next step via seq.
-                        let event = events.into_iter().next().unwrap();
-                        seq = event.seq;
-                        let data = event_json(&event).to_string();
-                        return Some((
-                            Ok::<SseEvent, Infallible>(
-                                SseEvent::default().id(seq.to_string()).data(data),
-                            ),
-                            seq,
-                        ));
+                if let Some(event) = st.buffer.pop_front() {
+                    st.seq = event.seq;
+                    let data = event_json(&st.state, &event).to_string();
+                    return Some((
+                        Ok::<SseEvent, Infallible>(
+                            SseEvent::default().id(st.seq.to_string()).data(data),
+                        ),
+                        st,
+                    ));
+                }
+                if tokio::time::Instant::now() >= st.deadline {
+                    st.done = true;
+                    let data = json!({
+                        "type": "stream_closed",
+                        "reason": "lifetime cap; reconnect with after_seq",
+                        "after_seq": st.seq,
+                    });
+                    return Some((
+                        Ok::<SseEvent, Infallible>(
+                            SseEvent::default()
+                                .event("stream_closed")
+                                .data(data.to_string()),
+                        ),
+                        st,
+                    ));
+                }
+                match st.state.kernel.store().events_after(st.seq, None, 100) {
+                    Ok(events) => {
+                        st.consecutive_errors = 0;
+                        if events.is_empty() {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        } else {
+                            st.buffer.extend(events);
+                        }
                     }
-                    _ => {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    Err(_) => {
+                        st.consecutive_errors += 1;
+                        if st.consecutive_errors >= 5 {
+                            st.done = true;
+                            let data = json!({
+                                "type": "stream_error",
+                                "reason": "event log read failed repeatedly; reconnect with after_seq",
+                                "after_seq": st.seq,
+                            });
+                            return Some((
+                                Ok::<SseEvent, Infallible>(
+                                    SseEvent::default()
+                                        .event("stream_error")
+                                        .data(data.to_string()),
+                                ),
+                                st,
+                            ));
+                        }
+                        tokio::time::sleep(Duration::from_millis(
+                            200 * u64::from(st.consecutive_errors),
+                        ))
+                        .await;
                     }
                 }
             }
-        }
-    });
+        },
+    );
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
@@ -345,38 +1149,20 @@ pub async fn handle_cancel_run(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    match state.kernel.cancel_run(&run_id) {
-        Ok(run) => Json(json!({"run": run_json(&run)})).into_response(),
-        Err(e) => store_error_response(e),
-    }
-}
-
-pub async fn handle_resume_run(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(run_id): Path<String>,
-    body: Option<Json<QueueRunRequest>>,
-) -> Response {
-    if let Err(resp) = check_auth(&headers, &state.api_token) {
-        return resp;
-    }
-    let fresh = body.map(|Json(req)| req.fresh_worktree).unwrap_or(false);
-    let idempotency_key = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    match state
-        .kernel
-        .resume_run(&run_id, idempotency_key.as_deref(), fresh)
-    {
-        Ok((run, replayed)) => {
-            Json(json!({"run": run_json(&run), "replayed": replayed})).into_response()
-        }
-        Err(e) => store_error_response(e),
+    let key = idempotency_key(&headers);
+    match state.kernel.cancel_run_with_key(&run_id, key.as_deref()) {
+        Ok(run) => Json(json!({
+            "run": run_json(&state, &run),
+            "event_seq": latest_seq(&state),
+            "idempotency_key": key,
+        }))
+        .into_response(),
+        Err(e) => store_error_response_for_run(&state, e, Some(&run_id)),
     }
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MessageRequest {
     pub message: String,
 }
@@ -385,16 +1171,37 @@ pub async fn handle_message_run(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(run_id): Path<String>,
-    Json(req): Json<MessageRequest>,
+    Json(body): Json<Value>,
 ) -> Response {
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    match state.kernel.message_run(&run_id, &req.message) {
-        Ok(seq) => Json(json!({"ok": true, "event_seq": seq})).into_response(),
-        Err(e) => store_error_response(e),
+    let req: MessageRequest = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(e) => {
+            return bad_request(
+                &state,
+                "invalid_request",
+                format!("invalid body: {}", cap_text(&e.to_string(), 200)),
+            );
+        }
+    };
+    if req.message.trim().is_empty() {
+        return bad_request(&state, "invalid_request", "message must be non-empty");
+    }
+    let key = idempotency_key(&headers);
+    match state
+        .kernel
+        .message_run_with_key(&run_id, &req.message, key.as_deref())
+    {
+        Ok(seq) => {
+            Json(json!({"ok": true, "event_seq": seq, "idempotency_key": key})).into_response()
+        }
+        Err(e) => store_error_response_for_run(&state, e, Some(&run_id)),
     }
 }
+
+// ---- approvals & grants (H2) --------------------------------------
 
 pub async fn handle_list_approvals(
     State(state): State<AppState>,
@@ -404,27 +1211,93 @@ pub async fn handle_list_approvals(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
+    if let Some(resp) = reject_cursor(&state, &q) {
+        return resp;
+    }
     match state
         .kernel
         .store()
         .list_approvals(q.status.as_deref(), limit(&q))
     {
         Ok(approvals) => Json(json!({
-            "approvals": approvals.iter().map(|a| with_timestamps(serde_json::to_value(a).unwrap_or(json!({})))).collect::<Vec<_>>()
+            "approvals": approvals
+                .iter()
+                .map(|a| row_json(&state, serde_json::to_value(a).unwrap_or(json!({}))))
+                .collect::<Vec<_>>()
         }))
         .into_response(),
-        Err(e) => store_error_response(e),
+        Err(e) => store_error_response(&state, e),
     }
 }
 
+/// Is `decided` a subset (narrower-or-equal) of `requested`?
+/// Fail-closed mirror of grant matching: every dimension the
+/// request pins must stay pinned to the same or a narrower value in
+/// the decision; the decision may add path/cost pins, but may not
+/// invent a different capability/tool/risk/destination.
+pub(crate) fn grant_scope_is_subset(decided: &GrantScope, requested: &GrantScope) -> bool {
+    fn pinned_equal(decided: &Option<String>, requested: &Option<String>) -> bool {
+        match requested {
+            Some(req) => decided.as_deref() == Some(req.as_str()),
+            // Adding a pin where none was requested narrows, except
+            // capability, which names a different authority class.
+            None => true,
+        }
+    }
+    if decided.capability != requested.capability {
+        return false;
+    }
+    if !pinned_equal(&decided.tool_name, &requested.tool_name)
+        || !pinned_equal(&decided.risk_class, &requested.risk_class)
+        || !pinned_equal(&decided.network_destination, &requested.network_destination)
+        || !pinned_equal(&decided.command_hash, &requested.command_hash)
+    {
+        return false;
+    }
+    match (&decided.path, &requested.path) {
+        (Some(decided_path), Some(requested_path)) => {
+            let decided_path = FsPath::new(decided_path);
+            let requested_path = FsPath::new(requested_path);
+            if !(decided_path == requested_path || decided_path.starts_with(requested_path)) {
+                return false;
+            }
+        }
+        (None, Some(_)) => return false, // dropping the path pin widens
+        _ => {}
+    }
+    match (
+        decided.max_estimated_cost_usd,
+        requested.max_estimated_cost_usd,
+    ) {
+        (Some(decided_cap), Some(requested_cap)) => {
+            if !(decided_cap.is_finite() && decided_cap >= 0.0 && decided_cap <= requested_cap) {
+                return false;
+            }
+        }
+        (None, Some(_)) => return false,
+        (Some(decided_cap), None) => {
+            if !(decided_cap.is_finite() && decided_cap >= 0.0) {
+                return false;
+            }
+        }
+        (None, None) => {}
+    }
+    true
+}
+
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DecisionRequest {
     pub decision: String, // approve | deny
     #[serde(default)]
     pub scope: Option<String>, // once | run | task
     #[serde(default)]
     pub note: Option<String>,
+    /// Ignored: decided_by is derived from the authenticated
+    /// surface, not client assertion (lows). Accepted in the shape
+    /// so older clients do not break; never recorded.
     #[serde(default)]
+    #[allow(dead_code)]
     pub decided_by: Option<String>,
     #[serde(default)]
     pub grant_scope: Option<GrantScope>,
@@ -436,38 +1309,155 @@ pub async fn handle_decide_approval(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(approval_id): Path<String>,
-    Json(req): Json<DecisionRequest>,
+    Json(body): Json<Value>,
 ) -> Response {
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
+    let req: DecisionRequest = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(e) => {
+            return bad_request(
+                &state,
+                "invalid_request",
+                format!("invalid body: {}", cap_text(&e.to_string(), 200)),
+            );
+        }
+    };
     let approve = match req.decision.to_lowercase().as_str() {
         "approve" | "approved" | "yes" => true,
         "deny" | "denied" | "no" => false,
         other => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("unknown decision '{}'", other)})),
-            )
-                .into_response()
+            return bad_request(
+                &state,
+                "invalid_decision",
+                format!("unknown decision '{}' (approve|deny)", cap_text(other, 40)),
+            );
         }
     };
-    match state.kernel.decide_approval(
+    let scope = req.scope.as_deref().unwrap_or("once");
+    if !matches!(scope, "once" | "run" | "task") {
+        return bad_request(&state, "invalid_scope", "scope must be once|run|task");
+    }
+    // Run/task grants require an explicit, bounded expiry (H2:
+    // no expiry-less grants from any surface).
+    if approve && scope != "once" {
+        match req.grant_expires_at_ms {
+            None => {
+                return bad_request(
+                    &state,
+                    "grant_expiry_required",
+                    "scope run|task requires grant_expires_at_ms (expiry-less grants are not minted)",
+                );
+            }
+            Some(exp) => {
+                let now = now_ms();
+                if exp <= now || exp > now + MAX_GRANT_TTL_MS {
+                    return bad_request(
+                        &state,
+                        "invalid_grant_expiry",
+                        "grant_expires_at_ms must be in the future and at most 30 days out",
+                    );
+                }
+            }
+        }
+    }
+    // Decided scope must be a subset of the requested scope (H2).
+    if let Some(decided) = &req.grant_scope {
+        match state.kernel.store().get_approval(&approval_id) {
+            Ok(Some(approval)) => {
+                let requested: GrantScope =
+                    serde_json::from_str(&approval.requested_scope_json).unwrap_or_default();
+                if !grant_scope_is_subset(decided, &requested) {
+                    return api_error(
+                        &state,
+                        StatusCode::BAD_REQUEST,
+                        "grant_scope_wider_than_requested",
+                        "grant_scope must be narrower than or equal to the requested scope",
+                        json!({ "approval_id": approval_id }),
+                    );
+                }
+            }
+            Ok(None) => {
+                return store_error_response(
+                    &state,
+                    StoreError::NotFound(format!("approval {approval_id}")),
+                );
+            }
+            Err(e) => return store_error_response(&state, e),
+        }
+    }
+    let key = idempotency_key(&headers);
+    match state.kernel.decide_approval_with_key(
         &approval_id,
         approve,
-        req.decided_by.as_deref().unwrap_or("human"),
+        "http",
         req.note.as_deref(),
         req.grant_scope,
-        req.scope.as_deref().unwrap_or("once"),
+        scope,
         req.grant_expires_at_ms,
+        key.as_deref(),
     ) {
         Ok(approval) => Json(json!({
-            "approval": with_timestamps(serde_json::to_value(&approval).unwrap_or(json!({})))
+            "approval": row_json(&state, serde_json::to_value(&approval).unwrap_or(json!({}))),
+            "event_seq": latest_seq(&state),
+            "idempotency_key": key,
         }))
         .into_response(),
-        Err(e) => store_error_response(e),
+        Err(e) => store_error_response(&state, e),
     }
 }
+
+#[derive(Debug, Deserialize)]
+pub struct GrantsQuery {
+    pub task_id: String,
+    pub run_id: String,
+}
+
+pub async fn handle_list_grants(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<GrantsQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    match state.kernel.store().grants_for(&q.task_id, &q.run_id) {
+        Ok(grants) => Json(json!({
+            "grants": grants
+                .iter()
+                .map(|g| row_json(&state, serde_json::to_value(g).unwrap_or(json!({}))))
+                .collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(e) => store_error_response(&state, e),
+    }
+}
+
+pub async fn handle_revoke_grant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(grant_id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    match state.kernel.revoke_grant(&grant_id) {
+        Ok(revoked) => {
+            let event_seq = if revoked { latest_seq(&state) } else { None };
+            Json(json!({
+                "ok": true,
+                "grant_id": grant_id,
+                "revoked": revoked,
+                "event_seq": event_seq,
+            }))
+            .into_response()
+        }
+        Err(e) => store_error_response(&state, e),
+    }
+}
+
+// ---- artifacts / processes / cleanup / session export -------------
 
 pub async fn handle_get_artifact(
     State(state): State<AppState>,
@@ -478,9 +1468,15 @@ pub async fn handle_get_artifact(
         return resp;
     }
     match state.kernel.store().get_artifact(&artifact_id) {
-        Ok(Some(artifact)) => Json(json!({"artifact": artifact})).into_response(),
-        Ok(None) => store_error_response(StoreError::NotFound(format!("artifact {artifact_id}"))),
-        Err(e) => store_error_response(e),
+        Ok(Some(artifact)) => Json(json!({
+            "artifact": row_json(&state, serde_json::to_value(&artifact).unwrap_or(json!({})))
+        }))
+        .into_response(),
+        Ok(None) => store_error_response(
+            &state,
+            StoreError::NotFound(format!("artifact {artifact_id}")),
+        ),
+        Err(e) => store_error_response(&state, e),
     }
 }
 
@@ -505,8 +1501,11 @@ pub async fn handle_artifact_content(
             bytes,
         )
             .into_response(),
-        Ok(None) => store_error_response(StoreError::NotFound(format!("artifact {artifact_id}"))),
-        Err(e) => store_error_response(e),
+        Ok(None) => store_error_response(
+            &state,
+            StoreError::NotFound(format!("artifact {artifact_id}")),
+        ),
+        Err(e) => store_error_response(&state, e),
     }
 }
 
@@ -519,16 +1518,19 @@ pub async fn handle_get_process(
         return resp;
     }
     match state.kernel.process_poll(&process_id) {
-        Ok(value) => Json(value).into_response(),
-        Err(e) => (
+        Ok(value) => Json(state.kernel.store().redactor().redact_value(&value)).into_response(),
+        Err(_) => api_error(
+            &state,
             StatusCode::NOT_FOUND,
-            Json(json!({"error": format!("{e:#}")})),
-        )
-            .into_response(),
+            "not_found",
+            format!("process {process_id} not found"),
+            json!({}),
+        ),
     }
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProcessInputRequest {
     pub data: String,
 }
@@ -537,18 +1539,30 @@ pub async fn handle_process_input(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(process_id): Path<String>,
-    Json(req): Json<ProcessInputRequest>,
+    Json(body): Json<Value>,
 ) -> Response {
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
+    let req: ProcessInputRequest = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(e) => {
+            return bad_request(
+                &state,
+                "invalid_request",
+                format!("invalid body: {}", cap_text(&e.to_string(), 200)),
+            );
+        }
+    };
     match state.kernel.process_input(&process_id, &req.data).await {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(e) => (
+        Ok(()) => Json(json!({"ok": true, "event_seq": latest_seq(&state)})).into_response(),
+        Err(e) => api_error(
+            &state,
             StatusCode::CONFLICT,
-            Json(json!({"error": format!("{e:#}")})),
-        )
-            .into_response(),
+            "process_input_failed",
+            cap_text(&format!("{e:#}"), MAX_ERROR_CHARS),
+            json!({}),
+        ),
     }
 }
 
@@ -561,12 +1575,123 @@ pub async fn handle_process_kill(
         return resp;
     }
     match state.kernel.process_kill(&process_id).await {
-        Ok(value) => Json(value).into_response(),
-        Err(e) => (
+        Ok(value) => Json(state.kernel.store().redactor().redact_value(&value)).into_response(),
+        Err(e) => api_error(
+            &state,
             StatusCode::CONFLICT,
-            Json(json!({"error": format!("{e:#}")})),
-        )
-            .into_response(),
+            "process_kill_failed",
+            cap_text(&format!("{e:#}"), MAX_ERROR_CHARS),
+            json!({}),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupRequest {
+    #[serde(default)]
+    pub delete_branch: bool,
+}
+
+/// Explicit human cleanup of a finished run's worktree. Refuses
+/// while the run is live (lows: cleanup unreachable + no guard).
+pub async fn handle_cleanup_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    let req: CleanupRequest = match body {
+        None => CleanupRequest::default(),
+        Some(Json(value)) if value.is_null() => CleanupRequest::default(),
+        Some(Json(value)) => match serde_json::from_value(value) {
+            Ok(req) => req,
+            Err(e) => {
+                return bad_request(
+                    &state,
+                    "invalid_request",
+                    format!("invalid body: {}", cap_text(&e.to_string(), 200)),
+                );
+            }
+        },
+    };
+    match state.kernel.store().get_run(&run_id) {
+        Ok(Some(run)) => {
+            if RESUME_BLOCKED.contains(&run.status.as_str()) {
+                return api_error(
+                    &state,
+                    StatusCode::CONFLICT,
+                    "invalid_transition",
+                    format!(
+                        "run {run_id} is {}; cleanup requires a non-active run",
+                        run.status
+                    ),
+                    json!({
+                        "run_id": run_id,
+                        "current_status": run.status,
+                        "allowed_transitions": allowed_transitions(&run.status),
+                    }),
+                );
+            }
+        }
+        Ok(None) => {
+            return store_error_response(&state, StoreError::NotFound(format!("run {run_id}")));
+        }
+        Err(e) => return store_error_response(&state, e),
+    }
+    match state
+        .kernel
+        .cleanup_run_worktree(&run_id, req.delete_branch)
+    {
+        Ok(mut value) => {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("event_seq".to_string(), json!(latest_seq(&state)));
+            }
+            Json(value).into_response()
+        }
+        Err(e) => store_error_response_for_run(&state, e, Some(&run_id)),
+    }
+}
+
+/// Session export (M13): the run's checkpoint session json, as
+/// stored (already redacted at checkpoint time). Import is cli-only
+/// by design and deferred until a local-only command channel
+/// exists; http never accepts seed sessions (H2).
+pub async fn handle_export_run_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    match state.kernel.store().get_run(&run_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return store_error_response(&state, StoreError::NotFound(format!("run {run_id}")));
+        }
+        Err(e) => return store_error_response(&state, e),
+    }
+    match state.kernel.store().load_checkpoint(&run_id) {
+        Ok(Some(checkpoint)) => {
+            let session: Value = serde_json::from_str(&checkpoint).unwrap_or(json!({}));
+            Json(json!({
+                "run_id": run_id,
+                "session": state.kernel.store().redactor().redact_value(&session),
+            }))
+            .into_response()
+        }
+        Ok(None) => api_error(
+            &state,
+            StatusCode::NOT_FOUND,
+            "no_checkpoint",
+            format!("run {run_id} has no checkpoint session to export"),
+            json!({}),
+        ),
+        Err(e) => store_error_response(&state, e),
     }
 }
 
@@ -574,12 +1699,36 @@ pub async fn handle_kernel_health(State(state): State<AppState>, headers: Header
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    Json(state.kernel.health()).into_response()
+    Json(
+        state
+            .kernel
+            .store()
+            .redactor()
+            .redact_value(&state.kernel.health()),
+    )
+    .into_response()
 }
 
-// ---- web ui compatibility ----
+/// Honest recover --dry-run over the daemon (lows: this used to
+/// return health and call it recovery).
+pub async fn handle_kernel_recover_dry_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    let mut value = state.kernel.recover_dry_run();
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("dry_run".to_string(), json!(true));
+    }
+    Json(state.kernel.store().redactor().redact_value(&value)).into_response()
+}
+
+// ---- web ui compatibility ------------------------------------------
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentTurnCompatRequest {
     pub session_id: String,
     pub prompt: String,
@@ -588,34 +1737,59 @@ pub struct AgentTurnCompatRequest {
 }
 
 /// POST /api/agent/turn as kernel task/run creation. One active
-/// run per session: a concurrent second turn is a 409, never a
-/// lost-update race (medium 11).
+/// run per session: a concurrent second turn is a 409 naming the
+/// active run (H11; store transaction is the authority, the
+/// in-process command lock keeps check+create atomic here).
+///
+/// H1: the turn creates an existing-checkout task with NO grants.
+/// Write/shell in the real checkout parks on an approval card; the
+/// compat approve endpoint maps approve/always-run/always-task/
+/// deny, with "always" minting an expiring scoped grant. There is
+/// no silent self-grant and no expiry-less grant on this path.
 pub async fn handle_agent_turn_compat(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<AgentTurnCompatRequest>,
+    Json(body): Json<Value>,
 ) -> Response {
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
+    let req: AgentTurnCompatRequest = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(e) => {
+            return bad_request(
+                &state,
+                "invalid_request",
+                format!("invalid body: {}", cap_text(&e.to_string(), 200)),
+            );
+        }
+    };
+    if req.prompt.trim().is_empty() {
+        return bad_request(&state, "invalid_request", "prompt must be non-empty");
+    }
     let session = state.sessions.lock().await.get(&req.session_id).cloned();
     let Some(session) = session else {
-        return (
+        return api_error(
+            &state,
             StatusCode::NOT_FOUND,
-            Json(json!({"error": format!("Session '{}' not loaded", req.session_id)})),
-        )
-            .into_response();
+            "session_not_loaded",
+            format!("Session '{}' not loaded", req.session_id),
+            json!({}),
+        );
     };
+    let _guard = state.command_lock.lock().await;
     if let Ok(Some(active)) = state.kernel.store().active_run_for_session(&req.session_id) {
-        return (
+        return api_error(
+            &state,
             StatusCode::CONFLICT,
-            Json(json!({
-                "error": "a turn is already active for this session",
+            "session_turn_active",
+            "a turn is already active for this session",
+            json!({
                 "active_run_id": active.id,
-                "status": active.status,
-            })),
-        )
-            .into_response();
+                "current_status": active.status,
+                "allowed_transitions": allowed_transitions(&active.status),
+            }),
+        );
     }
     let workspace = session.workspace_root.clone();
     let seed = serde_json::to_string(&session).ok();
@@ -631,28 +1805,17 @@ pub async fn handle_agent_turn_compat(
         budget: Budget::default(),
         verification: Vec::new(),
         priority: 10,
-        grants: vec![
-            GrantScope {
-                capability: Some("existing_checkout_write".to_string()),
-                path: Some(
-                    workspace
-                        .canonicalize()
-                        .unwrap_or_else(|_| workspace.clone())
-                        .display()
-                        .to_string(),
-                ),
-                ..Default::default()
-            },
-            GrantScope {
-                capability: Some("shared_workspace_write".to_string()),
-                path: Some(workspace.display().to_string()),
-                ..Default::default()
-            },
-        ],
+        // H1: no silent existing_checkout_write /
+        // shared_workspace_write grants. Approval cards gate
+        // write/shell in the real checkout.
+        grants: Vec::new(),
+        grant_expires_at_ms: None,
         seed_session_json: seed,
         session_id: Some(req.session_id.clone()),
+        ..Default::default()
     };
-    match state.kernel.create_task(&create, None) {
+    let key = idempotency_key(&headers);
+    match state.kernel.create_task(&create, key.as_deref()) {
         Ok(created) => {
             // Sync the session cache from the checkpoint when the
             // run finishes, so session load/list stay coherent.
@@ -690,10 +1853,39 @@ pub async fn handle_agent_turn_compat(
                 "turn_id": created.run.id,
                 "run_id": created.run.id,
                 "task_id": created.task.id,
+                "event_seq": created.event_seq,
+                // Surfaced so the ui can say what will happen:
+                // existing-checkout writes/shell ask first.
+                "approval_mode": "per_action",
+                "grants": [],
             }))
             .into_response()
         }
-        Err(e) => store_error_response(e),
+        Err(e) => {
+            // Store-level same-session conflict (H11): typed
+            // SessionConflict maps to 409 with the active run id.
+            if matches!(e, StoreError::SessionConflict { .. }) {
+                return store_error_response(&state, e);
+            }
+            if let Ok(Some(active)) = state.kernel.store().active_run_for_session(&req.session_id) {
+                if matches!(
+                    e,
+                    StoreError::Conflict(_) | StoreError::InvalidTransition(_)
+                ) {
+                    return api_error(
+                        &state,
+                        StatusCode::CONFLICT,
+                        "session_turn_active",
+                        "a turn is already active for this session",
+                        json!({
+                            "active_run_id": active.id,
+                            "current_status": active.status,
+                        }),
+                    );
+                }
+            }
+            store_error_response(&state, e)
+        }
     }
 }
 
@@ -827,16 +2019,24 @@ pub async fn handle_agent_events_compat(
         .flatten()
         .is_none()
     {
-        return (
+        return api_error(
+            &state,
             StatusCode::NOT_FOUND,
-            Json(json!({"error": "Turn not found"})),
-        )
-            .into_response();
+            "not_found",
+            "Turn not found",
+            json!({}),
+        );
     }
     struct StreamState {
         state: AppState,
         run_id: String,
         seq: i64,
+        // Translated events buffered from a batch read, so a final
+        // assistant message behind many untranslated events is not
+        // dropped (lows).
+        buffer: VecDeque<Value>,
+        consecutive_errors: u32,
+        deadline: tokio::time::Instant,
         done: bool,
     }
     let stream = futures_util::stream::unfold(
@@ -844,6 +2044,9 @@ pub async fn handle_agent_events_compat(
             state,
             run_id,
             seq: 0,
+            buffer: VecDeque::new(),
+            consecutive_errors: 0,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(3600),
             done: false,
         },
         |mut st| async move {
@@ -851,31 +2054,63 @@ pub async fn handle_agent_events_compat(
                 return None;
             }
             loop {
-                let events = st
+                if let Some(translated) = st.buffer.pop_front() {
+                    if translated.get("type").and_then(|v| v.as_str()) == Some("turn_finished") {
+                        st.done = true;
+                    }
+                    return Some((
+                        Ok::<SseEvent, Infallible>(
+                            SseEvent::default().data(translated.to_string()),
+                        ),
+                        st,
+                    ));
+                }
+                if tokio::time::Instant::now() >= st.deadline {
+                    st.done = true;
+                    let data = json!({"type": "turn_finished", "cancelled": false, "reason": "stream lifetime cap"});
+                    return Some((
+                        Ok::<SseEvent, Infallible>(SseEvent::default().data(data.to_string())),
+                        st,
+                    ));
+                }
+                match st
                     .state
                     .kernel
                     .store()
-                    .events_after(st.seq, Some(&st.run_id), 50)
-                    .unwrap_or_default();
-                for event in events {
-                    st.seq = event.seq;
-                    if let Some(translated) = translate_event(&st.state, &event) {
-                        if translated.get("type").and_then(|v| v.as_str()) == Some("turn_finished")
-                        {
-                            st.done = true;
+                    .events_after(st.seq, Some(&st.run_id), 500)
+                {
+                    Ok(events) => {
+                        st.consecutive_errors = 0;
+                        for event in events {
+                            st.seq = event.seq;
+                            if let Some(translated) = translate_event(&st.state, &event) {
+                                st.buffer.push_back(translated);
+                            }
                         }
-                        return Some((
-                            Ok::<SseEvent, Infallible>(
-                                SseEvent::default().data(translated.to_string()),
-                            ),
-                            st,
-                        ));
+                        if !st.buffer.is_empty() {
+                            continue;
+                        }
+                    }
+                    Err(_) => {
+                        st.consecutive_errors += 1;
+                        if st.consecutive_errors >= 5 {
+                            st.done = true;
+                            let data = json!({"type": "error", "message": "event log read failed repeatedly"});
+                            return Some((
+                                Ok::<SseEvent, Infallible>(
+                                    SseEvent::default().data(data.to_string()),
+                                ),
+                                st,
+                            ));
+                        }
                     }
                 }
                 let run = st.state.kernel.store().get_run(&st.run_id).ok().flatten();
                 match run {
                     Some(run)
-                        if run_is_terminal(&run.status) || run.status == "needs_attention" =>
+                        if run_is_terminal(&run.status)
+                            || run.status == "needs_attention"
+                            || run.status == "interrupted" =>
                     {
                         st.done = true;
                         let data = json!({
@@ -901,6 +2136,7 @@ pub async fn handle_agent_events_compat(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentApproveCompatRequest {
     pub turn_id: String,
     pub decision: String,
@@ -909,11 +2145,40 @@ pub struct AgentApproveCompatRequest {
 pub async fn handle_agent_approve_compat(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<AgentApproveCompatRequest>,
+    Json(body): Json<Value>,
 ) -> Response {
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
+    let req: AgentApproveCompatRequest = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(e) => {
+            return bad_request(
+                &state,
+                "invalid_request",
+                format!("invalid body: {}", cap_text(&e.to_string(), 200)),
+            );
+        }
+    };
+    // Legacy approve-always, scoped (parent default): "always" is a
+    // task-scoped grant, "always_run" a run-scoped one; both expire.
+    // Unknown decisions are rejected, never treated as deny.
+    let (approve, scope) = match req.decision.to_lowercase().as_str() {
+        "approve" | "yes" => (true, "once"),
+        "always" | "always_task" => (true, "task"),
+        "always_run" => (true, "run"),
+        "deny" | "no" => (false, "once"),
+        other => {
+            return bad_request(
+                &state,
+                "invalid_decision",
+                format!(
+                    "unknown decision '{}' (approve|always_run|always|deny)",
+                    cap_text(other, 40)
+                ),
+            );
+        }
+    };
     let pending = state
         .kernel
         .store()
@@ -923,22 +2188,28 @@ pub async fn handle_agent_approve_compat(
     let Some(approval) = pending else {
         return Json(json!({"ok": false, "message": "No pending approval"})).into_response();
     };
-    let (approve, scope) = match req.decision.to_lowercase().as_str() {
-        "approve" | "yes" => (true, "once"),
-        // "always" is now a task-scoped grant, not session-wide.
-        "always" => (true, "task"),
-        _ => (false, "once"),
+    let expires = if approve && scope != "once" {
+        Some(now_ms() + DEFAULT_GRANT_TTL_MS)
+    } else {
+        None
     };
     match state
         .kernel
-        .decide_approval(&approval.id, approve, "web", None, None, scope, None)
+        .decide_approval(&approval.id, approve, "web", None, None, scope, expires)
     {
-        Ok(_) => Json(json!({"ok": true})).into_response(),
-        Err(e) => store_error_response(e),
+        Ok(_) => Json(json!({
+            "ok": true,
+            "scope": scope,
+            "grant_expires_at_ms": expires,
+            "event_seq": latest_seq(&state),
+        }))
+        .into_response(),
+        Err(e) => store_error_response(&state, e),
     }
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentCancelCompatRequest {
     pub turn_id: String,
 }
@@ -946,13 +2217,553 @@ pub struct AgentCancelCompatRequest {
 pub async fn handle_agent_cancel_compat(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<AgentCancelCompatRequest>,
+    Json(body): Json<Value>,
 ) -> Response {
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    match state.kernel.cancel_run(&req.turn_id) {
-        Ok(_) => Json(json!({"ok": true})).into_response(),
-        Err(e) => store_error_response(e),
+    let req: AgentCancelCompatRequest = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(e) => {
+            return bad_request(
+                &state,
+                "invalid_request",
+                format!("invalid body: {}", cap_text(&e.to_string(), 200)),
+            );
+        }
+    };
+    let key = idempotency_key(&headers);
+    match state
+        .kernel
+        .cancel_run_with_key(&req.turn_id, key.as_deref())
+    {
+        Ok(_) => Json(json!({
+            "ok": true,
+            "event_seq": latest_seq(&state),
+            "idempotency_key": key,
+        }))
+        .into_response(),
+        Err(e) => store_error_response_for_run(&state, e, Some(&req.turn_id)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agy_session::models::{CanonicalSession, PlanState, SessionSource};
+    use axum::extract::State as AxumState;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    fn test_state(api_token: Option<String>) -> AppState {
+        let mut entry = router::config::generate_sample_config()
+            .pool
+            .into_iter()
+            .next()
+            .unwrap();
+        entry.name = "entry-a".to_string();
+        entry.protocol = "openai".to_string();
+        entry.base_url = "http://localhost".to_string();
+        entry.api_key = None;
+        entry.api_keys = vec!["key-a-value".to_string()];
+        entry.api_key_env = None;
+        entry.api_key_envs = Vec::new();
+        entry.key_aliases = [("key-a-value".to_string(), "key-a".to_string())]
+            .into_iter()
+            .collect();
+        entry.model = String::new();
+        let config = router::RouterConfig {
+            routing: router::RoutingConfig::default(),
+            pool: vec![entry],
+            local_classifier: None,
+            quotas: HashMap::new(),
+            quotas_from_file: HashSet::new(),
+        };
+        let service = router::service::RouterService::builder(config)
+            .ledger(router::ledger::Ledger::open(Some(std::path::Path::new(":memory:"))).unwrap())
+            .state_json_path(None)
+            .build()
+            .unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "harness-kernel-api-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let kernel = kernel::Kernel::builder(service.clone())
+            .home(home)
+            .build()
+            .unwrap();
+        AppState {
+            router: service,
+            kernel,
+            api_token,
+            default_workspace: PathBuf::from("."),
+            default_policy: tools::gate::PermissionPolicy::Ask,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            command_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    use std::collections::HashSet;
+
+    fn temp_workspace() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "harness-kernel-api-ws-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn body_json(resp: Response) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    fn bearer(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn cli_shaped_verify_payload_creates_task_with_verification_intact() {
+        // B5: the exact body the cli builds must land with the
+        // shell verification intact, not silently dropped.
+        let state = test_state(None);
+        let ws = temp_workspace();
+        let body = crate::cli_kernel::create_task_body(
+            &ws,
+            "do the thing",
+            None,
+            &["cargo test".to_string()],
+            &["[\"cargo\",\"check\"]".to_string()],
+            Some("standard"),
+            None,
+            "read-only",
+            None,
+            json!({}),
+            None,
+            json!({}),
+        )
+        .unwrap();
+        let resp = handle_create_task(AxumState(state.clone()), HeaderMap::new(), Json(body)).await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let verification_json = value["task"]["verification_json"].as_str().unwrap();
+        let verification: Value = serde_json::from_str(verification_json).unwrap();
+        assert_eq!(verification[0]["shell"], "cargo test");
+        assert_eq!(verification[1]["argv"], json!(["cargo", "check"]));
+        assert_eq!(value["task"]["source_kind"], "http");
+    }
+
+    #[tokio::test]
+    async fn unknown_and_privileged_create_fields_rejected() {
+        let state = test_state(None);
+        let ws = temp_workspace();
+        // B5 shape: verification "command" is unknown, not dropped.
+        let resp = handle_create_task(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({
+                "prompt": "x",
+                "repo_path": ws.display().to_string(),
+                "workspace_mode": "read_only_shared",
+                "verification": [{"name": "t", "command": "cargo test"}],
+            })),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["error"]["code"], "unknown_field");
+
+        // H2: grants / seed / provenance / session binding rejected.
+        for field in ["grants", "seed_session_json", "source_kind", "session_id"] {
+            let mut body = json!({
+                "prompt": "x",
+                "repo_path": ws.display().to_string(),
+                "workspace_mode": "read_only_shared",
+            });
+            body[field] = json!([]);
+            let resp =
+                handle_create_task(AxumState(state.clone()), HeaderMap::new(), Json(body)).await;
+            let (status, value) = body_json(resp).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {value}");
+            assert_eq!(
+                value["error"]["code"], "privileged_field_rejected",
+                "{field}"
+            );
+        }
+
+        // M9: invalid minimum_tier is a 400, never silent None.
+        let resp = handle_create_task(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({
+                "prompt": "x",
+                "repo_path": ws.display().to_string(),
+                "workspace_mode": "read_only_shared",
+                "routing": {"minimum_tier": "Strong"},
+            })),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["error"]["code"], "invalid_minimum_tier");
+    }
+
+    #[tokio::test]
+    async fn auth_shapes_unauthenticated_401_query_token_sse_only() {
+        let state = test_state(Some("test-token".to_string()));
+        let ws = temp_workspace();
+        let body = json!({
+            "prompt": "x",
+            "repo_path": ws.display().to_string(),
+            "workspace_mode": "read_only_shared",
+        });
+        // Unauthenticated create: 401 with the consistent shape.
+        let resp = handle_create_task(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(body.clone()),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(value["error"]["code"], "authentication_error");
+
+        // Bearer works.
+        let resp =
+            handle_create_task(AxumState(state.clone()), bearer("test-token"), Json(body)).await;
+        let (status, _) = body_json(resp).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        // Query token: sse stream accepts it, plain endpoints do not
+        // (check_auth never sees the query).
+        let resp = handle_events_stream(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Query(ListQuery {
+                status: None,
+                task_id: None,
+                limit: None,
+                after_seq: None,
+                cursor: None,
+                token: Some("test-token".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = handle_events_stream(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Query(ListQuery {
+                status: None,
+                task_id: None,
+                limit: None,
+                after_seq: None,
+                cursor: None,
+                token: Some("wrong".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(check_auth(&HeaderMap::new(), &state.api_token).is_err());
+    }
+
+    async fn seed_session(state: &AppState, session_id: &str, workspace: PathBuf) {
+        state.sessions.lock().await.insert(
+            session_id.to_string(),
+            CanonicalSession {
+                session_id: session_id.to_string(),
+                source: SessionSource::Native,
+                workspace_root: workspace,
+                created_at: "2026-12-20T00:00:00Z".to_string(),
+                updated_at: "2026-12-20T00:00:00Z".to_string(),
+                system_prompt: String::new(),
+                active_skills: Vec::new(),
+                plan_state: PlanState::default(),
+                messages: Vec::new(),
+                provider_events: Vec::new(),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn web_turn_creates_no_silent_grants() {
+        // H1: existing-checkout web turn, zero grants minted.
+        let state = test_state(None);
+        let ws = temp_workspace();
+        seed_session(&state, "sess-1", ws).await;
+        let resp = handle_agent_turn_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"session_id": "sess-1", "prompt": "hello"})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["approval_mode"], "per_action");
+        assert_eq!(value["grants"], json!([]));
+        let task_id = value["task_id"].as_str().unwrap();
+        let run_id = value["run_id"].as_str().unwrap();
+        let grants = state.kernel.store().grants_for(task_id, run_id).unwrap();
+        assert!(
+            grants.is_empty(),
+            "web turn must not self-grant: {grants:?}"
+        );
+        let task = state.kernel.store().get_task(task_id).unwrap().unwrap();
+        assert_eq!(task.source_kind, "web");
+        assert_eq!(task.workspace_mode, "existing_checkout");
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_session_turns_one_409_with_active_run_id() {
+        // H11: two concurrent turns, exactly one wins.
+        let state = test_state(None);
+        let ws = temp_workspace();
+        seed_session(&state, "sess-race", ws).await;
+        let turn = |state: AppState| async move {
+            handle_agent_turn_compat(
+                AxumState(state),
+                HeaderMap::new(),
+                Json(json!({"session_id": "sess-race", "prompt": "hello"})),
+            )
+            .await
+        };
+        let (a, b) = tokio::join!(turn(state.clone()), turn(state.clone()));
+        let (status_a, value_a) = body_json(a).await;
+        let (status_b, value_b) = body_json(b).await;
+        let mut statuses = vec![status_a, status_b];
+        statuses.sort();
+        assert_eq!(statuses, vec![StatusCode::OK, StatusCode::CONFLICT]);
+        let conflict = if status_a == StatusCode::CONFLICT {
+            value_a
+        } else {
+            value_b
+        };
+        assert_eq!(conflict["error"]["code"], "session_turn_active");
+        assert!(
+            conflict["error"]["active_run_id"].as_str().is_some(),
+            "{conflict}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_active_run_409_with_status_and_transitions() {
+        // B4 api mapping.
+        let state = test_state(None);
+        let ws = temp_workspace();
+        let resp = handle_create_task(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({
+                "prompt": "x",
+                "repo_path": ws.display().to_string(),
+                "workspace_mode": "read_only_shared",
+            })),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let run_id = value["run"]["id"].as_str().unwrap().to_string();
+        // Run is queued (kernel not started): resume must 409.
+        let resp = handle_resume_run(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(run_id.clone()),
+            Some(Json(json!({}))),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"]["code"], "invalid_transition");
+        assert_eq!(value["error"]["current_status"], "queued");
+        assert!(value["error"]["allowed_transitions"].is_array());
+    }
+
+    #[tokio::test]
+    async fn queue_run_from_other_task_rejected() {
+        let state = test_state(None);
+        let ws = temp_workspace();
+        let mk = |state: AppState, ws: PathBuf| async move {
+            let resp = handle_create_task(
+                AxumState(state),
+                HeaderMap::new(),
+                Json(json!({
+                    "prompt": "x",
+                    "repo_path": ws.display().to_string(),
+                    "workspace_mode": "read_only_shared",
+                })),
+            )
+            .await;
+            body_json(resp).await.1
+        };
+        let a = mk(state.clone(), ws.clone()).await;
+        let b = mk(state.clone(), ws).await;
+        let resp = handle_queue_task_run(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(a["task"]["id"].as_str().unwrap().to_string()),
+            Some(Json(json!({"from_run_id": b["run"]["id"]}))),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["error"]["code"], "from_run_task_mismatch");
+    }
+
+    #[tokio::test]
+    async fn approval_decision_scope_subset_expiry_and_revoke() {
+        let state = test_state(None);
+        let ws = temp_workspace();
+        let resp = handle_create_task(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({
+                "prompt": "x",
+                "repo_path": ws.display().to_string(),
+                "workspace_mode": "existing_checkout",
+            })),
+        )
+        .await;
+        let (_, value) = body_json(resp).await;
+        let task_id = value["task"]["id"].as_str().unwrap().to_string();
+        let run_id = value["run"]["id"].as_str().unwrap().to_string();
+        let requested = GrantScope {
+            tool_name: Some("write_file".to_string()),
+            risk_class: Some("write".to_string()),
+            path: Some(ws.display().to_string()),
+            ..Default::default()
+        };
+        let approval = state
+            .kernel
+            .store()
+            .create_approval(
+                &task_id,
+                &run_id,
+                None,
+                "tool",
+                "write",
+                json!({}),
+                &requested,
+                None,
+            )
+            .unwrap();
+
+        // Wider decided scope (different tool) rejected.
+        let resp = handle_decide_approval(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(approval.id.clone()),
+            Json(json!({
+                "decision": "approve",
+                "scope": "run",
+                "grant_expires_at_ms": now_ms() + 60_000,
+                "grant_scope": {"tool_name": "run_shell", "risk_class": "write", "path": ws.display().to_string()},
+            })),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["code"], "grant_scope_wider_than_requested");
+
+        // Run scope without expiry rejected (no expiry-less grants).
+        let resp = handle_decide_approval(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(approval.id.clone()),
+            Json(json!({"decision": "approve", "scope": "run"})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["error"]["code"], "grant_expiry_required");
+
+        // Garbage scope rejected, not treated as once.
+        let resp = handle_decide_approval(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(approval.id.clone()),
+            Json(json!({"decision": "approve", "scope": "forever"})),
+        )
+        .await;
+        let (status, _) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Valid run-scoped expiring grant; decided_by from surface.
+        let resp = handle_decide_approval(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(approval.id.clone()),
+            Json(json!({
+                "decision": "approve",
+                "scope": "run",
+                "decided_by": "mallory",
+                "grant_expires_at_ms": now_ms() + 60_000,
+            })),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["approval"]["decided_by"], "http");
+        let grants = state.kernel.store().grants_for(&task_id, &run_id).unwrap();
+        assert_eq!(grants.len(), 1);
+        assert!(grants[0].expires_at_ms.is_some());
+        assert_eq!(grants[0].run_id.as_deref(), Some(run_id.as_str()));
+
+        // Revoke route works and is idempotent-shaped.
+        let resp = handle_revoke_grant(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(grants[0].id.clone()),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["revoked"], true);
+        assert!(value["event_seq"].as_i64().is_some());
+    }
+
+    #[test]
+    fn grant_subset_rules() {
+        let requested = GrantScope {
+            tool_name: Some("write_file".into()),
+            risk_class: Some("write".into()),
+            path: Some("/repo".into()),
+            max_estimated_cost_usd: Some(1.0),
+            ..Default::default()
+        };
+        assert!(grant_scope_is_subset(&requested, &requested));
+        let narrower_path = GrantScope {
+            path: Some("/repo/src".into()),
+            ..requested.clone()
+        };
+        assert!(grant_scope_is_subset(&narrower_path, &requested));
+        let wider_path = GrantScope {
+            path: Some("/".into()),
+            ..requested.clone()
+        };
+        assert!(!grant_scope_is_subset(&wider_path, &requested));
+        let dropped_pin = GrantScope {
+            tool_name: None,
+            ..requested.clone()
+        };
+        assert!(!grant_scope_is_subset(&dropped_pin, &requested));
+        let invented_capability = GrantScope {
+            capability: Some("existing_checkout_write".into()),
+            ..requested.clone()
+        };
+        assert!(!grant_scope_is_subset(&invented_capability, &requested));
     }
 }

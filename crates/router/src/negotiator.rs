@@ -459,12 +459,30 @@ impl ModelNegotiator {
     /// Resolve a model for an entry, carrying pricing and capability
     /// metadata. A config-pinned model bypasses autopick filters except
     /// the vision check the old router applied.
+    ///
+    /// Compatibility wrapper: assumes a cost cap may be present, so
+    /// unknown pricing populates the model cache. Callers that know
+    /// whether the request carries a cap should use
+    /// `resolve_model_with_cost_cap` / `resolve_pinned_model` so
+    /// uncapped requests do not pay a pricing fetch (M8).
     pub async fn resolve_model(
         &self,
         client: &Client,
         entry: &PoolEntry,
         requires_tools: bool,
         requires_image: bool,
+    ) -> Option<ResolvedModel> {
+        self.resolve_model_with_cost_cap(client, entry, requires_tools, requires_image, true)
+            .await
+    }
+
+    pub async fn resolve_model_with_cost_cap(
+        &self,
+        client: &Client,
+        entry: &PoolEntry,
+        requires_tools: bool,
+        requires_image: bool,
+        cost_cap_present: bool,
     ) -> Option<ResolvedModel> {
         let configured = entry.model.trim();
         if !configured.is_empty() && !configured.eq_ignore_ascii_case("auto") {
@@ -478,15 +496,24 @@ impl ModelNegotiator {
                 }
             }
             let mut cached = self.cached_model(&entry.name, configured).await;
+            let mut stale_metadata = self
+                .cached_model_age(&entry.name, configured)
+                .await
+                .map(|age| age >= self.model_ttl)
+                .unwrap_or(false);
             let mut pricing = self
                 .pricing_for_cached_model(&entry.name, &entry.protocol, configured)
                 .await;
-            if pricing.input_cost_per_m.is_none() && entry.protocol != "ollama" {
-                // Config-pinned model with unknown pricing: populate
-                // the model cache once so cost-capped requests can
-                // price it instead of rejecting every candidate
-                // (slice-1 budget caps hit this immediately).
-                let _ = self.models_for_entry_with_status(client, entry).await;
+            if pricing.input_cost_per_m.is_none() && cost_cap_present && entry.protocol != "ollama"
+            {
+                // Config-pinned model with unknown pricing under a
+                // cost cap: populate the model cache once so the
+                // request can price it instead of rejecting every
+                // candidate (slice-1 budget caps hit this
+                // immediately). Uncapped requests skip the fetch
+                // (M8).
+                let list = self.models_for_entry_with_status(client, entry).await;
+                stale_metadata = list.stale;
                 cached = self.cached_model(&entry.name, configured).await;
                 pricing = self
                     .pricing_for_cached_model(&entry.name, &entry.protocol, configured)
@@ -507,7 +534,7 @@ impl ModelNegotiator {
                     .as_ref()
                     .map(|m| m.supports_vision)
                     .unwrap_or_else(|| supports_image(configured)),
-                stale_metadata: false,
+                stale_metadata,
                 detail: None,
             });
         }
@@ -545,11 +572,96 @@ impl ModelNegotiator {
             .map(|resolved| (resolved.id, resolved.pricing))
     }
 
+    /// Resolve a caller-pinned model (M8): the pinned path used to
+    /// synthesize pricing from cache/table without ever populating
+    /// the cache, so pinned + cold cache + cost cap rejected every
+    /// candidate. With a cap present and pricing unknown, populate
+    /// once (singleflight via models_for_entry_with_status); without
+    /// a cap, never fetch just for pricing.
+    pub async fn resolve_pinned_model(
+        &self,
+        client: &Client,
+        entry: &PoolEntry,
+        pinned_model: &str,
+        requires_tools: bool,
+        requires_image: bool,
+        cost_cap_present: bool,
+    ) -> Option<ResolvedModel> {
+        let pinned_model = pinned_model.trim();
+        if pinned_model.is_empty() {
+            return None;
+        }
+        let _ = requires_tools; // pinned bypasses autopick filters
+        if requires_image {
+            let capable = self
+                .cached_supports_vision(&entry.name, pinned_model)
+                .await
+                .unwrap_or_else(|| supports_image(pinned_model));
+            if !capable {
+                return None;
+            }
+        }
+        let mut cached = self.cached_model(&entry.name, pinned_model).await;
+        let mut stale_metadata = self
+            .cached_model_age(&entry.name, pinned_model)
+            .await
+            .map(|age| age >= self.model_ttl)
+            .unwrap_or(false);
+        let mut pricing = self
+            .pricing_for_cached_model(&entry.name, &entry.protocol, pinned_model)
+            .await;
+        if pricing.input_cost_per_m.is_none() && cost_cap_present && entry.protocol != "ollama" {
+            let list = self.models_for_entry_with_status(client, entry).await;
+            stale_metadata = list.stale;
+            if let Some(found) = list.models.iter().find(|m| m.id == pinned_model) {
+                cached = Some(found.clone());
+            } else {
+                cached = self.cached_model(&entry.name, pinned_model).await;
+            }
+            pricing = self
+                .pricing_for_cached_model(&entry.name, &entry.protocol, pinned_model)
+                .await;
+        }
+        Some(ResolvedModel {
+            id: pinned_model.to_string(),
+            pricing,
+            context_length: cached
+                .as_ref()
+                .and_then(|m| m.context_length)
+                .or(Some(entry.context_window)),
+            supports_tools: cached
+                .as_ref()
+                .map(|m| m.supports_tools)
+                .unwrap_or_else(|| entry.model_supports_tools(pinned_model)),
+            supports_vision: cached
+                .as_ref()
+                .map(|m| m.supports_vision)
+                .unwrap_or_else(|| supports_image(pinned_model)),
+            stale_metadata,
+            detail: None,
+        })
+    }
+
+    async fn cached_model_age(&self, entry_name: &str, model_id: &str) -> Option<Duration> {
+        let cache = self.cache.read().await;
+        let cached = cache.get(entry_name)?;
+        if cached.models.iter().any(|m| m.id == model_id) {
+            Some(cached.fetched_at.elapsed())
+        } else {
+            None
+        }
+    }
+
+    /// Cached model metadata, honoring the stale TTL (M8): entries
+    /// older than `stale_ttl` are treated as absent so pricing /
+    /// context / tool metadata cannot freeze forever.
     async fn cached_model(&self, entry_name: &str, model_id: &str) -> Option<NegotiatedModel> {
         let cache = self.cache.read().await;
-        cache
-            .get(entry_name)
-            .and_then(|cached| cached.models.iter().find(|m| m.id == model_id).cloned())
+        let cached = cache.get(entry_name)?;
+        if cached.fetched_at.elapsed() >= self.stale_ttl {
+            return None;
+        }
+        cached.models.iter().find(|m| m.id == model_id).cloned()
     }
 
     pub async fn cached_supports_vision(&self, entry_name: &str, model_id: &str) -> Option<bool> {
@@ -575,6 +687,9 @@ impl ModelNegotiator {
         let cached = {
             let cache = self.cache.read().await;
             cache.get(entry_name).and_then(|cached| {
+                if cached.fetched_at.elapsed() >= self.stale_ttl {
+                    return None;
+                }
                 cached
                     .models
                     .iter()
@@ -1358,5 +1473,99 @@ mod tests {
         let third = neg.models_for_entry_with_status(&client, &entry).await;
         assert!(third.models.is_empty());
         assert_eq!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn pinned_model_pricing_populates_only_under_cost_cap() {
+        // M8: pinned + cold cache + cap populates pricing; without
+        // a cap there is no pricing fetch at all.
+        let fetcher = Arc::new(FakeFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            barrier: None,
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let neg = ModelNegotiator::with_fetcher(fetcher.clone());
+        let entry = cloud_entry("entry-a");
+        let client = Client::new();
+
+        let uncapped = neg
+            .resolve_pinned_model(&client, &entry, "entry-a-model", true, false, false)
+            .await
+            .unwrap();
+        assert_eq!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(uncapped.pricing.input_cost_per_m.is_none());
+
+        let capped = neg
+            .resolve_pinned_model(&client, &entry, "entry-a-model", true, false, true)
+            .await
+            .unwrap();
+        assert_eq!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(capped.pricing.input_cost_per_m, Some(0.0));
+        assert_eq!(capped.context_length, Some(128_000));
+    }
+
+    #[tokio::test]
+    async fn config_pinned_pricing_fetch_gated_on_cost_cap() {
+        let fetcher = Arc::new(FakeFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            barrier: None,
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let neg = ModelNegotiator::with_fetcher(fetcher.clone());
+        let mut entry = cloud_entry("entry-a");
+        entry.model = "entry-a-model".to_string();
+        let client = Client::new();
+        let uncapped = neg
+            .resolve_model_with_cost_cap(&client, &entry, true, false, false)
+            .await
+            .unwrap();
+        assert_eq!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(uncapped.pricing.input_cost_per_m.is_none());
+        let capped = neg
+            .resolve_model_with_cost_cap(&client, &entry, true, false, true)
+            .await
+            .unwrap();
+        assert_eq!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(capped.pricing.input_cost_per_m, Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn cached_pricing_and_metadata_honor_stale_ttl() {
+        // M8: metadata older than stale_ttl is absent, not frozen.
+        let neg = ModelNegotiator::new();
+        let model = NegotiatedModel {
+            id: "mystery-model".to_string(),
+            provider: "entry-a".to_string(),
+            protocol: "openai".to_string(),
+            input_cost_per_m: Some(3.0),
+            output_cost_per_m: Some(4.0),
+            context_length: Some(64_000),
+            supports_tools: true,
+            supports_vision: true,
+            pricing_source: "advertised".to_string(),
+        };
+        // Within stale TTL (past fresh TTL): still served.
+        neg.seed_cache_for_test("entry-a", vec![model.clone()], Duration::from_secs(30 * 60))
+            .await;
+        let pricing = neg
+            .pricing_for_cached_model("entry-a", "openai", "mystery-model")
+            .await;
+        assert_eq!(pricing.input_cost_per_m, Some(3.0));
+        assert_eq!(
+            neg.cached_supports_vision("entry-a", "mystery-model").await,
+            Some(true)
+        );
+        // Past stale TTL: pricing falls back to the table (unknown
+        // for this id) and vision metadata is gone.
+        neg.seed_cache_for_test("entry-a", vec![model], Duration::from_secs(61 * 60))
+            .await;
+        let pricing = neg
+            .pricing_for_cached_model("entry-a", "openai", "mystery-model")
+            .await;
+        assert!(pricing.input_cost_per_m.is_none(), "{pricing:?}");
+        assert_eq!(
+            neg.cached_supports_vision("entry-a", "mystery-model").await,
+            None
+        );
     }
 }

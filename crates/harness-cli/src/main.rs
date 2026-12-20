@@ -133,7 +133,6 @@ enum Commands {
     },
 }
 
-
 /// Build the durable kernel for serve/ui: state home resolution,
 /// [kernel] config from providers.toml, known secrets registered
 /// with the redactor (values never logged).
@@ -149,10 +148,14 @@ fn build_kernel(
         .flat_map(|entry| entry.resolved_keys().into_iter().map(|(key, _)| key))
         .collect();
     if let Some(token) = api_token {
+        let token = token.trim();
         if !token.is_empty() {
-            known_secrets.push(token.clone());
+            known_secrets.push(token.to_string());
         }
     }
+    // M3: the router ledger/health/502 path redacts with the same
+    // known-secrets set as the kernel.
+    router.ledger().set_known_secrets(known_secrets.clone());
     let mut kernel_config = kernel::model::KernelConfig::default();
     let candidates: Vec<PathBuf> = match config_path {
         Some(path) => vec![path.to_path_buf()],
@@ -266,7 +269,12 @@ async fn main() -> anyhow::Result<()> {
             let resolved_token = token.or_else(|| std::env::var("HARNESS_API_TOKEN").ok());
             let ws = std::env::current_dir().unwrap_or_default();
             let router = RouterService::try_new(router_config.clone())?;
-            let kernel = build_kernel(&router, &router_config, cli.config.as_deref(), &resolved_token)?;
+            let kernel = build_kernel(
+                &router,
+                &router_config,
+                cli.config.as_deref(),
+                &resolved_token,
+            )?;
             server::run_server(
                 router,
                 kernel,
@@ -323,7 +331,12 @@ async fn main() -> anyhow::Result<()> {
             }
 
             let router = RouterService::try_new(router_config.clone())?;
-            let kernel = build_kernel(&router, &router_config, cli.config.as_deref(), &resolved_token)?;
+            let kernel = build_kernel(
+                &router,
+                &router_config,
+                cli.config.as_deref(),
+                &resolved_token,
+            )?;
             server::run_server(
                 router,
                 kernel,
@@ -387,7 +400,9 @@ async fn main() -> anyhow::Result<()> {
                 PermissionPolicy::Ask
             };
             let mut registry = ToolRegistry::new(policy);
-            registry.load_mcp_servers(&ws).await;
+            registry
+                .load_mcp_servers_trusting_global_user_config_only(&ws)
+                .await;
 
             let router = RouterService::try_new(router_config)?;
 
@@ -418,7 +433,9 @@ async fn main() -> anyhow::Result<()> {
                 PermissionPolicy::Ask
             };
             let mut registry = ToolRegistry::new(policy);
-            registry.load_mcp_servers(&ws).await;
+            registry
+                .load_mcp_servers_trusting_global_user_config_only(&ws)
+                .await;
 
             let router = RouterService::try_new(router_config)?;
 
@@ -454,7 +471,9 @@ async fn main() -> anyhow::Result<()> {
                 PermissionPolicy::Ask
             };
             let mut registry = ToolRegistry::new(policy);
-            registry.load_mcp_servers(&ws).await;
+            registry
+                .load_mcp_servers_trusting_global_user_config_only(&ws)
+                .await;
 
             let router = RouterService::try_new(router_config)?;
 

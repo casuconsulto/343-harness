@@ -24,6 +24,152 @@ use tracing::{debug, info};
 /// The ledger stores ids verbatim (see `record_full`); only the aggregation
 /// keys canonicalise, so `~x -> y` and `x -> y` do not split into two entries
 /// and a `~x` requested / `x` served pair is not counted as a substitution.
+
+/// Pattern layer for error redaction (M3), regex-free: bearer
+/// tokens, well-known key shapes, and secret-like assignments.
+/// Best-effort by design; known-secret verbatim replacement in
+/// `redact_error_text` is the primary layer.
+pub fn redact_secret_patterns(text: &str) -> String {
+    let mut out = text.to_string();
+    // key=value / key: value assignments with secret-like names.
+    for name in [
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_token",
+        "auth_token",
+        "client_secret",
+        "password",
+        "passwd",
+        "private_key",
+        "secret",
+        "token",
+    ] {
+        out = redact_assignment(&out, name);
+    }
+    // Bearer <token>
+    out = redact_after_prefix(&out, "bearer ", 8);
+    out = redact_after_prefix(&out, "Bearer ", 8);
+    // Well-known key shapes: prefix + long token run.
+    for prefix in [
+        "sk-ant-",
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "AIza",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+    ] {
+        out = redact_prefixed_token(&out, prefix, 12);
+    }
+    out
+}
+
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/' | '=')
+}
+
+fn redact_assignment(text: &str, name: &str) -> String {
+    let lower = text.to_lowercase();
+    if lower.len() != text.len() {
+        // Lowercasing changed byte lengths (rare unicode); index
+        // math below assumes alignment, so skip this layer rather
+        // than risk slicing mid-char. Known-secret and prefix
+        // layers still ran.
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut rest_lower = lower.as_str();
+    while let Some(idx) = rest_lower.find(name) {
+        let after_name = idx + name.len();
+        let tail = &rest[after_name..];
+        let trimmed = tail.trim_start();
+        let sep_len = tail.len() - trimmed.len();
+        if trimmed.starts_with('=') || trimmed.starts_with(':') {
+            let value_start = after_name + sep_len + 1;
+            let value_tail = &rest[value_start..];
+            let value_trimmed = value_tail.trim_start();
+            let value_ws = value_tail.len() - value_trimmed.len();
+            let value_len = value_trimmed
+                .trim_start_matches(['"', '\''])
+                .chars()
+                .take_while(|c| is_token_char(*c))
+                .map(|c| c.len_utf8())
+                .sum::<usize>();
+            if value_len >= 4 {
+                out.push_str(&rest[..value_start + value_ws]);
+                out.push_str("[redacted]");
+                let consumed = value_start
+                    + value_ws
+                    + (value_trimmed.len() - value_trimmed.trim_start_matches(['"', '\'']).len())
+                    + value_len;
+                rest = &rest[consumed..];
+                rest_lower = &rest_lower[consumed..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..after_name]);
+        rest = &rest[after_name..];
+        rest_lower = &rest_lower[after_name..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_after_prefix(text: &str, prefix: &str, min_len: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(prefix) {
+        let value_start = idx + prefix.len();
+        let value_len = rest[value_start..]
+            .chars()
+            .take_while(|c| is_token_char(*c))
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+        if value_len >= min_len {
+            out.push_str(&rest[..value_start]);
+            out.push_str("[redacted]");
+            rest = &rest[value_start + value_len..];
+        } else {
+            out.push_str(&rest[..value_start]);
+            rest = &rest[value_start..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_prefixed_token(text: &str, prefix: &str, min_tail: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(prefix) {
+        let tail_start = idx + prefix.len();
+        let tail_len = rest[tail_start..]
+            .chars()
+            .take_while(|c| is_token_char(*c))
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+        if tail_len >= min_tail {
+            out.push_str(&rest[..tail_start]);
+            out.push_str("[redacted]");
+            rest = &rest[tail_start + tail_len..];
+        } else {
+            out.push_str(&rest[..tail_start]);
+            rest = &rest[tail_start..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn canonical_model_id(id: &str) -> &str {
     id.trim_start_matches('~')
 }
@@ -311,6 +457,10 @@ pub struct Ledger {
     /// In-memory only: a restart re-seeds from config, so a stale label cannot
     /// outlive the process that set it.
     runtime_quota_overrides: Arc<Mutex<HashSet<String>>>,
+    /// Known secret values (provider keys, harness token) registered
+    /// by the host so error text can be redacted before it persists
+    /// or replays (M3). Values are never logged or returned.
+    known_secrets: Arc<Mutex<Vec<String>>>,
 }
 
 pub fn default_ledger_path(workspace: Option<&Path>) -> PathBuf {
@@ -522,6 +672,7 @@ impl Ledger {
             db_path: target,
             quotas_from_file: Arc::new(Mutex::new(HashSet::new())),
             runtime_quota_overrides: Arc::new(Mutex::new(HashSet::new())),
+            known_secrets: Arc::new(Mutex::new(Vec::new())),
         };
         ledger.seed_quotas_from_config(&default_quota_caps(), &HashSet::new());
         Ok(ledger)
@@ -542,6 +693,7 @@ impl Ledger {
             db_path: path.to_path_buf(),
             quotas_from_file: Arc::new(Mutex::new(HashSet::new())),
             runtime_quota_overrides: Arc::new(Mutex::new(HashSet::new())),
+            known_secrets: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -562,6 +714,7 @@ impl Ledger {
                     db_path: PathBuf::from(":memory:"),
                     quotas_from_file: Arc::new(Mutex::new(HashSet::new())),
                     runtime_quota_overrides: Arc::new(Mutex::new(HashSet::new())),
+                    known_secrets: Arc::new(Mutex::new(Vec::new())),
                 };
                 l.seed_quotas_from_config(&default_quota_caps(), &HashSet::new());
                 l
@@ -624,6 +777,42 @@ impl Ledger {
                 }
             }
         }
+    }
+
+    /// Register known secret values for error redaction (M3). The
+    /// host assembles the same set it gives the kernel redactor
+    /// (provider keys + harness token).
+    pub fn set_known_secrets(&self, secrets: Vec<String>) {
+        let mut secrets: Vec<String> = secrets
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() >= 6)
+            .collect();
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        secrets.dedup();
+        if let Ok(mut guard) = self.known_secrets.lock() {
+            *guard = secrets;
+        }
+    }
+
+    /// Redact + truncate error text for persistence, health
+    /// snapshots, logs, and 502 bodies (M3): known secrets verbatim,
+    /// then secret-shaped patterns, capped at 500 chars.
+    pub fn redact_error_text(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        if let Ok(secrets) = self.known_secrets.lock() {
+            for secret in secrets.iter() {
+                if out.contains(secret.as_str()) {
+                    out = out.replace(secret.as_str(), "[redacted]");
+                }
+            }
+        }
+        out = redact_secret_patterns(&out);
+        out.chars().take(500).collect()
+    }
+
+    fn redact_opt(&self, text: Option<String>) -> Option<String> {
+        text.map(|t| self.redact_error_text(&t))
     }
 
     /// Record an inference call with full client/user, requested/served model, and pricing_source attribution.
@@ -737,7 +926,7 @@ impl Ledger {
                     status,
                     turn_type,
                     duration_ms,
-                    error.map(|e| e.chars().take(500).collect::<String>()),
+                    error.map(|e| self.redact_error_text(e)),
                     request_id,
                     task_id,
                     run_id
@@ -795,7 +984,8 @@ impl Ledger {
                     },
                 ))
             }) {
-                for (entry, health) in rows.flatten() {
+                for (entry, mut health) in rows.flatten() {
+                    health.last_error = self.redact_opt(health.last_error);
                     state.entries.insert(entry, health);
                 }
             }
@@ -814,7 +1004,8 @@ impl Ledger {
                     },
                 ))
             }) {
-                for (key, health) in rows.flatten() {
+                for (key, mut health) in rows.flatten() {
+                    health.last_error = self.redact_opt(health.last_error);
                     state.keys.insert(key, health);
                 }
             }
@@ -876,7 +1067,7 @@ impl Ledger {
                     entry,
                     health.cooldown_until_unix.map(|v| v as i64),
                     health.consecutive_failures as i64,
-                    health.last_error,
+                    self.redact_opt(health.last_error.clone()),
                     health.last_status.map(|v| v as i64),
                     now_ms
                 ],
@@ -904,7 +1095,7 @@ impl Ledger {
                     alias,
                     health.cooldown_until_unix.map(|v| v as i64),
                     health.consecutive_failures as i64,
-                    health.last_error,
+                    self.redact_opt(health.last_error.clone()),
                     health.last_status.map(|v| v as i64),
                     now_ms
                 ],
@@ -916,7 +1107,7 @@ impl Ledger {
 
     pub fn provider_health(&self, provider_entry: &str) -> Option<EntryHealth> {
         let conn = self.conn.lock().ok()?;
-        conn.query_row(
+        let health = conn.query_row(
             "SELECT cooldown_until_unix, consecutive_failures, last_error, last_status FROM provider_health WHERE provider_entry = ?1",
             params![provider_entry],
             |r| {
@@ -928,7 +1119,11 @@ impl Ledger {
                 })
             },
         )
-        .ok()
+        .ok();
+        health.map(|mut h| {
+            h.last_error = self.redact_opt(h.last_error);
+            h
+        })
     }
 
     pub fn is_provider_available(&self, provider_entry: &str, now_unix: u64) -> bool {
@@ -1016,7 +1211,7 @@ impl Ledger {
                     provider_entry,
                     until as i64,
                     failures,
-                    error,
+                    self.redact_error_text(error),
                     status.map(|v| v as i64),
                     Utc::now().timestamp_millis()
                 ],
@@ -1080,7 +1275,7 @@ impl Ledger {
                     key_alias,
                     until as i64,
                     failures,
-                    error,
+                    self.redact_error_text(error),
                     status.map(|v| v as i64),
                     Utc::now().timestamp_millis()
                 ],
@@ -2372,5 +2567,81 @@ mod tests {
         );
         drop(conn);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn secret_shaped_errors_do_not_persist_or_replay() {
+        // M3: known secret + pattern shapes redacted at record time
+        // in the ledger error column and health last_error, and on
+        // snapshot/provider_health replay.
+        let ledger = Ledger::open(Some(std::path::Path::new(":memory:"))).unwrap();
+        let known = "known-secret-value-12345";
+        ledger.set_known_secrets(vec![known.to_string()]);
+        let raw = format!(
+            "401 unauthorized: key {known} rejected; Authorization: Bearer abcdefgh12345678; api_key=zzz999888777"
+        );
+        ledger.record_full(
+            "cli",
+            "local",
+            "groq",
+            "m",
+            Some("m"),
+            None,
+            "key-a",
+            0,
+            0,
+            Some(0.0),
+            "table",
+            "error",
+            "chat",
+            Some(1),
+            Some(&raw),
+        );
+        ledger.record_provider_failure("groq", Some(401), &raw, 60, 1_700_000_000);
+        ledger.record_key_failure("groq", "key-a", 60, &raw, Some(401));
+
+        let conn = ledger.conn.lock().unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT error FROM ai_usage_ledger ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(conn);
+        for secret in [known, "abcdefgh12345678", "zzz999888777"] {
+            assert!(
+                !stored.contains(secret),
+                "ledger error leaked {secret}: {stored}"
+            );
+        }
+        assert!(stored.contains("[redacted]"));
+
+        let health = ledger.provider_health("groq").unwrap();
+        let last_error = health.last_error.unwrap();
+        assert!(!last_error.contains(known), "{last_error}");
+
+        let snapshot = ledger.router_state_snapshot();
+        let snap_error = snapshot.entries["groq"].last_error.clone().unwrap();
+        assert!(!snap_error.contains(known), "{snap_error}");
+        let key_error = snapshot.keys["groq:key-a"].last_error.clone().unwrap();
+        assert!(!key_error.contains(known), "{key_error}");
+
+        // 502/warn path uses the same funnel, capped.
+        let long = format!("{} {}", known, "x".repeat(2000));
+        let redacted = ledger.redact_error_text(&long);
+        assert!(!redacted.contains(known));
+        assert!(redacted.chars().count() <= 500);
+    }
+
+    #[test]
+    fn redact_secret_patterns_shapes() {
+        let out = redact_secret_patterns(
+            "sk-abcdefgh12345678 ghp_abcdefgh1234567890 token: abcdefgh1234 normal words stay",
+        );
+        assert!(!out.contains("abcdefgh12345678"), "{out}");
+        assert!(!out.contains("abcdefgh1234567890"), "{out}");
+        assert!(!out.contains("abcdefgh1234"), "{out}");
+        assert!(out.contains("normal words stay"), "{out}");
     }
 }

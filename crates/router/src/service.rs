@@ -1402,7 +1402,13 @@ impl RouterService {
                 let resolved = self
                     .inner
                     .negotiator
-                    .resolve_model(&self.inner.client, entry, requires_tools, false)
+                    .resolve_model_with_cost_cap(
+                        &self.inner.client,
+                        entry,
+                        requires_tools,
+                        false,
+                        constraints.max_estimated_cost_usd.is_some(),
+                    )
                     .await
                     .ok_or_else(|| {
                         (
@@ -1425,11 +1431,29 @@ impl RouterService {
                     true,
                 ));
             }
-            let pricing = self
+            // M8: pinned-model pricing populates from the provider list
+            // only when a cost cap makes unknown pricing fatal.
+            let pricing = match self
                 .inner
                 .negotiator
-                .pricing_for_cached_model(&entry.name, &entry.protocol, pinned_model)
-                .await;
+                .resolve_pinned_model(
+                    &self.inner.client,
+                    entry,
+                    pinned_model,
+                    requires_tools,
+                    requires_vision,
+                    constraints.max_estimated_cost_usd.is_some(),
+                )
+                .await
+            {
+                Some(resolved) => resolved.pricing,
+                None => {
+                    self.inner
+                        .negotiator
+                        .pricing_for_cached_model(&entry.name, &entry.protocol, pinned_model)
+                        .await
+                }
+            };
             return Ok((
                 ResolvedModel {
                     id: pinned_model.to_string(),
@@ -1450,7 +1474,13 @@ impl RouterService {
             let resolved = self
                 .inner
                 .negotiator
-                .resolve_model(&self.inner.client, entry, requires_tools, false)
+                .resolve_model_with_cost_cap(
+                    &self.inner.client,
+                    entry,
+                    requires_tools,
+                    false,
+                    constraints.max_estimated_cost_usd.is_some(),
+                )
                 .await
                 .ok_or_else(|| {
                     (

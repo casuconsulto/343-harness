@@ -373,7 +373,13 @@ pub async fn run_turn<F, Fut>(
                     match decision {
                         ApprovalDecision::Approve => (true, summary),
                         ApprovalDecision::ApproveAlwaysSession => {
-                            registry.set_always_allow_session();
+                            // scoped to the tool class actually approved,
+                            // never the whole session (slice-1 H5 default)
+                            registry.set_always_allow_for(
+                                &tc.name,
+                                &tc.arguments_json,
+                                &session.workspace_root,
+                            );
                             (true, summary)
                         }
                         ApprovalDecision::Deny => (false, summary),

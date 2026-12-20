@@ -21,7 +21,7 @@ use router::service::RouterService;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -32,12 +32,31 @@ const INDEX_HTML: &str = include_str!("../ui/index.html");
 
 #[derive(Clone)]
 pub(crate) struct AppState {
-    router: RouterService,
+    pub(crate) router: RouterService,
     pub(crate) kernel: kernel::Kernel,
     pub(crate) api_token: Option<String>,
-    default_workspace: PathBuf,
-    default_policy: PermissionPolicy,
+    pub(crate) default_workspace: PathBuf,
+    pub(crate) default_policy: PermissionPolicy,
     pub(crate) sessions: Arc<Mutex<HashMap<String, CanonicalSession>>>,
+    /// Serializes turn/resume creation in-process so guard checks
+    /// and creates cannot interleave (B4/H11 defense in depth; the
+    /// store transaction + single-instance lock are authoritative).
+    pub(crate) command_lock: Arc<Mutex<()>>,
+}
+
+/// Consistent error body: {"error": {"code", "message"}} (lows).
+/// Message is capped; callers redact before passing provider text.
+pub(crate) fn error_body(code: &str, message: impl Into<String>) -> Value {
+    let message: String = message.into().chars().take(500).collect();
+    json!({ "error": { "code": code, "type": code, "message": message } })
+}
+
+/// A whitespace-only token is unset (M7): one normalization used by
+/// bind refusal, auth checks, and state construction.
+pub(crate) fn normalize_api_token(token: Option<String>) -> Option<String> {
+    token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
 }
 
 #[derive(Debug, Deserialize)]
@@ -136,12 +155,9 @@ pub(crate) fn check_auth_with_query(
     query_token: Option<&str>,
     expected: &Option<String>,
 ) -> Result<(), Response> {
-    let Some(token) = expected else {
+    let Some(token) = normalize_api_token(expected.clone()) else {
         return Ok(());
     };
-    if token.is_empty() {
-        return Ok(());
-    }
     let auth = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -161,12 +177,10 @@ pub(crate) fn check_auth_with_query(
     } else {
         Err((
             StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "error": {
-                    "message": "Invalid or missing Bearer token",
-                    "type": "authentication_error"
-                }
-            })),
+            Json(error_body(
+                "authentication_error",
+                "Invalid or missing Bearer token",
+            )),
         )
             .into_response())
     }
@@ -411,7 +425,7 @@ async fn handle_usage(
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
-                    "error": msg,
+                    "error": { "code": "invalid_period", "type": "invalid_period", "message": msg },
                     "accepted_values": ["daily", "monthly", "all-time"],
                 })),
             )
@@ -502,7 +516,10 @@ async fn handle_quota_action(
         }
         other => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("Unknown quota action '{}'", other) })),
+            Json(error_body(
+                "invalid_quota_action",
+                format!("Unknown quota action '{}'", other),
+            )),
         )
             .into_response(),
     }
@@ -561,7 +578,10 @@ async fn handle_load_session(
                     Err(e) => {
                         return (
                             StatusCode::NOT_FOUND,
-                            Json(json!({ "error": e.to_string() })),
+                            Json(error_body(
+                                "session_load_failed",
+                                crate::kernel_api::cap_text(&e.to_string(), 500),
+                            )),
                         )
                             .into_response();
                     }
@@ -678,7 +698,11 @@ async fn handle_pin_provider(
                         StatusCode::BAD_REQUEST,
                         Json(json!({
                             "ok": false,
-                            "error": format!("unknown provider '{}'", name),
+                            "error": {
+                                "code": "unknown_provider",
+                                "type": "unknown_provider",
+                                "message": format!("unknown provider '{}'", name),
+                            },
                             "known_providers": known,
                             "scope": "stateless_chat",
                         })),
@@ -931,15 +955,14 @@ async fn handle_chat_completions(
             resp
         }
         Err(e) => {
-            warn!("[serve] Inference failed: {}", e);
+            // M3: redact + cap provider error text before it is
+            // logged or returned; an auth error echoing the
+            // presented key must not persist or replay.
+            let detail = state.router.ledger().redact_error_text(&e.to_string());
+            warn!("[serve] Inference failed: {}", detail);
             (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({
-                    "error": {
-                        "message": e.to_string(),
-                        "type": "upstream_error"
-                    }
-                })),
+                Json(error_body("upstream_error", detail)),
             )
                 .into_response()
         }
@@ -989,6 +1012,46 @@ async fn log_requests(req: Request, next: Next) -> Response {
     resp
 }
 
+/// Resolve a bind host spelling to a socket address (M7):
+/// `localhost` and `::1` work, `127.x` must actually parse as a
+/// loopback ip (no `127.evil.example` prefix trick), other names
+/// resolve through DNS. Failures name the host clearly.
+pub(crate) fn resolve_bind_addr(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    let mut addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| anyhow::anyhow!("cannot resolve bind host '{}': {}", host, e))?;
+    addrs
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("cannot resolve bind host '{}': no addresses", host))
+}
+
+/// Bind refusal (M7): a whitespace-only token is unset, so a
+/// non-loopback bind with one refuses exactly like no token.
+pub(crate) fn validate_bind(
+    host: &str,
+    port: u16,
+    api_token: Option<&str>,
+    allow_insecure: bool,
+) -> anyhow::Result<SocketAddr> {
+    let addr = resolve_bind_addr(host, port)?;
+    let token_set = normalize_api_token(api_token.map(|t| t.to_string())).is_some();
+    if !addr.ip().is_loopback() && !token_set && !allow_insecure {
+        anyhow::bail!(
+            "refusing to bind non-loopback host {} ({}) without an api token; set --token or pass --allow-insecure-local-network explicitly",
+            host,
+            addr
+        );
+    }
+    Ok(addr)
+}
+
 pub async fn run_server(
     router: RouterService,
     kernel: kernel::Kernel,
@@ -999,22 +1062,17 @@ pub async fn run_server(
     default_policy: PermissionPolicy,
     allow_insecure: bool,
 ) -> anyhow::Result<()> {
-    let loopback = matches!(host, "127.0.0.1" | "::1" | "localhost") || host.starts_with("127.");
-    let token_set = api_token.as_deref().map(|t| !t.is_empty()).unwrap_or(false);
-    if !loopback && !token_set && !allow_insecure {
-        anyhow::bail!(
-            "refusing to bind non-loopback host {} without an api token; set --token or pass --allow-insecure-local-network explicitly",
-            host
-        );
-    }
+    let api_token = normalize_api_token(api_token);
+    let addr = validate_bind(host, port, api_token.as_deref(), allow_insecure)?;
     kernel.start();
     let state = AppState {
         router,
         kernel,
-        api_token: api_token.filter(|t| !t.trim().is_empty()),
+        api_token,
         default_workspace,
         default_policy,
         sessions: Arc::new(Mutex::new(HashMap::new())),
+        command_lock: Arc::new(Mutex::new(())),
     };
 
     let app = Router::new()
@@ -1029,10 +1087,22 @@ pub async fn run_server(
         .route("/api/sessions/load", post(handle_load_session))
         .route("/api/files", get(handle_list_files))
         .route("/api/provider", post(handle_pin_provider))
-        .route("/api/agent/turn", post(kernel_api::handle_agent_turn_compat))
-        .route("/api/agent/events", get(kernel_api::handle_agent_events_compat))
-        .route("/api/agent/approve", post(kernel_api::handle_agent_approve_compat))
-        .route("/api/agent/cancel", post(kernel_api::handle_agent_cancel_compat))
+        .route(
+            "/api/agent/turn",
+            post(kernel_api::handle_agent_turn_compat),
+        )
+        .route(
+            "/api/agent/events",
+            get(kernel_api::handle_agent_events_compat),
+        )
+        .route(
+            "/api/agent/approve",
+            post(kernel_api::handle_agent_approve_compat),
+        )
+        .route(
+            "/api/agent/cancel",
+            post(kernel_api::handle_agent_cancel_compat),
+        )
         .route(
             "/api/tasks",
             post(kernel_api::handle_create_task).get(kernel_api::handle_list_tasks),
@@ -1044,9 +1114,18 @@ pub async fn run_server(
         )
         .route("/api/runs", get(kernel_api::handle_list_runs))
         .route("/api/runs/{run_id}", get(kernel_api::handle_get_run))
-        .route("/api/runs/{run_id}/events", get(kernel_api::handle_run_events))
-        .route("/api/runs/{run_id}/cancel", post(kernel_api::handle_cancel_run))
-        .route("/api/runs/{run_id}/resume", post(kernel_api::handle_resume_run))
+        .route(
+            "/api/runs/{run_id}/events",
+            get(kernel_api::handle_run_events),
+        )
+        .route(
+            "/api/runs/{run_id}/cancel",
+            post(kernel_api::handle_cancel_run),
+        )
+        .route(
+            "/api/runs/{run_id}/resume",
+            post(kernel_api::handle_resume_run),
+        )
         .route(
             "/api/runs/{run_id}/message",
             post(kernel_api::handle_message_run),
@@ -1058,12 +1137,18 @@ pub async fn run_server(
             "/api/approvals/{approval_id}/decision",
             post(kernel_api::handle_decide_approval),
         )
-        .route("/api/artifacts/{artifact_id}", get(kernel_api::handle_get_artifact))
+        .route(
+            "/api/artifacts/{artifact_id}",
+            get(kernel_api::handle_get_artifact),
+        )
         .route(
             "/api/artifacts/{artifact_id}/content",
             get(kernel_api::handle_artifact_content),
         )
-        .route("/api/processes/{process_id}", get(kernel_api::handle_get_process))
+        .route(
+            "/api/processes/{process_id}",
+            get(kernel_api::handle_get_process),
+        )
         .route(
             "/api/processes/{process_id}/input",
             post(kernel_api::handle_process_input),
@@ -1072,11 +1157,27 @@ pub async fn run_server(
             "/api/processes/{process_id}/kill",
             post(kernel_api::handle_process_kill),
         )
+        .route(
+            "/api/runs/{run_id}/cleanup",
+            post(kernel_api::handle_cleanup_run),
+        )
+        .route(
+            "/api/runs/{run_id}/session",
+            get(kernel_api::handle_export_run_session),
+        )
+        .route("/api/grants", get(kernel_api::handle_list_grants))
+        .route(
+            "/api/grants/{grant_id}/revoke",
+            post(kernel_api::handle_revoke_grant),
+        )
         .route("/api/kernel/health", get(kernel_api::handle_kernel_health))
+        .route(
+            "/api/kernel/recover/dry-run",
+            get(kernel_api::handle_kernel_recover_dry_run),
+        )
         .layer(middleware::from_fn(log_requests))
         .with_state(state);
 
-    let addr: SocketAddr = format!("{}:{}", host, port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("343-harness listening on http://{}", addr);
     println!("  GET  /                     (Embedded Web UI)");
@@ -1308,13 +1409,11 @@ mod tests {
             .build()
             .unwrap();
         let kernel = kernel::Kernel::builder(service.clone())
-            .home(
-                std::env::temp_dir().join(format!(
-                    "harness-server-test-{}-{}",
-                    std::process::id(),
-                    uuid::Uuid::new_v4()
-                )),
-            )
+            .home(std::env::temp_dir().join(format!(
+                "harness-server-test-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            )))
             .build()
             .unwrap();
         AppState {
@@ -1324,6 +1423,7 @@ mod tests {
             default_workspace: PathBuf::from("."),
             default_policy: PermissionPolicy::Ask,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            command_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -1512,5 +1612,54 @@ mod tests {
         assert!(INDEX_HTML.contains("state.selectedProvider = name || null"));
         assert!(INDEX_HTML.contains("provider: state.selectedProvider"));
         assert!(INDEX_HTML.contains("for agent turns and stateless chat"));
+    }
+
+    #[test]
+    fn bind_refusal_whitespace_token_non_loopback() {
+        // M7: whitespace token = unset, so non-loopback refuses.
+        assert!(validate_bind("0.0.0.0", 8085, Some(" "), false).is_err());
+        assert!(validate_bind("0.0.0.0", 8085, Some(""), false).is_err());
+        assert!(validate_bind("0.0.0.0", 8085, None, false).is_err());
+        assert!(validate_bind("0.0.0.0", 8085, Some(" real-token "), false).is_ok());
+        assert!(validate_bind("0.0.0.0", 8085, None, true).is_ok());
+        // Loopback spellings work without a token.
+        assert_eq!(
+            validate_bind("localhost", 8085, None, false)
+                .unwrap()
+                .ip()
+                .to_string(),
+            "127.0.0.1"
+        );
+        assert!(validate_bind("::1", 8085, None, false)
+            .unwrap()
+            .ip()
+            .is_loopback());
+        assert!(validate_bind("[::1]", 8085, None, false)
+            .unwrap()
+            .ip()
+            .is_loopback());
+        assert!(validate_bind("127.0.0.2", 8085, None, false)
+            .unwrap()
+            .ip()
+            .is_loopback());
+        // The 127. prefix trick does not make a name loopback: it
+        // either fails to resolve or resolves non-loopback and is
+        // refused without a token.
+        assert!(validate_bind("127.evil.example.invalid", 8085, None, false).is_err());
+    }
+
+    #[test]
+    fn auth_whitespace_token_is_unset_and_query_token_scoped() {
+        let expected = Some(" ".to_string());
+        assert!(check_auth(&HeaderMap::new(), &expected).is_ok());
+        let expected = Some("sekrit".to_string());
+        // No header, no query: 401.
+        assert!(check_auth(&HeaderMap::new(), &expected).is_err());
+        // Query token only works through the query-aware check
+        // (sse endpoints); the plain check ignores it.
+        assert!(check_auth_with_query(&HeaderMap::new(), Some("sekrit"), &expected).is_ok());
+        assert!(check_auth_with_query(&HeaderMap::new(), Some("wrong"), &expected).is_err());
+        let bearer = headers(&[("authorization", "Bearer sekrit")]);
+        assert!(check_auth(&bearer, &expected).is_ok());
     }
 }

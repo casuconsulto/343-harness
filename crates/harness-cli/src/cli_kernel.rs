@@ -2,7 +2,13 @@
 //! Mutations go through the local daemon so scheduler/cancel/
 //! approval wakeups stay coherent; read-only inspection may open
 //! the store directly with --direct. `runs` (not `run`) because
-//! the existing interactive `harness run` command keeps its name.
+//! the existing interactive `harness run` command keeps its name
+//! (parent default: keep `runs`; a `run` alias would shadow the
+//! interactive command, so there is none).
+//!
+//! Every mutating command sends an Idempotency-Key (generated when
+//! not supplied) and prints it in the response json, so a retried
+//! command is safe to replay (M11/B4).
 
 use clap::Subcommand;
 use serde_json::{json, Value};
@@ -21,6 +27,11 @@ pub enum TaskCommands {
         /// Verification shell command (repeatable, required)
         #[arg(long = "verify")]
         verify: Vec<String>,
+        /// Verification argv as a JSON array, e.g.
+        /// --verify-argv '["cargo","test"]' (repeatable)
+        #[arg(long = "verify-argv")]
+        verify_argv: Vec<String>,
+        /// weak | standard | strong (validated; typos are errors)
         #[arg(long)]
         tier: Option<String>,
         #[arg(long)]
@@ -28,6 +39,48 @@ pub enum TaskCommands {
         /// worktree (default) | read-only | existing
         #[arg(long, default_value = "worktree")]
         mode: String,
+        /// Base ref for the worktree (branch/tag/commit)
+        #[arg(long)]
+        base_ref: Option<String>,
+        /// Estimated-cost cap in USD for the whole task
+        #[arg(long)]
+        max_cost_usd: Option<f64>,
+        #[arg(long)]
+        max_model_steps: Option<u64>,
+        #[arg(long)]
+        max_tool_calls: Option<u64>,
+        #[arg(long)]
+        max_wall_secs: Option<u64>,
+        #[arg(long)]
+        max_input_tokens: Option<u64>,
+        #[arg(long)]
+        max_output_tokens: Option<u64>,
+        #[arg(long)]
+        priority: Option<i64>,
+        /// Restrict routing to these pool entries (repeatable)
+        #[arg(long = "allowed-entry")]
+        allowed_entries: Vec<String>,
+        /// Exclude these pool entries from routing (repeatable)
+        #[arg(long = "denied-entry")]
+        denied_entries: Vec<String>,
+        #[arg(long)]
+        requires_vision: bool,
+        #[arg(long)]
+        minimum_context_tokens: Option<u64>,
+        #[arg(long)]
+        max_attempts: Option<u64>,
+        #[arg(long)]
+        requested_model: Option<String>,
+        /// Ask for an existing-checkout write grant up front.
+        /// Currently refused with instructions: grants are minted
+        /// by approval decisions (expiring, scoped), never silently
+        /// at create time over http (H1/H2). Approve the first
+        /// write with scope run/task instead.
+        #[arg(long)]
+        grant_existing_checkout_write: bool,
+        /// Idempotency key (generated and printed when omitted)
+        #[arg(long)]
+        idempotency_key: Option<String>,
     },
     List {
         #[arg(long)]
@@ -64,15 +117,43 @@ pub enum RunCommands {
     },
     Cancel {
         run_id: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
     },
     Resume {
         run_id: String,
         #[arg(long)]
         fresh_worktree: bool,
+        /// Required to resume a succeeded_verified /
+        /// failed_verification run
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
     },
     Message {
         run_id: String,
         message: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// List grants applying to a run
+    Grants { run_id: String },
+    /// Clean up a finished run's worktree (branch kept unless
+    /// --delete-branch)
+    Cleanup {
+        run_id: String,
+        #[arg(long)]
+        delete_branch: bool,
+    },
+    /// Export the run's checkpoint session json (M13)
+    ExportSession {
+        run_id: String,
+        /// Write the session json to this file instead of stdout
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        direct: bool,
     },
 }
 
@@ -90,12 +171,19 @@ pub enum ApprovalCommands {
         approve: bool,
         #[arg(long)]
         deny: bool,
-        /// once | run | task
+        /// once | run | task (run/task mint an expiring grant)
         #[arg(long, default_value = "once")]
         scope: String,
+        /// Grant lifetime in hours for scope run|task
+        #[arg(long, default_value_t = 24)]
+        grant_expires_hours: u64,
         #[arg(long)]
         note: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
     },
+    /// Revoke a grant by id
+    Revoke { grant_id: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -117,12 +205,47 @@ fn daemon_url() -> String {
 }
 
 fn daemon_token() -> Option<String> {
+    // Whitespace-only token is unset (M7), same normalization as
+    // the server bind check.
     std::env::var("HARNESS_TOKEN")
         .ok()
+        .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
 }
 
+pub(crate) fn new_idempotency_key(supplied: Option<String>) -> String {
+    supplied
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| format!("cli_{}", uuid::Uuid::new_v4()))
+}
+
+/// Percent-encode one path/query segment (ids and statuses are
+/// normally tame; this keeps a stray slash/space from changing the
+/// request shape).
+fn seg(raw: &str) -> String {
+    let mut out = String::new();
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 async fn daemon_request(method: &str, path: &str, body: Option<Value>) -> anyhow::Result<Value> {
+    daemon_request_keyed(method, path, body, None).await
+}
+
+async fn daemon_request_keyed(
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    idempotency_key: Option<&str>,
+) -> anyhow::Result<Value> {
     let url = format!("{}{}", daemon_url(), path);
     let client = reqwest::Client::new();
     let mut req = match method {
@@ -131,6 +254,9 @@ async fn daemon_request(method: &str, path: &str, body: Option<Value>) -> anyhow
     };
     if let Some(token) = daemon_token() {
         req = req.bearer_auth(token);
+    }
+    if let Some(key) = idempotency_key {
+        req = req.header("idempotency-key", key);
     }
     if let Some(body) = body {
         req = req.json(&body);
@@ -144,7 +270,9 @@ async fn daemon_request(method: &str, path: &str, body: Option<Value>) -> anyhow
     let status = response.status();
     let value: Value = response.json().await.unwrap_or(json!({}));
     if !status.is_success() {
-        anyhow::bail!("daemon returned {}: {}", status, value);
+        let detail = value.to_string();
+        let detail: String = detail.chars().take(1000).collect();
+        anyhow::bail!("daemon returned {}: {}", status, detail);
     }
     Ok(value)
 }
@@ -156,11 +284,172 @@ fn print_json(value: &Value) {
     );
 }
 
+/// Print a mutation response with the idempotency key that was
+/// sent, so the exact command can be replayed safely.
+fn print_keyed(mut value: Value, key: &str) {
+    if let Some(obj) = value.as_object_mut() {
+        obj.entry("idempotency_key".to_string())
+            .or_insert_with(|| json!(key));
+    }
+    print_json(&value);
+}
+
+/// --direct inspection. Refuses to create the state home or the
+/// database: if they do not already exist there is nothing to
+/// inspect, and creating them would make "read-only" a lie (lows).
+/// Opens through the store's read-only api; the existence guard
+/// keeps the error honest when there is no state yet.
 fn direct_store() -> anyhow::Result<kernel::KernelStore> {
-    Ok(kernel::KernelStore::open(
-        &kernel::store::resolve_state_home(),
+    let home = kernel::store::resolve_state_home();
+    let db = home.join("kernel.sqlite3");
+    if !db.is_file() {
+        anyhow::bail!(
+            "--direct: no kernel database at {}; refusing to create state for read-only inspection (start the daemon once, or drop --direct)",
+            db.display()
+        );
+    }
+    // Truly read-only open (lane B): no create, no migrate, no
+    // WAL checkpoint writes from inspection.
+    Ok(kernel::KernelStore::open_read_only(
+        &home,
         kernel::redact::Redactor::new(Vec::new()),
     )?)
+}
+
+pub(crate) fn validate_tier(tier: Option<&str>) -> anyhow::Result<Option<String>> {
+    match tier {
+        None => Ok(None),
+        Some(t) if crate::kernel_api::VALID_TIERS.contains(&t) => Ok(Some(t.to_string())),
+        Some(other) => anyhow::bail!(
+            "unknown tier '{}' (weak|standard|strong); refusing to silently drop the minimum",
+            other
+        ),
+    }
+}
+
+/// Build the create-task body exactly as the cli sends it. Kept as
+/// a pure function so the http-layer test can prove the cli shape
+/// creates a task with verification intact (B5 regression: this
+/// used to send {"command": ...}, which serde silently dropped).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_task_body(
+    repo: &std::path::Path,
+    prompt: &str,
+    title: Option<&str>,
+    verify: &[String],
+    verify_argv: &[String],
+    tier: Option<&str>,
+    provider: Option<&str>,
+    mode: &str,
+    base_ref: Option<&str>,
+    budget: Value,
+    priority: Option<i64>,
+    routing_constraints: Value,
+) -> anyhow::Result<Value> {
+    let workspace_mode = match mode {
+        "worktree" => "worktree",
+        "read-only" | "read_only" => "read_only_shared",
+        "existing" => "existing_checkout",
+        other => anyhow::bail!("unknown mode '{}' (worktree|read-only|existing)", other),
+    };
+    let tier = validate_tier(tier)?;
+    let mut verification: Vec<Value> = verify
+        .iter()
+        .map(|command| {
+            json!({
+                "name": command,
+                "shell": command,
+                "required": true,
+            })
+        })
+        .collect();
+    for raw in verify_argv {
+        let argv: Vec<String> = serde_json::from_str(raw).map_err(|e| {
+            anyhow::anyhow!(
+                "--verify-argv must be a JSON array of strings, e.g. '[\"cargo\",\"test\"]': {e}"
+            )
+        })?;
+        if argv.is_empty() || argv.iter().any(|a| a.trim().is_empty()) {
+            anyhow::bail!("--verify-argv must be a non-empty JSON array of non-empty strings");
+        }
+        verification.push(json!({
+            "name": argv.join(" "),
+            "argv": argv,
+            "required": true,
+        }));
+    }
+    let mut routing = json!({});
+    if let Some(tier) = tier {
+        routing["minimum_tier"] = json!(tier);
+    }
+    if let Some(provider) = provider {
+        routing["pinned_entry"] = json!(provider);
+    }
+    // No source_kind: provenance is derived by the daemon from the
+    // authenticated surface, never asserted by the client (H2).
+    let mut body = json!({
+        "title": title,
+        "prompt": prompt,
+        "repo_path": repo.display().to_string(),
+        "workspace_mode": workspace_mode,
+        "routing": routing,
+        "verification": verification,
+    });
+    if let Some(base_ref) = base_ref {
+        body["base_ref"] = json!(base_ref);
+    }
+    if budget.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+        body["budget"] = budget;
+    }
+    if let Some(priority) = priority {
+        body["priority"] = json!(priority);
+    }
+    if let Some(extra) = routing_constraints.as_object() {
+        for (k, v) in extra {
+            body[k] = v.clone();
+        }
+    }
+    Ok(body)
+}
+
+fn budget_body(
+    max_cost_usd: Option<f64>,
+    max_model_steps: Option<u64>,
+    max_tool_calls: Option<u64>,
+    max_wall_secs: Option<u64>,
+    max_input_tokens: Option<u64>,
+    max_output_tokens: Option<u64>,
+) -> anyhow::Result<Value> {
+    let mut budget = json!({});
+    if let Some(cost) = max_cost_usd {
+        if !cost.is_finite() || cost < 0.0 {
+            anyhow::bail!("--max-cost-usd must be a finite number >= 0");
+        }
+        budget["max_estimated_cost_usd"] = json!(cost);
+    }
+    if let Some(v) = max_model_steps {
+        budget["max_model_steps"] = json!(v);
+    }
+    if let Some(v) = max_tool_calls {
+        budget["max_tool_calls"] = json!(v);
+    }
+    if let Some(v) = max_wall_secs {
+        budget["max_wall_secs"] = json!(v);
+    }
+    if let Some(v) = max_input_tokens {
+        budget["max_input_tokens"] = json!(v);
+    }
+    if let Some(v) = max_output_tokens {
+        budget["max_output_tokens"] = json!(v);
+    }
+    Ok(budget)
+}
+
+/// Statuses at which `events --follow` stops: terminal plus the
+/// two parked-for-human states (lows: follow used to hang forever
+/// on needs_attention/interrupted).
+pub(crate) fn follow_is_done(status: &str) -> bool {
+    kernel::model::run_is_terminal(status) || matches!(status, "needs_attention" | "interrupted")
 }
 
 pub async fn run_task_command(cmd: TaskCommands) -> anyhow::Result<()> {
@@ -170,37 +459,78 @@ pub async fn run_task_command(cmd: TaskCommands) -> anyhow::Result<()> {
             prompt,
             title,
             verify,
+            verify_argv,
             tier,
             provider,
             mode,
+            base_ref,
+            max_cost_usd,
+            max_model_steps,
+            max_tool_calls,
+            max_wall_secs,
+            max_input_tokens,
+            max_output_tokens,
+            priority,
+            allowed_entries,
+            denied_entries,
+            requires_vision,
+            minimum_context_tokens,
+            max_attempts,
+            requested_model,
+            grant_existing_checkout_write,
+            idempotency_key,
         } => {
-            let workspace_mode = match mode.as_str() {
-                "worktree" => "worktree",
-                "read-only" | "read_only" => "read_only_shared",
-                "existing" => "existing_checkout",
-                other => anyhow::bail!("unknown mode '{}' (worktree|read-only|existing)", other),
-            };
-            let verification: Vec<Value> = verify
-                .iter()
-                .map(|command| {
-                    json!({
-                        "name": command,
-                        "command": command,
-                        "required": true,
-                    })
-                })
-                .collect();
-            let body = json!({
-                "title": title,
-                "prompt": prompt,
-                "source_kind": "cli",
-                "repo_path": repo.display().to_string(),
-                "workspace_mode": workspace_mode,
-                "routing": {"minimum_tier": tier, "pinned_entry": provider},
-                "verification": verification,
-            });
-            let value = daemon_request("POST", "/api/tasks", Some(body)).await?;
-            print_json(&value);
+            if grant_existing_checkout_write {
+                anyhow::bail!(
+                    "--grant-existing-checkout-write is not minted at create time: grants come from approval decisions so they are scoped and expiring (H1/H2). Create with --mode existing, then approve the first write with `harness approval decide <id> --approve --scope run` (or task)."
+                );
+            }
+            let budget = budget_body(
+                max_cost_usd,
+                max_model_steps,
+                max_tool_calls,
+                max_wall_secs,
+                max_input_tokens,
+                max_output_tokens,
+            )?;
+            let body = create_task_body(
+                &repo,
+                &prompt,
+                title.as_deref(),
+                &verify,
+                &verify_argv,
+                tier.as_deref(),
+                provider.as_deref(),
+                &mode,
+                base_ref.as_deref(),
+                budget,
+                priority,
+                {
+                    let mut extra = json!({});
+                    if !allowed_entries.is_empty() {
+                        extra["allowed_entries"] = json!(allowed_entries);
+                    }
+                    if !denied_entries.is_empty() {
+                        extra["denied_entries"] = json!(denied_entries);
+                    }
+                    if requires_vision {
+                        extra["requires_vision"] = json!(true);
+                    }
+                    if let Some(v) = minimum_context_tokens {
+                        extra["minimum_context_tokens"] = json!(v);
+                    }
+                    if let Some(v) = max_attempts {
+                        extra["max_attempts"] = json!(v);
+                    }
+                    if let Some(v) = requested_model {
+                        extra["requested_model"] = json!(v);
+                    }
+                    extra
+                },
+            )?;
+            let key = new_idempotency_key(idempotency_key);
+            let value = daemon_request_keyed("POST", "/api/tasks", Some(body), Some(&key)).await?;
+            print_keyed(value, &key);
         }
         TaskCommands::List { status, direct } => {
             if direct {
@@ -209,7 +539,7 @@ pub async fn run_task_command(cmd: TaskCommands) -> anyhow::Result<()> {
                 print_json(&json!({"tasks": tasks}));
             } else {
                 let path = match status {
-                    Some(s) => format!("/api/tasks?status={}", s),
+                    Some(s) => format!("/api/tasks?status={}", seg(&s)),
                     None => "/api/tasks".to_string(),
                 };
                 print_json(&daemon_request("GET", &path, None).await?);
@@ -222,7 +552,9 @@ pub async fn run_task_command(cmd: TaskCommands) -> anyhow::Result<()> {
                 let runs = store.runs_for_task(&task_id)?;
                 print_json(&json!({"task": task, "runs": runs}));
             } else {
-                print_json(&daemon_request("GET", &format!("/api/tasks/{}", task_id), None).await?);
+                print_json(
+                    &daemon_request("GET", &format!("/api/tasks/{}", seg(&task_id)), None).await?,
+                );
             }
         }
     }
@@ -238,7 +570,7 @@ pub async fn run_runs_command(cmd: RunCommands) -> anyhow::Result<()> {
                 print_json(&json!({"runs": runs}));
             } else {
                 let path = match status {
-                    Some(s) => format!("/api/runs?status={}", s),
+                    Some(s) => format!("/api/runs?status={}", seg(&s)),
                     None => "/api/runs".to_string(),
                 };
                 print_json(&daemon_request("GET", &path, None).await?);
@@ -255,7 +587,9 @@ pub async fn run_runs_command(cmd: RunCommands) -> anyhow::Result<()> {
                     "verifications": store.verifications_for_run(&run_id)?,
                 }));
             } else {
-                print_json(&daemon_request("GET", &format!("/api/runs/{}", run_id), None).await?);
+                print_json(
+                    &daemon_request("GET", &format!("/api/runs/{}", seg(&run_id)), None).await?,
+                );
             }
         }
         RunCommands::Events {
@@ -275,7 +609,7 @@ pub async fn run_runs_command(cmd: RunCommands) -> anyhow::Result<()> {
                 } else {
                     let value = daemon_request(
                         "GET",
-                        &format!("/api/runs/{}/events?after_seq={}", run_id, seq),
+                        &format!("/api/runs/{}/events?after_seq={}", seg(&run_id), seq),
                         None,
                     )
                     .await?;
@@ -285,55 +619,167 @@ pub async fn run_runs_command(cmd: RunCommands) -> anyhow::Result<()> {
                         .cloned()
                         .unwrap_or_default()
                 };
-                let mut terminal = false;
+                let mut done = false;
                 for event in &events {
                     seq = event.get("seq").and_then(|s| s.as_i64()).unwrap_or(seq);
                     println!("{}", event);
-                    if matches!(
-                        event.get("kind").and_then(|k| k.as_str()),
-                        Some("run.finished") | Some("run.cancelled")
-                    ) {
-                        terminal = true;
+                    match event.get("kind").and_then(|k| k.as_str()) {
+                        Some("run.finished") | Some("run.cancelled") => done = true,
+                        Some("run.status_changed") => {
+                            if let Some(status) = event
+                                .get("payload")
+                                .and_then(|p| p.get("new_status"))
+                                .and_then(|s| s.as_str())
+                            {
+                                if follow_is_done(status) {
+                                    done = true;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                if !follow || terminal {
+                if !follow || done {
                     break;
+                }
+                // Also check the run row itself: a status reached
+                // without a status_changed event in this batch must
+                // still end the follow.
+                let status: Option<String> = if direct {
+                    direct_store()?.get_run(&run_id)?.map(|r| r.status)
+                } else {
+                    daemon_request("GET", &format!("/api/runs/{}", seg(&run_id)), None)
+                        .await
+                        .ok()
+                        .and_then(|v| {
+                            v.get("run")
+                                .and_then(|r| r.get("status"))
+                                .and_then(|s| s.as_str())
+                                .map(|s| s.to_string())
+                        })
+                };
+                match status {
+                    Some(status) if follow_is_done(&status) => break,
+                    None => break,
+                    _ => {}
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
         }
-        RunCommands::Cancel { run_id } => {
-            print_json(
-                &daemon_request(
-                    "POST",
-                    &format!("/api/runs/{}/cancel", run_id),
-                    Some(json!({})),
-                )
-                .await?,
-            );
+        RunCommands::Cancel {
+            run_id,
+            idempotency_key,
+        } => {
+            let key = new_idempotency_key(idempotency_key);
+            let value = daemon_request_keyed(
+                "POST",
+                &format!("/api/runs/{}/cancel", seg(&run_id)),
+                Some(json!({})),
+                Some(&key),
+            )
+            .await?;
+            print_keyed(value, &key);
         }
         RunCommands::Resume {
             run_id,
             fresh_worktree,
+            force,
+            idempotency_key,
         } => {
+            let key = new_idempotency_key(idempotency_key);
+            let value = daemon_request_keyed(
+                "POST",
+                &format!("/api/runs/{}/resume", seg(&run_id)),
+                Some(json!({"fresh_worktree": fresh_worktree, "force": force})),
+                Some(&key),
+            )
+            .await?;
+            print_keyed(value, &key);
+        }
+        RunCommands::Message {
+            run_id,
+            message,
+            idempotency_key,
+        } => {
+            let key = new_idempotency_key(idempotency_key);
+            let value = daemon_request_keyed(
+                "POST",
+                &format!("/api/runs/{}/message", seg(&run_id)),
+                Some(json!({"message": message})),
+                Some(&key),
+            )
+            .await?;
+            print_keyed(value, &key);
+        }
+        RunCommands::Grants { run_id } => {
+            let run = daemon_request("GET", &format!("/api/runs/{}", seg(&run_id)), None).await?;
+            let task_id = run
+                .get("run")
+                .and_then(|r| r.get("task_id"))
+                .and_then(|t| t.as_str())
+                .ok_or_else(|| anyhow::anyhow!("daemon run response has no task_id"))?
+                .to_string();
             print_json(
                 &daemon_request(
-                    "POST",
-                    &format!("/api/runs/{}/resume", run_id),
-                    Some(json!({"fresh_worktree": fresh_worktree})),
+                    "GET",
+                    &format!(
+                        "/api/grants?task_id={}&run_id={}",
+                        seg(&task_id),
+                        seg(&run_id)
+                    ),
+                    None,
                 )
                 .await?,
             );
         }
-        RunCommands::Message { run_id, message } => {
+        RunCommands::Cleanup {
+            run_id,
+            delete_branch,
+        } => {
             print_json(
                 &daemon_request(
                     "POST",
-                    &format!("/api/runs/{}/message", run_id),
-                    Some(json!({"message": message})),
+                    &format!("/api/runs/{}/cleanup", seg(&run_id)),
+                    Some(json!({"delete_branch": delete_branch})),
                 )
                 .await?,
             );
+        }
+        RunCommands::ExportSession {
+            run_id,
+            out,
+            direct,
+        } => {
+            let session: Value = if direct {
+                let store = direct_store()?;
+                let checkpoint = store
+                    .load_checkpoint(&run_id)?
+                    .ok_or_else(|| anyhow::anyhow!("run {run_id} has no checkpoint session"))?;
+                serde_json::from_str(&checkpoint)
+                    .map_err(|e| anyhow::anyhow!("checkpoint is not valid session json: {e}"))?
+            } else {
+                let value =
+                    daemon_request("GET", &format!("/api/runs/{}/session", seg(&run_id)), None)
+                        .await?;
+                value
+                    .get("session")
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("daemon export response has no session"))?
+            };
+            match out {
+                Some(path) => {
+                    std::fs::write(
+                        &path,
+                        serde_json::to_string_pretty(&session).unwrap_or_default(),
+                    )?;
+                    print_json(&json!({
+                        "ok": true,
+                        "run_id": run_id,
+                        "path": path.display().to_string(),
+                    }));
+                }
+                None => print_json(&session),
+            }
         }
     }
     Ok(())
@@ -348,8 +794,12 @@ pub async fn run_approval_command(cmd: ApprovalCommands) -> anyhow::Result<()> {
                 print_json(&json!({"approvals": approvals}));
             } else {
                 print_json(
-                    &daemon_request("GET", &format!("/api/approvals?status={}", status), None)
-                        .await?,
+                    &daemon_request(
+                        "GET",
+                        &format!("/api/approvals?status={}", seg(&status)),
+                        None,
+                    )
+                    .await?,
                 );
             }
         }
@@ -358,21 +808,45 @@ pub async fn run_approval_command(cmd: ApprovalCommands) -> anyhow::Result<()> {
             approve,
             deny,
             scope,
+            grant_expires_hours,
             note,
+            idempotency_key,
         } => {
             if !approve && !deny {
                 anyhow::bail!("pass --approve or --deny");
             }
+            if !matches!(scope.as_str(), "once" | "run" | "task") {
+                anyhow::bail!("unknown scope '{}' (once|run|task)", scope);
+            }
+            if grant_expires_hours == 0 || grant_expires_hours > 24 * 30 {
+                anyhow::bail!("--grant-expires-hours must be between 1 and {}", 24 * 30);
+            }
+            let grant_expires_at_ms = if approve && scope != "once" {
+                Some(kernel::model::now_ms() + (grant_expires_hours as i64) * 60 * 60 * 1000)
+            } else {
+                None
+            };
+            let key = new_idempotency_key(idempotency_key);
+            let value = daemon_request_keyed(
+                "POST",
+                &format!("/api/approvals/{}/decision", seg(&approval_id)),
+                Some(json!({
+                    "decision": if approve { "approve" } else { "deny" },
+                    "scope": scope,
+                    "note": note,
+                    "grant_expires_at_ms": grant_expires_at_ms,
+                })),
+                Some(&key),
+            )
+            .await?;
+            print_keyed(value, &key);
+        }
+        ApprovalCommands::Revoke { grant_id } => {
             print_json(
                 &daemon_request(
                     "POST",
-                    &format!("/api/approvals/{}/decision", approval_id),
-                    Some(json!({
-                        "decision": if approve { "approve" } else { "deny" },
-                        "scope": scope,
-                        "note": note,
-                        "decided_by": "cli",
-                    })),
+                    &format!("/api/grants/{}/revoke", seg(&grant_id)),
+                    Some(json!({})),
                 )
                 .await?,
             );
@@ -402,17 +876,93 @@ pub async fn run_kernel_command(cmd: KernelCommands) -> anyhow::Result<()> {
                 let store = direct_store()?;
                 print_json(&json!({
                     "dry_run": true,
+                    "direct": true,
                     "health": store.health_counts()?,
                     "expired_lease_runs": store.expired_lease_runs("")?
                         .iter().map(|r| &r.id).collect::<Vec<_>>(),
                     "waiting_approval_runs": store.waiting_approval_runs()?
                         .iter().map(|r| &r.id).collect::<Vec<_>>(),
+                    "note": "dry run: no state changed; recovery runs at kernel open",
                 }));
             } else {
-                let health = daemon_request("GET", "/api/kernel/health", None).await?;
-                print_json(&json!({"dry_run": true, "health": health}));
+                print_json(&daemon_request("GET", "/api/kernel/recover/dry-run", None).await?);
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_sends_shell_and_argv_shapes() {
+        let body = create_task_body(
+            std::path::Path::new("/tmp/repo"),
+            "do it",
+            None,
+            &["cargo test".to_string()],
+            &["[\"cargo\",\"check\"]".to_string()],
+            Some("strong"),
+            None,
+            "worktree",
+            Some("main"),
+            json!({"max_estimated_cost_usd": 2.5}),
+            None,
+            json!({}),
+        )
+        .unwrap();
+        let verification = body["verification"].as_array().unwrap();
+        assert_eq!(verification[0]["name"], "cargo test");
+        assert_eq!(verification[0]["shell"], "cargo test");
+        assert!(
+            verification[0].get("command").is_none(),
+            "B5: no command field"
+        );
+        assert_eq!(verification[1]["argv"], json!(["cargo", "check"]));
+        assert_eq!(body["routing"]["minimum_tier"], "strong");
+        assert_eq!(body["base_ref"], "main");
+        assert!(
+            body.get("source_kind").is_none(),
+            "H2: no client provenance"
+        );
+    }
+
+    #[test]
+    fn invalid_tier_and_argv_rejected() {
+        assert!(validate_tier(Some("Strong")).is_err());
+        assert!(validate_tier(Some("strong")).is_ok());
+        assert!(create_task_body(
+            std::path::Path::new("/tmp/repo"),
+            "x",
+            None,
+            &[],
+            &["not json".to_string()],
+            None,
+            None,
+            "worktree",
+            None,
+            json!({}),
+            None,
+            json!({}),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn follow_terminates_on_parked_states() {
+        assert!(follow_is_done("succeeded_verified"));
+        assert!(follow_is_done("needs_attention"));
+        assert!(follow_is_done("interrupted"));
+        assert!(!follow_is_done("running"));
+        assert!(!follow_is_done("waiting_approval"));
+    }
+
+    #[test]
+    fn idempotency_key_generated_or_kept() {
+        assert_eq!(new_idempotency_key(Some("abc".into())), "abc");
+        assert!(new_idempotency_key(None).starts_with("cli_"));
+        assert!(new_idempotency_key(Some("  ".into())).starts_with("cli_"));
+    }
 }

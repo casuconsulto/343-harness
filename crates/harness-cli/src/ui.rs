@@ -1,19 +1,33 @@
-use colored::*;
-use router::health::RouterState;
-use router::config::RouterConfig;
 use chrono::Utc;
+use colored::*;
+use router::config::RouterConfig;
+use router::health::RouterState;
 
 pub fn print_banner() {
-    println!("{}", "=========================================================".bright_cyan());
-    println!("{}", "  HARNESS: Local Multi-Provider Rust Coding Agent (Windows) ".bold().bright_white());
-    println!("{}", "=========================================================".bright_cyan());
+    println!(
+        "{}",
+        "=========================================================".bright_cyan()
+    );
+    println!(
+        "{}",
+        "  HARNESS: Local Multi-Provider Rust Coding Agent (Windows) "
+            .bold()
+            .bright_white()
+    );
+    println!(
+        "{}",
+        "=========================================================".bright_cyan()
+    );
 }
 
 pub fn print_pool_status(config: &RouterConfig, state: &RouterState, pinned: Option<&str>) {
     let now = Utc::now().timestamp() as u64;
 
     println!("\n{}", "--- Provider Pool Status ---".bold());
-    println!("{:<22} {:<10} {:<8} {:<12} {:<10}", "NAME", "PROTOCOL", "PRIORITY", "COOLDOWN", "STATUS");
+    println!(
+        "{:<22} {:<10} {:<8} {:<12} {:<10}",
+        "NAME", "PROTOCOL", "PRIORITY", "COOLDOWN", "STATUS"
+    );
     println!("{}", "-".repeat(66));
 
     for entry in &config.pool {
@@ -34,36 +48,72 @@ pub fn print_pool_status(config: &RouterConfig, state: &RouterState, pinned: Opt
         };
 
         let status_str = match health {
-            Some(h) if remaining > 0 => format!("Cooldown (fails: {})", h.consecutive_failures).red(),
+            Some(h) if remaining > 0 => {
+                format!("Cooldown (fails: {})", h.consecutive_failures).red()
+            }
             Some(h) if h.consecutive_failures == 0 => "Healthy (200 OK)".green(),
             _ => "Idle".normal(),
         };
 
-        println!("{:<22} {:<10} {:<8} {:<12} {:<10}", name_display, entry.protocol, entry.priority, cooldown_str, status_str);
+        println!(
+            "{:<22} {:<10} {:<8} {:<12} {:<10}",
+            name_display, entry.protocol, entry.priority, cooldown_str, status_str
+        );
     }
 
     if let Some(ref classifier) = config.local_classifier {
-        let status = if classifier.enabled { "Enabled".green() } else { "Disabled".yellow() };
-        println!("\nLocal Ollama Router: {} ({}, model: {})", status, classifier.base_url, classifier.model);
+        let status = if classifier.enabled {
+            "Enabled".green()
+        } else {
+            "Disabled".yellow()
+        };
+        println!(
+            "\nLocal Ollama Router: {} ({}, model: {})",
+            status, classifier.base_url, classifier.model
+        );
     }
     println!();
 }
 
-
 pub fn print_ledger_summary(ledger: &router::ledger::Ledger) {
     let stats = ledger.compute_stats();
 
-    println!("{}", "=========================================================".cyan());
-    println!("{}", "               API USAGE & COST LEDGER                   ".bold().white());
-    println!("{}", "=========================================================".cyan());
+    println!(
+        "{}",
+        "=========================================================".cyan()
+    );
+    println!(
+        "{}",
+        "               API USAGE & COST LEDGER                   "
+            .bold()
+            .white()
+    );
+    println!(
+        "{}",
+        "=========================================================".cyan()
+    );
     println!();
 
     println!("  {:<20} {}", "Total Requests:".bold(), stats.total_calls);
     println!("  {:<20} {}", "Requests Today:".bold(), stats.calls_today);
-    println!("  {:<20} {} (in: {}, out: {})", "Total Tokens:".bold(), stats.total_tokens, stats.total_prompt_tokens, stats.total_completion_tokens);
+    println!(
+        "  {:<20} {} (in: {}, out: {})",
+        "Total Tokens:".bold(),
+        stats.total_tokens,
+        stats.total_prompt_tokens,
+        stats.total_completion_tokens
+    );
     println!("  {:<20} {}", "Tokens Today:".bold(), stats.tokens_today);
-    println!("  {:<20} ${:.5} USD", "Total Cost Est:".bold(), stats.total_estimated_cost_usd);
-    println!("  {:<20} ${:.5} USD", "Cost Today Est:".bold(), stats.cost_today);
+    println!(
+        "  {:<20} ${:.5} USD",
+        "Total Cost Est:".bold(),
+        stats.total_estimated_cost_usd
+    );
+    println!(
+        "  {:<20} ${:.5} USD",
+        "Cost Today Est:".bold(),
+        stats.cost_today
+    );
     println!();
 
     if stats.by_provider.is_empty() {
@@ -72,12 +122,17 @@ pub fn print_ledger_summary(ledger: &router::ledger::Ledger) {
         return;
     }
 
-    println!("{:<24} {:<10} {:<12} {:<14} {:<10} {:<12}", "PROVIDER", "CALLS", "429 RATE-LMT", "TOKENS", "COST", "STATUS");
+    println!(
+        "{:<24} {:<10} {:<12} {:<14} {:<10} {:<12}",
+        "PROVIDER", "CALLS", "429 RATE-LMT", "TOKENS", "COST", "STATUS"
+    );
     println!("{}", "-".repeat(84));
 
     for (name, p) in &stats.by_provider {
         let status_str = if p.rate_limit_429_calls > 0 {
-            format!("{} 429s", p.rate_limit_429_calls).yellow().to_string()
+            format!("{} 429s", p.rate_limit_429_calls)
+                .yellow()
+                .to_string()
         } else {
             "Healthy".green().to_string()
         };

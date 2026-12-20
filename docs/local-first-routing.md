@@ -137,3 +137,18 @@ tier = "strong"
   only the stateless `/v1/chat/completions` default and says so in its
   response (`scope: "stateless_chat"`); agent turns take an optional
   per-turn `provider`, and cli/tui `/provider` is local to that session.
+
+## pricing population + error redaction (slice-1 review M3/M8)
+
+- pinned-model pricing: a caller-pinned or config-pinned model
+  with unknown pricing populates the negotiator model cache
+  once when the request carries a cost cap, so capped requests
+  price the model instead of rejecting every candidate. without
+  a cap there is no pricing-only fetch. cached pricing/context/
+  tool metadata honor the stale TTL (60m): older entries are
+  treated as absent, never frozen forever.
+- provider error text is redacted (known secrets + secret-shaped
+  patterns) and capped at record time in the ledger error
+  column and provider/key health `last_error`, on snapshot
+  replay, in logs, and in 502 bodies. an auth error echoing the
+  presented key does not persist or replay.
