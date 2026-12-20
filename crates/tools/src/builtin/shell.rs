@@ -10,6 +10,80 @@ use tracing::info;
 
 pub struct RunShellTool;
 
+/// Program word safe to log for a shell command: leading
+/// env assignments are skipped (`API_KEY=… cmd` logs `cmd`,
+/// never the assignment — the old first-word log leaked the
+/// value, rereview3 verdict 7), quoted assignment values do
+/// not split into loggable fragments, and the result is
+/// pattern-redacted and bounded. A command that is only
+/// assignments logs a placeholder, not a value.
+fn loggable_program(command: &str) -> String {
+    // Quote-aware token split (single/double quotes and
+    // backslash escapes), enough to keep `KEY="a b" cmd`
+    // from logging the `b"` fragment.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut token = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            in_token = true;
+            if c == q {
+                quote = None;
+            } else if c == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    token.push(next);
+                }
+            } else {
+                token.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                in_token = true;
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(next) = chars.next() {
+                    token.push(next);
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut token));
+                    in_token = false;
+                }
+            }
+            _ => {
+                in_token = true;
+                token.push(c);
+            }
+        }
+    }
+    if in_token {
+        tokens.push(token);
+    }
+    let is_assignment = |tok: &str| {
+        tok.split_once('=')
+            .map(|(key, _)| {
+                !key.is_empty()
+                    && !key.chars().next().unwrap().is_ascii_digit()
+                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+            .unwrap_or(false)
+    };
+    let program = tokens
+        .iter()
+        .find(|tok| !is_assignment(tok))
+        .map(|tok| tok.as_str())
+        .unwrap_or("(env assignment only)");
+    let redacted = router::ledger::redact_secret_patterns(program);
+    redacted.chars().take(64).collect()
+}
+
 /// Resolve a shell selection to (binary, args-before-command).
 /// `auto`: linux bash -lc then sh -lc; windows pwsh, powershell,
 /// then cmd /C (spec §7.9). Explicit shells must exist.
@@ -133,11 +207,12 @@ impl Tool for RunShellTool {
             .and_then(|v| v.as_u64())
             .unwrap_or(60);
         // Never log the command verbatim: args can carry
-        // secrets. Program word + cwd + length only.
-        let program = command_str.split_whitespace().next().unwrap_or("");
+        // secrets. Program word (env assignments skipped) +
+        // redacted cwd + length only (verdict 7).
+        let program = loggable_program(&command_str);
         info!(
-            "Executing shell command in {:?}: {} ({} chars, args not logged)",
-            cwd_path,
+            "Executing shell command in {}: {} ({} chars, args not logged)",
+            router::ledger::redact_secret_patterns(&cwd_path.display().to_string()),
             program,
             command_str.len()
         );
@@ -211,5 +286,35 @@ impl Tool for RunShellTool {
                 timeout_secs
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loggable_program_skips_env_assignments() {
+        let dummy = "dummy-secret-value-123456";
+        // The verdict-7 leak: first word was the assignment.
+        let program = loggable_program(&format!("API_KEY={dummy} cargo test"));
+        assert_eq!(program, "cargo");
+        assert!(!program.contains(dummy));
+        // Multiple assignments, quoted value with a space.
+        assert_eq!(
+            loggable_program(&format!("A=1 API_KEY=\"{dummy} tail\" ls -la")),
+            "ls"
+        );
+        assert_eq!(
+            loggable_program(&format!("API_KEY='{dummy} tail' ls")),
+            "ls"
+        );
+        // Assignment-only command logs no value.
+        let program = loggable_program(&format!("API_KEY={dummy}"));
+        assert!(!program.contains(dummy), "{program}");
+        // Ordinary commands and paths still log their program.
+        assert_eq!(loggable_program("cargo test --workspace"), "cargo");
+        assert_eq!(loggable_program("/usr/bin/git status"), "/usr/bin/git");
+        assert_eq!(loggable_program(""), "(env assignment only)");
     }
 }

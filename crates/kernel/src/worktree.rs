@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tools::path_safety::HardlinkSecretFilter;
 
 pub fn git(cwd: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
@@ -344,7 +345,14 @@ pub struct DiffCapture {
 /// - the patch is one applyable tracked diff against the base
 ///   (`git diff <base>` covers committed + uncommitted tracked
 ///   changes in a single patch), with secret-like tracked paths
-///   excluded by pathspec and listed as excluded.
+///   excluded by pathspec and listed as excluded. Secret-like
+///   includes hardlink aliases of secret files (`notes.txt`
+///   sharing `.env`'s inode), tracked and untracked alike
+///   (rereview3 verdict 5): name checks alone persisted the
+///   secret bytes into the diff artifact. Residual: an alias
+///   committed and then deleted from the worktree has no
+///   on-disk inode left to compare, so its committed content
+///   is name-checked only.
 /// - untracked symlinks are recorded by target only; their
 ///   contents are never read through the link.
 /// - untracked regular files are appended as labeled sections
@@ -427,12 +435,18 @@ pub fn capture_diff(workspace: &Path, base_commit: Option<&str>, cap_bytes: usiz
 
     // Secret-like tracked paths are excluded from the patch and
     // named in the summary instead of leaking (incl. --binary).
+    // A hardlink alias of a secret file is secret-like here
+    // too: `notes.txt` sharing `.env`'s inode has an innocent
+    // name and secret bytes (verdict 5). One lazy filter for
+    // the whole capture; the identity scan runs only if a
+    // multi-link file is actually met.
+    let mut hardlinks = HardlinkSecretFilter::new(workspace, workspace);
     let mut all_tracked: BTreeSet<String> = BTreeSet::new();
     all_tracked.extend(committed_files.iter().cloned());
     all_tracked.extend(uncommitted_files.iter().cloned());
     let excluded_secret: Vec<String> = all_tracked
         .iter()
-        .filter(|p| is_secret_like_path(p))
+        .filter(|p| is_secret_like_path(p) || hardlinks.is_alias(&workspace.join(p)))
         .cloned()
         .collect();
 
@@ -483,7 +497,10 @@ pub fn capture_diff(workspace: &Path, base_commit: Option<&str>, cap_bytes: usiz
             continue;
         }
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let secret = is_secret_like_path(rel);
+        // Name or hardlink alias of a secret file (verdict 5):
+        // either way the content never enters the artifact and
+        // the summary says secret_like.
+        let secret = is_secret_like_path(rel) || hardlinks.is_alias(&path);
         // Read before claiming inclusion (H13): binary content
         // is never appended, so `content_included` must be
         // false for it — the old code claimed true and then
@@ -758,6 +775,83 @@ mod tests {
             .iter()
             .any(|p| p == "committed file.txt"));
     }
+    #[cfg(unix)]
+    #[test]
+    fn diff_untracked_hardlink_to_secret_excluded() {
+        // Rereview3 verdict 5: untracked `notes.txt` hardlinked
+        // to `.env` persisted secret bytes in the patch
+        // artifact with content_included:true.
+        let repo = make_repo("diff-hardlink-untracked");
+        let base = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(repo.join(".env"), "dummy-hardlink-content-12345\n").unwrap();
+        std::fs::hard_link(repo.join(".env"), repo.join("notes.txt")).unwrap();
+        // Benign multi-link control: two innocent names, both
+        // included (multi-link alone is not secret-like).
+        std::fs::write(repo.join("a.txt"), "plain a\n").unwrap();
+        std::fs::hard_link(repo.join("a.txt"), repo.join("b.txt")).unwrap();
+
+        let capture = capture_diff(&repo, Some(&base), 1024 * 1024);
+        let patch = String::from_utf8_lossy(&capture.patch).to_string();
+        assert!(
+            !patch.contains("dummy-hardlink-content-12345"),
+            "hardlink alias content must not enter the artifact:\n{patch}"
+        );
+        let untracked = capture.summary["untracked"].as_array().unwrap();
+        let notes = untracked.iter().find(|u| u["path"] == "notes.txt").unwrap();
+        assert_eq!(notes["secret_like"], true, "{notes}");
+        assert_eq!(notes["content_included"], false, "{notes}");
+        for name in ["a.txt", "b.txt"] {
+            let entry = untracked.iter().find(|u| u["path"] == name).unwrap();
+            assert_eq!(entry["secret_like"], false, "{entry}");
+            assert_eq!(entry["content_included"], true, "{entry}");
+        }
+        assert!(
+            patch.contains("plain a"),
+            "benign content included:\n{patch}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_tracked_hardlink_to_secret_excluded() {
+        // Verdict 5, tracked shape: the alias is committed, so
+        // the base patch would carry the secret bytes under
+        // the innocent name unless the pathspec excludes it.
+        let repo = make_repo("diff-hardlink-tracked");
+        let base = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(repo.join(".env"), "dummy-tracked-hardlink-67890\n").unwrap();
+        std::fs::hard_link(repo.join(".env"), repo.join("notes.txt")).unwrap();
+        std::fs::write(repo.join("feature.txt"), "feature work\n").unwrap();
+        git_ok(&repo, &["add", "notes.txt", "feature.txt"]);
+        git_ok(&repo, &["commit", "-qm", "agent work"]);
+        // Uncommitted change through the alias as well.
+        std::fs::write(
+            repo.join("notes.txt"),
+            "dummy-tracked-hardlink-67890\nmore\n",
+        )
+        .unwrap();
+
+        let capture = capture_diff(&repo, Some(&base), 1024 * 1024);
+        let patch = String::from_utf8_lossy(&capture.patch).to_string();
+        assert!(
+            !patch.contains("dummy-tracked-hardlink-67890"),
+            "tracked alias content must not enter the artifact:\n{patch}"
+        );
+        assert!(
+            patch.contains("+feature work"),
+            "ordinary tracked change still in patch:\n{patch}"
+        );
+        assert!(
+            capture.summary["excluded_secret_like_paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == "notes.txt"),
+            "alias named as excluded: {}",
+            capture.summary
+        );
+    }
+
     #[test]
     fn diff_git_failure_is_recorded_in_error_field() {
         let repo = make_repo("diff-bogus-base");

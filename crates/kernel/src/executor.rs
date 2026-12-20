@@ -176,7 +176,11 @@ pub(crate) async fn scheduler_loop(inner: Arc<KernelInner>) {
                         crate::store::Admission::Cancelled | crate::store::Admission::Terminal(_),
                     ) => {}
                     Err(e) => {
-                        tracing::warn!("kernel adoption admission failed for {}: {e}", run.id)
+                        tracing::warn!(
+                            "kernel adoption admission failed for {}: {}",
+                            run.id,
+                            inner.store.redactor().redact(&e.to_string())
+                        )
                     }
                 }
             }
@@ -200,7 +204,10 @@ pub(crate) async fn scheduler_loop(inner: Arc<KernelInner>) {
                 Ok(Some(run)) => spawn_executor(&inner, run),
                 Ok(None) => break,
                 Err(e) => {
-                    tracing::warn!("kernel claim failed: {e}");
+                    tracing::warn!(
+                        "kernel claim failed: {}",
+                        inner.store.redactor().redact(&e.to_string())
+                    );
                     break;
                 }
             }
@@ -294,7 +301,10 @@ fn spawn_executor(inner: &Arc<KernelInner>, run: RunRow) {
             Err(panic) => Some(panic),
         };
         if let Some(detail) = failure {
-            tracing::warn!("run {run_id} {detail}");
+            tracing::warn!(
+                "run {run_id} {}",
+                inner_clone.store.redactor().redact(&detail)
+            );
             // Kill non-keep-alive, non-required processes before
             // needs_attention so nothing writes after it;
             // required processes survive for settle/resume.
@@ -1326,7 +1336,11 @@ fn checkpoint_ctx(ctx: &mut RunContext) -> Result<()> {
 /// the context and surfaced by the loop as needs_attention.
 fn checkpoint_ctx_best_effort(ctx: &mut RunContext) {
     if let Err(e) = checkpoint_ctx(ctx) {
-        tracing::warn!("run {} checkpoint failed: {e:#}", ctx.run.id);
+        tracing::warn!(
+            "run {} checkpoint failed: {}",
+            ctx.run.id,
+            ctx.inner.store.redactor().redact(&format!("{e:#}"))
+        );
     }
 }
 
@@ -1552,7 +1566,11 @@ async fn wait_for_admission(
                 return AdmissionWait::Cancelled;
             }
             Err(e) => {
-                tracing::warn!("admission check failed for run {}: {e}", run.id);
+                tracing::warn!(
+                    "admission check failed for run {}: {}",
+                    run.id,
+                    inner.store.redactor().redact(&e.to_string())
+                );
             }
         }
         tokio::select! {

@@ -1847,7 +1847,10 @@ pub async fn handle_process_input(
             &state,
             StatusCode::CONFLICT,
             "process_input_failed",
-            cap_text(&format!("{e:#}"), MAX_ERROR_CHARS),
+            // No pre-cap: api_error redacts before capping, and
+            // truncating first could split a secret pattern so
+            // the redactor misses the partial value (verdict 7).
+            format!("{e:#}"),
             json!({}),
         ),
     }
@@ -1877,7 +1880,10 @@ pub async fn handle_process_kill(
             &state,
             StatusCode::CONFLICT,
             "process_kill_failed",
-            cap_text(&format!("{e:#}"), MAX_ERROR_CHARS),
+            // No pre-cap: api_error redacts before capping, and
+            // truncating first could split a secret pattern so
+            // the redactor misses the partial value (verdict 7).
+            format!("{e:#}"),
             json!({}),
         ),
     }

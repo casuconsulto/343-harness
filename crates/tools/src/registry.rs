@@ -207,27 +207,25 @@ impl ToolRegistry {
             {
                 Ok(client) => Arc::new(client),
                 Err(e) => {
+                    let error = redacted_error_text(&e);
                     warn!(
                         "Could not start trusted MCP server '{}': {}",
-                        descriptor.name, e
+                        descriptor.name, error
                     );
-                    report
-                        .failed_servers
-                        .push((descriptor.name.clone(), e.to_string()));
+                    report.failed_servers.push((descriptor.name.clone(), error));
                     return;
                 }
             };
         let tools = match client.list_tools().await {
             Ok(tools) => tools,
             Err(e) => {
+                let error = redacted_error_text(&e);
                 warn!(
                     "Failed to list tools for MCP server '{}': {}",
-                    descriptor.name, e
+                    descriptor.name, error
                 );
                 client.shutdown().await;
-                report
-                    .failed_servers
-                    .push((descriptor.name.clone(), e.to_string()));
+                report.failed_servers.push((descriptor.name.clone(), error));
                 return;
             }
         };
@@ -249,7 +247,11 @@ impl ToolRegistry {
             ) {
                 Ok(()) => info!("Registered MCP tool: {}", prefixed_name),
                 Err(reason) => {
-                    warn!("Rejected MCP tool '{}': {}", prefixed_name, reason);
+                    warn!(
+                        "Rejected MCP tool '{}': {}",
+                        router::ledger::redact_secret_patterns(&prefixed_name),
+                        router::ledger::redact_secret_patterns(&reason)
+                    );
                     report.rejected_tools.push(prefixed_name);
                 }
             }
@@ -404,6 +406,15 @@ impl ToolRegistry {
 
         tool.execute(args, workspace_root).await
     }
+}
+
+/// Spawn/list error text for logs and the load report:
+/// pattern-redacted and bounded, since a server's JSON-RPC
+/// error or stderr tail can carry secret-shaped text into
+/// both (rereview3 verdict 7 log/error parity).
+fn redacted_error_text(error: &anyhow::Error) -> String {
+    let redacted = router::ledger::redact_secret_patterns(&format!("{error:#}"));
+    redacted.chars().take(500).collect()
 }
 
 /// Bounded, redacted one-line summary of an MCP command for
@@ -570,6 +581,17 @@ mod tests {
             mcp_spawn_cwd_from_candidates(&inner, &[inner.clone(), base.clone()]),
             Some(base)
         );
+    }
+
+    #[test]
+    fn spawn_error_text_redacts_and_bounds() {
+        let dummy = "dummy-secret-value-123456";
+        let error = anyhow::anyhow!("MCP error: auth failed api_key={dummy}");
+        let text = redacted_error_text(&error);
+        assert!(!text.contains(dummy), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+        let long = anyhow::anyhow!("{}", "x".repeat(5000));
+        assert!(redacted_error_text(&long).chars().count() <= 500);
     }
 
     #[test]

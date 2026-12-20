@@ -232,7 +232,12 @@ struct LiveProcess {
     /// finalization: drain tasks suppress `process.output`
     /// events from here on, so a pipe-holding grandchild
     /// cannot append events after the row is `exited` (H15).
-    finalized: Arc<AtomicBool>,
+    /// A mutex, not an atomic (rereview3 verdict 8): the
+    /// drain's check+append and the monitor's finalize-set
+    /// must be atomic against each other, or a drain blocked
+    /// on the store conn mutex appends `process.output`
+    /// after the monitor commits `process.exited`.
+    finalized: Arc<Mutex<bool>>,
     keep_alive_after_run: bool,
 }
 
@@ -394,7 +399,7 @@ impl ProcessManager {
             exit: Arc::new(Mutex::new(None)),
             done: Arc::new(Notify::new()),
             killed: Arc::new(AtomicBool::new(false)),
-            finalized: Arc::new(AtomicBool::new(false)),
+            finalized: Arc::new(Mutex::new(false)),
             keep_alive_after_run: spec.keep_alive_after_run,
         });
         self.live
@@ -443,7 +448,11 @@ impl ProcessManager {
                     Some("process.exited"),
                     json!({"process_id": row.id, "error": format!("spawn failed: {e}")}),
                 );
-                return Err(anyhow!("spawn {} failed: {}", bin, e));
+                return Err(anyhow!(
+                    "spawn {} failed: {}",
+                    self.store.redactor().redact(&bin),
+                    e
+                ));
             }
         };
         let pid = child.id().unwrap_or(0);
@@ -620,8 +629,11 @@ impl ProcessManager {
         }
         // Finalization point: output events stop here (H15),
         // before artifacts/row update, so nothing appends
-        // after the exited transition.
-        live.finalized.store(true, Ordering::SeqCst);
+        // after the exited transition. Taking the mutex here
+        // waits out any drain append already in flight, so
+        // that append lands before the exited event below;
+        // later drains see the flag and skip (verdict 8).
+        mark_finalized(&live.finalized);
         let killed = live.killed.load(Ordering::SeqCst);
         let (stdout_bytes, stdout_total, stdout_truncated, stdout_omitted) = {
             let buf = live.stdout_buf.lock().unwrap_or_else(|e| e.into_inner());
@@ -715,7 +727,10 @@ impl ProcessManager {
             // Exited truth must not be silently lost (M18): retry
             // once, then leave the row for recovery to mark unknown
             // rather than claiming a finalize that did not land.
-            tracing::warn!("process {process_id} finalize update failed: {e}; retrying");
+            tracing::warn!(
+                "process {process_id} finalize update failed: {}; retrying",
+                self.store.redactor().redact(&e.to_string())
+            );
             let _ = self.store.update_process(
                 &process_id,
                 &task_id,
@@ -1251,7 +1266,7 @@ impl ProcessManager {
             }
             let pid = process.pid.load(Ordering::SeqCst);
             if pid == 0 || !process_alive(pid) {
-                process.finalized.store(true, Ordering::SeqCst);
+                mark_finalized(&process.finalized);
                 *process.exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
                 process.done.notify_waiters();
                 self.evict(&id);
@@ -1283,6 +1298,28 @@ fn tail(bytes: &[u8], cap: usize) -> String {
     String::from_utf8_lossy(&bytes[start..]).to_string()
 }
 
+/// Mark a process finalized under the same mutex drains hold
+/// across check+append (verdict 8). Never call store code
+/// while holding it: the lock order is finalized -> store
+/// conn, and the monitor only sets the flag here.
+fn mark_finalized(finalized: &Mutex<bool>) {
+    *finalized.lock().unwrap_or_else(|e| e.into_inner()) = true;
+}
+
+/// Run `append` iff not finalized, atomically against
+/// `mark_finalized`: the flag check and the append happen
+/// under one lock hold, so an append either completes before
+/// finalization begins (its event precedes `process.exited`)
+/// or never runs. Returns whether `append` ran.
+fn append_if_not_finalized(finalized: &Mutex<bool>, append: impl FnOnce()) -> bool {
+    let guard = finalized.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard {
+        return false;
+    }
+    append();
+    true
+}
+
 /// `process.output` events are rate-capped/coalesced (M17): at
 /// most one per stream per second, and only after 64KiB of new
 /// output; the finalize event always carries true totals.
@@ -1294,7 +1331,7 @@ async fn drain_stream<R: tokio::io::AsyncRead + Unpin>(
     run_id: &str,
     process_id: &str,
     stream: &str,
-    finalized: &AtomicBool,
+    finalized: &Mutex<bool>,
 ) {
     let mut chunk = [0u8; 8192];
     let mut since_event: usize = 0;
@@ -1311,30 +1348,36 @@ async fn drain_stream<R: tokio::io::AsyncRead + Unpin>(
                     guard.total()
                 };
                 since_event += n;
-                // H15: no output events after finalization
-                // begins; the finalize event carries totals and
-                // late pipe-holder bytes are not evented past
-                // the exited row / diff capture.
-                if since_event >= 65_536
-                    && last_event.elapsed() >= Duration::from_secs(1)
-                    && !finalized.load(Ordering::SeqCst)
-                {
-                    since_event = 0;
-                    last_event = Instant::now();
+                // H15/verdict 8: no output events after
+                // finalization begins; the finalize event
+                // carries totals and late pipe-holder bytes
+                // are not evented past the exited row / diff
+                // capture. Check+append is atomic against the
+                // monitor's finalize-set under one mutex, so
+                // blocking on the store conn lock inside the
+                // append cannot land this event after
+                // `process.exited`.
+                if since_event >= 65_536 && last_event.elapsed() >= Duration::from_secs(1) {
                     let truncated = buf.lock().unwrap_or_else(|e| e.into_inner()).truncated();
-                    let _ = store.append_event(
-                        Some(task_id),
-                        Some(run_id),
-                        "process.output",
-                        "process",
-                        json!({
-                            "process_id": process_id,
-                            "stream": stream,
-                            "bytes_total": total,
-                            "truncated": truncated,
-                            "at_ms": now_ms(),
-                        }),
-                    );
+                    let appended = append_if_not_finalized(finalized, || {
+                        let _ = store.append_event(
+                            Some(task_id),
+                            Some(run_id),
+                            "process.output",
+                            "process",
+                            json!({
+                                "process_id": process_id,
+                                "stream": stream,
+                                "bytes_total": total,
+                                "truncated": truncated,
+                                "at_ms": now_ms(),
+                            }),
+                        );
+                    });
+                    if appended {
+                        since_event = 0;
+                        last_event = Instant::now();
+                    }
                 }
             }
             Err(_) => break,
@@ -1466,7 +1509,7 @@ mod tests {
             exit: Arc::new(Mutex::new(None)),
             done: Arc::new(Notify::new()),
             killed: Arc::new(AtomicBool::new(true)),
-            finalized: Arc::new(AtomicBool::new(false)),
+            finalized: Arc::new(Mutex::new(false)),
             keep_alive_after_run: false,
         });
         manager
@@ -1501,7 +1544,7 @@ mod tests {
         let data = vec![b'x'; 70_000];
         // Finalized: late pipe-holder bytes append no event.
         let buf = Arc::new(Mutex::new(OutputBuffer::new(1024)));
-        let finalized = AtomicBool::new(true);
+        let finalized = Mutex::new(true);
         let mut reader: &[u8] = &data;
         drain_stream(
             &mut reader,
@@ -1522,7 +1565,7 @@ mod tests {
         );
         // Not finalized: the coalesced event does fire.
         let buf = Arc::new(Mutex::new(OutputBuffer::new(1024)));
-        let finalized = AtomicBool::new(false);
+        let finalized = Mutex::new(false);
         let mut reader: &[u8] = &data;
         drain_stream(
             &mut reader,
@@ -1537,5 +1580,56 @@ mod tests {
         .await;
         let events = store.events_after(0, Some(&created.run.id), 100).unwrap();
         assert!(events.iter().any(|e| e.kind == "process.output"));
+    }
+
+    #[test]
+    fn drain_append_and_finalize_set_are_atomic() {
+        // Rereview3 verdict 8 deterministic interleaving: a
+        // drain whose append is in flight (blocked, as on the
+        // store conn mutex) must finish that append before
+        // the monitor's finalize-set can land, and any append
+        // attempted after finalization must not run at all.
+        // With the old AtomicBool check-then-append, the
+        // finalize-set below completed immediately and the
+        // in-flight append landed after `process.exited`.
+        use std::sync::mpsc;
+        let finalized = Arc::new(Mutex::new(false));
+        let (append_started_tx, append_started_rx) = mpsc::channel::<()>();
+        let (release_append_tx, release_append_rx) = mpsc::channel::<()>();
+        let drain_finalized = finalized.clone();
+        let drain = std::thread::spawn(move || {
+            append_if_not_finalized(&drain_finalized, || {
+                append_started_tx.send(()).unwrap();
+                release_append_rx.recv().unwrap();
+            })
+        });
+        append_started_rx.recv().unwrap();
+
+        let (finalized_tx, finalized_rx) = mpsc::channel::<()>();
+        let monitor_finalized = finalized.clone();
+        let monitor = std::thread::spawn(move || {
+            mark_finalized(&monitor_finalized);
+            finalized_tx.send(()).unwrap();
+        });
+        // Finalize cannot interleave between check and append.
+        assert!(
+            finalized_rx
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "finalize-set landed while a drain append was in flight"
+        );
+        release_append_tx.send(()).unwrap();
+        assert!(drain.join().unwrap(), "in-flight append ran");
+        finalized_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("finalize-set lands after the append completes");
+        monitor.join().unwrap();
+
+        // After finalization, appends are suppressed entirely.
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        assert!(!append_if_not_finalized(&finalized, || {
+            ran.store(true, Ordering::SeqCst);
+        }));
+        assert!(!ran.load(Ordering::SeqCst));
     }
 }

@@ -48,6 +48,14 @@ fn sanitize_mcp_text(text: &str) -> String {
     redacted.chars().take(MAX_MCP_STDERR_LINE_CHARS).collect()
 }
 
+/// Error text for a JSON-RPC `error` value: server-controlled,
+/// so pattern-redacted and bounded like stderr before it can
+/// reach a tool result, log, or persisted error (rereview3
+/// verdict 7 log/error parity).
+fn mcp_error_message(err: &Value) -> String {
+    format!("MCP error: {}", sanitize_mcp_text(&err.to_string()))
+}
+
 fn record_stderr_line(tail: &Arc<std::sync::Mutex<VecDeque<String>>>, raw: &[u8]) {
     let line = sanitize_mcp_text(&String::from_utf8_lossy(raw));
     if line.is_empty() {
@@ -447,7 +455,7 @@ impl McpProcessClient {
                     continue;
                 }
                 if let Some(err) = resp.get("error") {
-                    return Err(anyhow::anyhow!("MCP error: {}", err));
+                    return Err(anyhow::anyhow!("{}", mcp_error_message(err)));
                 }
                 return Ok(resp.get("result").cloned().unwrap_or(Value::Null));
             }
@@ -615,6 +623,18 @@ mod tests {
             guard.back().unwrap(),
             &format!("line {}", MAX_MCP_STDERR_LINES + 24)
         );
+    }
+
+    #[test]
+    fn json_rpc_error_is_redacted_and_bounded() {
+        let dummy = "dummy-secret-value-123456";
+        let err = json!({"code": -32000, "message": format!("auth failed api_key={dummy}")});
+        let message = mcp_error_message(&err);
+        assert!(!message.contains(dummy), "{message}");
+        assert!(message.contains("[redacted]"), "{message}");
+        assert!(message.contains("-32000"), "{message}");
+        let long = json!({"message": "x".repeat(5000)});
+        assert!(mcp_error_message(&long).chars().count() < 600);
     }
 
     #[cfg(unix)]
