@@ -139,12 +139,39 @@ impl RoutingConstraints {
     }
 }
 
+/// What kind of turn an inference belongs to, for ledger attribution.
+/// Passed explicitly by the caller (engine = agent step, stateless
+/// chat = http chat) instead of inferred from the client name, which
+/// misfiled web/tui agent turns as http_chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InferenceTurnKind {
+    AgentStep,
+    HttpChat,
+}
+
+impl Default for InferenceTurnKind {
+    fn default() -> Self {
+        InferenceTurnKind::HttpChat
+    }
+}
+
+impl InferenceTurnKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            InferenceTurnKind::AgentStep => "agent_step",
+            InferenceTurnKind::HttpChat => "http_chat",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct InferenceRequest {
     pub request_id: String,
     pub task_id: Option<String>,
     pub run_id: Option<String>,
     pub client: String,
+    pub turn_kind: InferenceTurnKind,
     pub user_name: String,
     pub system_prompt: String,
     pub messages: Vec<CanonicalMessage>,
@@ -165,6 +192,7 @@ impl InferenceRequest {
             task_id: None,
             run_id: None,
             client: client.into(),
+            turn_kind: InferenceTurnKind::default(),
             user_name: "local".to_string(),
             system_prompt: system_prompt.into(),
             messages,
@@ -210,6 +238,29 @@ pub enum AttemptOutcome {
     ModelNegotiationFailed,
 }
 
+impl AttemptOutcome {
+    /// Provider-event kind vocabulary, matching the pre-slice-0 router
+    /// (`selected`, `quota_429`, `timeout_5xx`, ...) so session
+    /// provider_events consumers keep working. Provider errors carry
+    /// the classifier's exact kind on the attempt; this is the
+    /// fallback mapping for outcomes the classifier never sees.
+    pub fn event_kind(&self) -> &'static str {
+        match self {
+            AttemptOutcome::Selected | AttemptOutcome::Succeeded => "selected",
+            AttemptOutcome::RateLimited => "quota_429",
+            AttemptOutcome::QuotaExhausted => "quota_exhausted",
+            AttemptOutcome::ProviderUnavailable => "timeout_5xx",
+            AttemptOutcome::Timeout => "timeout_5xx",
+            AttemptOutcome::Cancelled => "cancelled",
+            AttemptOutcome::ClientError => "client_error_400",
+            AttemptOutcome::CapabilityMismatch => "capability_mismatch",
+            AttemptOutcome::CostRejected => "cost_rejected",
+            AttemptOutcome::ConcurrencyBusy => "concurrency_busy",
+            AttemptOutcome::ModelNegotiationFailed => "model_negotiation_failed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InferenceAttempt {
     pub attempt_index: usize,
@@ -219,6 +270,9 @@ pub struct InferenceAttempt {
     pub started_at_ms: i64,
     pub finished_at_ms: Option<i64>,
     pub outcome: AttemptOutcome,
+    /// Old provider-event kind vocabulary (see AttemptOutcome::event_kind).
+    #[serde(default)]
+    pub event_kind: String,
     pub detail: String,
     pub prompt_tokens: Option<usize>,
     pub completion_tokens: Option<usize>,
@@ -243,6 +297,7 @@ impl InferenceAttempt {
             key_alias,
             started_at_ms: Utc::now().timestamp_millis(),
             finished_at_ms: Some(Utc::now().timestamp_millis()),
+            event_kind: outcome.event_kind().to_string(),
             outcome,
             detail: detail.into(),
             prompt_tokens: None,
@@ -1195,6 +1250,7 @@ impl RouterService {
         }
 
         let mut request = InferenceRequest::new(client_name, system_prompt, messages);
+        request.turn_kind = InferenceTurnKind::HttpChat;
         request.tools = tools;
         request.user_name = user_name.to_string();
         request.constraints = constraints;
@@ -1302,18 +1358,24 @@ fn resolved_from_negotiated(
 
 impl RouterService {
     fn local_first_for(&self, request: &InferenceRequest) -> bool {
-        request
-            .constraints
-            .local_first
-            .or_else(|| {
-                self.inner
-                    .config
-                    .routing
-                    .caller_local_first
-                    .get(&request.client)
-                    .copied()
-            })
-            .unwrap_or(self.inner.config.routing.ollama_first)
+        if let Some(local_first) = request.constraints.local_first {
+            return local_first;
+        }
+        let caller_map = &self.inner.config.routing.caller_local_first;
+        if let Some(local_first) = caller_map.get(&request.client) {
+            return *local_first;
+        }
+        // Agent turns from cli/web/tui are the same caller class: a
+        // `caller_local_first = { cli = ... }` entry covers all three
+        // unless a surface has its own explicit entry (checked above).
+        if request.turn_kind == InferenceTurnKind::AgentStep
+            && matches!(request.client.as_str(), "cli" | "web" | "tui")
+        {
+            if let Some(local_first) = caller_map.get("cli") {
+                return *local_first;
+            }
+        }
+        self.inner.config.routing.ollama_first
     }
 
     async fn resolve_candidate_model(
@@ -2115,6 +2177,10 @@ enum CallOutcome {
     EntryTimeout,
     Cancelled,
     Deadline,
+    /// Cancel/deadline was already set before the provider future was
+    /// built: nothing was sent, so no unknown-consumption charge.
+    CancelledBeforeSend,
+    DeadlineBeforeSend,
 }
 
 impl RouterService {
@@ -2153,6 +2219,9 @@ impl RouterService {
         let mut attempts: Vec<InferenceAttempt> = Vec::new();
         let mut skip_reasons: Vec<String> = Vec::new();
         let mut seen_pre_attempts: HashSet<String> = HashSet::new();
+        // Busy/quota capacity attempts repeat every 250ms poll round;
+        // record each distinct one once instead of hundreds of copies.
+        let mut seen_capacity_attempts: HashSet<String> = HashSet::new();
         let mut tried_keys: HashSet<(String, String)> = HashSet::new();
         let mut failed_entries: HashSet<String> = HashSet::new();
         let mut provider_attempts = 0usize;
@@ -2315,6 +2384,31 @@ impl RouterService {
                 let mut entry_failed = false;
                 let mut image_rejected = false;
                 for (key_alias, api_key) in &keys {
+                    // Pre-dispatch gate: a cancel/deadline that landed
+                    // between attempts must not dispatch another
+                    // provider call or charge unknown consumption for
+                    // a definite pre-send stop.
+                    if request.cancel.is_cancelled() {
+                        drop(admission);
+                        return Err(RoutingError::cancelled(
+                            &request.request_id,
+                            attempts,
+                            skip_reasons,
+                        ));
+                    }
+                    if request
+                        .deadline
+                        .map(|deadline| Instant::now() >= deadline)
+                        .unwrap_or(false)
+                    {
+                        drop(admission);
+                        return Err(RoutingError::timed_out(
+                            &request.request_id,
+                            "inference deadline exceeded before provider call",
+                            attempts,
+                            skip_reasons,
+                        ));
+                    }
                     if provider_attempts >= max_attempts {
                         break;
                     }
@@ -2339,14 +2433,20 @@ impl RouterService {
                             {
                                 skip_reasons.push(format!("{}: {}", candidate.entry.name, detail));
                             }
-                            attempts.push(InferenceAttempt::new(
-                                0,
-                                &candidate.entry.name,
-                                Some(candidate.resolved.id.clone()),
-                                Some(key_alias.clone()),
-                                AttemptOutcome::ConcurrencyBusy,
-                                detail,
-                            ));
+                            let dedupe_key = format!(
+                                "{}|{}|{}|concurrency_busy|{}",
+                                candidate.entry.name, candidate.resolved.id, key_alias, detail
+                            );
+                            if seen_capacity_attempts.insert(dedupe_key) {
+                                attempts.push(InferenceAttempt::new(
+                                    0,
+                                    &candidate.entry.name,
+                                    Some(candidate.resolved.id.clone()),
+                                    Some(key_alias.clone()),
+                                    AttemptOutcome::ConcurrencyBusy,
+                                    detail,
+                                ));
+                            }
                             continue;
                         }
                     };
@@ -2363,14 +2463,24 @@ impl RouterService {
                             {
                                 skip_reasons.push(format!("{}: {}", candidate.entry.name, detail));
                             }
-                            attempts.push(InferenceAttempt::new(
-                                0,
-                                &candidate.entry.name,
-                                Some(candidate.resolved.id.clone()),
-                                Some(key_alias.clone()),
+                            let dedupe_key = format!(
+                                "{}|{}|{}|{:?}|{}",
+                                candidate.entry.name,
+                                candidate.resolved.id,
+                                key_alias,
                                 outcome,
-                                detail,
-                            ));
+                                detail
+                            );
+                            if seen_capacity_attempts.insert(dedupe_key) {
+                                attempts.push(InferenceAttempt::new(
+                                    0,
+                                    &candidate.entry.name,
+                                    Some(candidate.resolved.id.clone()),
+                                    Some(key_alias.clone()),
+                                    outcome,
+                                    detail,
+                                ));
+                            }
                             continue;
                         }
                     };
@@ -2395,14 +2505,17 @@ impl RouterService {
                     attempt.stale_model_metadata = candidate.resolved.stale_metadata;
                     attempt.estimated_cost_usd = candidate.estimated_cost_usd;
 
+                    let call_started = Instant::now();
                     let outcome = self
                         .execute_provider_call(&request, candidate, api_key.as_deref())
                         .await;
+                    let call_duration_ms = call_started.elapsed().as_millis() as i64;
                     attempt.finished_at_ms = Some(Utc::now().timestamp_millis());
 
                     match outcome {
                         CallOutcome::Success(response) => {
                             attempt.outcome = AttemptOutcome::Succeeded;
+                            attempt.event_kind = AttemptOutcome::Succeeded.event_kind().to_string();
                             attempt.detail = format!(
                                 "success (key: {}, served: {})",
                                 key_alias,
@@ -2472,6 +2585,7 @@ impl RouterService {
                                 "success",
                                 None,
                                 served_model.as_deref(),
+                                call_duration_ms,
                             );
                             attempts.push(attempt);
                             drop(reservation);
@@ -2490,8 +2604,42 @@ impl RouterService {
                                 compaction: candidate.compaction.clone(),
                             });
                         }
+                        CallOutcome::CancelledBeforeSend => {
+                            attempt.outcome = AttemptOutcome::Cancelled;
+                            attempt.event_kind = AttemptOutcome::Cancelled.event_kind().to_string();
+                            attempt.detail =
+                                "cancelled before provider call was sent; no consumption"
+                                    .to_string();
+                            attempts.push(attempt);
+                            drop(reservation);
+                            drop(concurrency_permit);
+                            drop(admission);
+                            return Err(RoutingError::cancelled(
+                                &request.request_id,
+                                attempts,
+                                skip_reasons,
+                            ));
+                        }
+                        CallOutcome::DeadlineBeforeSend => {
+                            attempt.outcome = AttemptOutcome::Timeout;
+                            attempt.event_kind = AttemptOutcome::Timeout.event_kind().to_string();
+                            attempt.detail =
+                                "deadline exceeded before provider call was sent; no consumption"
+                                    .to_string();
+                            attempts.push(attempt);
+                            drop(reservation);
+                            drop(concurrency_permit);
+                            drop(admission);
+                            return Err(RoutingError::timed_out(
+                                &request.request_id,
+                                "inference deadline exceeded before provider call",
+                                attempts,
+                                skip_reasons,
+                            ));
+                        }
                         CallOutcome::Cancelled => {
                             attempt.outcome = AttemptOutcome::Cancelled;
+                            attempt.event_kind = AttemptOutcome::Cancelled.event_kind().to_string();
                             attempt.detail =
                                 "cancelled while provider call was in flight; consumption unknown"
                                     .to_string();
@@ -2500,6 +2648,7 @@ impl RouterService {
                                 candidate,
                                 key_alias,
                                 "cancelled in flight",
+                                call_duration_ms,
                             );
                             attempts.push(attempt);
                             drop(reservation);
@@ -2513,6 +2662,7 @@ impl RouterService {
                         }
                         CallOutcome::Deadline => {
                             attempt.outcome = AttemptOutcome::Timeout;
+                            attempt.event_kind = AttemptOutcome::Timeout.event_kind().to_string();
                             attempt.detail =
                                 "request deadline exceeded while provider call was in flight; consumption unknown"
                                     .to_string();
@@ -2521,6 +2671,7 @@ impl RouterService {
                                 candidate,
                                 key_alias,
                                 "deadline exceeded in flight",
+                                call_duration_ms,
                             );
                             attempts.push(attempt);
                             drop(reservation);
@@ -2535,6 +2686,7 @@ impl RouterService {
                         }
                         CallOutcome::EntryTimeout => {
                             attempt.outcome = AttemptOutcome::Timeout;
+                            attempt.event_kind = AttemptOutcome::Timeout.event_kind().to_string();
                             attempt.detail =
                                 "provider call timed out; consumption unknown".to_string();
                             self.record_unknown_consumption(
@@ -2542,6 +2694,7 @@ impl RouterService {
                                 candidate,
                                 key_alias,
                                 "provider call timed out",
+                                call_duration_ms,
                             );
                             let cooldown = self.inner.config.routing.default_cooldown_secs;
                             self.inner.ledger.record_key_failure(
@@ -2566,7 +2719,7 @@ impl RouterService {
                                 ErrorAction::Failover {
                                     cooldown_secs,
                                     is_quota,
-                                    event_kind: _,
+                                    event_kind,
                                     detail,
                                 } => {
                                     attempt.outcome = if is_quota {
@@ -2574,6 +2727,7 @@ impl RouterService {
                                     } else {
                                         AttemptOutcome::ProviderUnavailable
                                     };
+                                    attempt.event_kind = event_kind;
                                     attempt.detail = detail.clone();
                                     self.inner.ledger.record_key_failure(
                                         &candidate.entry.name,
@@ -2597,6 +2751,7 @@ impl RouterService {
                                         },
                                         Some(&detail),
                                         None,
+                                        call_duration_ms,
                                     );
                                     attempts.push(attempt);
                                     drop(reservation);
@@ -2606,6 +2761,8 @@ impl RouterService {
                                 }
                                 ErrorAction::FatalClientError { detail } => {
                                     attempt.outcome = AttemptOutcome::ClientError;
+                                    attempt.event_kind =
+                                        AttemptOutcome::ClientError.event_kind().to_string();
                                     attempt.detail = detail.clone();
                                     self.record_ledger(
                                         &request,
@@ -2618,6 +2775,7 @@ impl RouterService {
                                         "client_error_400",
                                         Some(&detail),
                                         None,
+                                        call_duration_ms,
                                     );
                                     attempts.push(attempt);
                                     drop(reservation);
@@ -2775,6 +2933,19 @@ impl RouterService {
         candidate: &Candidate,
         api_key: Option<&str>,
     ) -> CallOutcome {
+        // Definite pre-send stop: never build/poll the provider future
+        // once cancel/deadline is set, so the caller does not charge
+        // unknown consumption for a call that was never sent.
+        if request.cancel.is_cancelled() {
+            return CallOutcome::CancelledBeforeSend;
+        }
+        if request
+            .deadline
+            .map(|deadline| Instant::now() >= deadline)
+            .unwrap_or(false)
+        {
+            return CallOutcome::DeadlineBeforeSend;
+        }
         let adapter = match self.inner.adapters.get(&candidate.entry.protocol) {
             Some(adapter) => adapter,
             None => {
@@ -2851,6 +3022,7 @@ impl RouterService {
         status: &str,
         error: Option<&str>,
         served_model: Option<&str>,
+        duration_ms: i64,
     ) {
         let requested_model = request
             .constraints
@@ -2878,12 +3050,8 @@ impl RouterService {
             cost_override,
             pricing_source,
             status,
-            if request.client == "cli" || request.task_id.is_some() {
-                "agent_step"
-            } else {
-                "http_chat"
-            },
-            None,
+            request.turn_kind.as_str(),
+            Some(duration_ms),
             error,
             Some(&request.request_id),
             request.task_id.as_deref(),
@@ -2897,6 +3065,7 @@ impl RouterService {
         candidate: &Candidate,
         key_alias: &str,
         detail: &str,
+        duration_ms: i64,
     ) {
         self.record_ledger(
             request,
@@ -2909,6 +3078,7 @@ impl RouterService {
             "unknown_consumption",
             Some(detail),
             None,
+            duration_ms,
         );
     }
 }
@@ -2940,6 +3110,7 @@ mod tests {
         fail_keys: HashSet<String>,
         fail_entries: HashSet<String>,
         dropped_in_flight: AtomicBool,
+        cancel_on_fail: Option<CancelToken>,
     }
 
     impl FakeState {
@@ -2952,6 +3123,7 @@ mod tests {
                 fail_keys: HashSet::new(),
                 fail_entries: HashSet::new(),
                 dropped_in_flight: AtomicBool::new(false),
+                cancel_on_fail: None,
             })
         }
 
@@ -3020,6 +3192,9 @@ mod tests {
             if self.state.fail_entries.contains(&entry.name)
                 || self.state.fail_keys.contains(&fail_key)
             {
+                if let Some(cancel) = &self.state.cancel_on_fail {
+                    cancel.cancel();
+                }
                 return Err(ProviderError::RateLimitOrQuota {
                     status: 429,
                     retry_after: Some(60),
@@ -4233,10 +4408,7 @@ mod tests {
             state.calls()
         );
         assert!(
-            routed
-                .attempts
-                .iter()
-                .any(|a| a.detail.contains("is down")),
+            routed.attempts.iter().any(|a| a.detail.contains("is down")),
             "skip reason must name ollama down: {:?}",
             routed.attempts
         );
@@ -4301,5 +4473,213 @@ mod tests {
         );
         assert!(!ledger.legacy_state_imported());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn busy_attempts_deduped_across_capacity_polls() {
+        let mut state = FakeState::new();
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .gated_entries
+            .insert("entry-a".to_string());
+        let mut entry = test_entry("entry-a", "fake", 10, &["key-a"]);
+        entry.max_concurrent = Some(1);
+        let mut config = test_config(vec![entry]);
+        config.routing.concurrency.queue_timeout_secs = 1;
+        let service = test_service(config, state.clone(), HashMap::new());
+
+        let first = {
+            let service = service.clone();
+            tokio::spawn(async move {
+                let mut request = test_request();
+                request.constraints.pinned_entry = Some("entry-a".to_string());
+                service.infer(request).await
+            })
+        };
+        wait_for_calls(&state, 1).await;
+
+        // Waits the full queue window, polling capacity every 250ms;
+        // the busy attempt must be recorded once, not once per poll.
+        let mut second_request = test_request();
+        second_request.constraints.pinned_entry = Some("entry-a".to_string());
+        let second = service.infer(second_request).await.unwrap_err();
+        assert!(second.timed_out);
+        let busy: Vec<_> = second
+            .attempts
+            .iter()
+            .filter(|a| a.outcome == AttemptOutcome::ConcurrencyBusy)
+            .collect();
+        assert_eq!(busy.len(), 1, "busy attempts: {:?}", second.attempts);
+        assert_eq!(busy[0].event_kind, "concurrency_busy");
+
+        state.gate.add_permits(1);
+        assert!(first.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn quota_attempts_deduped_across_capacity_polls() {
+        let mut state = FakeState::new();
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .gated_entries
+            .insert("entry-a".to_string());
+        let mut config = test_config(vec![test_entry("entry-a", "fake", 10, &["key-a"])]);
+        config.routing.concurrency.queue_timeout_secs = 1;
+        config.quotas.insert(
+            "entry-a".to_string(),
+            QuotaCapConfig {
+                daily_tokens: 0,
+                daily_requests: 1,
+                monthly_tokens: 0,
+            },
+        );
+        config.quotas_from_file.insert("entry-a".to_string());
+        let service = test_service(config, state.clone(), HashMap::new());
+
+        let first = {
+            let service = service.clone();
+            tokio::spawn(async move {
+                let mut request = test_request();
+                request.constraints.pinned_entry = Some("entry-a".to_string());
+                service.infer(request).await
+            })
+        };
+        wait_for_calls(&state, 1).await;
+
+        let mut second_request = test_request();
+        second_request.constraints.pinned_entry = Some("entry-a".to_string());
+        let second = service.infer(second_request).await.unwrap_err();
+        assert!(second.timed_out);
+        let quota: Vec<_> = second
+            .attempts
+            .iter()
+            .filter(|a| a.outcome == AttemptOutcome::QuotaExhausted)
+            .collect();
+        assert_eq!(quota.len(), 1, "quota attempts: {:?}", second.attempts);
+
+        state.gate.add_permits(1);
+        assert!(first.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn provider_event_vocabulary_restored() {
+        let mut state = FakeState::new();
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .fail_entries
+            .insert("entry-a".to_string());
+        let service = test_service(
+            test_config(vec![
+                test_entry("entry-a", "fake", 10, &["key-a"]),
+                test_entry("entry-b", "fake", 20, &["key-b"]),
+            ]),
+            state,
+            HashMap::new(),
+        );
+        let routed = service.infer(test_request()).await.unwrap();
+        let kinds: Vec<&str> = routed
+            .attempts
+            .iter()
+            .map(|a| a.event_kind.as_str())
+            .collect();
+        assert!(kinds.contains(&"quota_429"), "kinds: {kinds:?}");
+        assert!(kinds.contains(&"selected"), "kinds: {kinds:?}");
+        assert!(
+            kinds.iter().all(|k| !k.chars().any(|c| c.is_uppercase())),
+            "no Debug outcome names in event kinds: {kinds:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_between_attempts_does_not_dispatch_or_charge_unknown() {
+        let cancel = CancelToken::new();
+        let mut state = FakeState::new();
+        {
+            let state = Arc::get_mut(&mut state).unwrap();
+            state.fail_entries.insert("entry-a".to_string());
+            state.cancel_on_fail = Some(cancel.clone());
+        }
+        let service = test_service(
+            test_config(vec![
+                test_entry("entry-a", "fake", 10, &["key-a"]),
+                test_entry("entry-b", "fake", 20, &["key-b"]),
+            ]),
+            state.clone(),
+            HashMap::new(),
+        );
+        let mut request = test_request();
+        request.cancel = cancel;
+        let err = service.infer(request).await.unwrap_err();
+        assert!(err.cancelled);
+        // entry-b was never dispatched after the cancel landed.
+        assert_eq!(state.calls().len(), 1);
+        assert_eq!(state.calls()[0].entry, "entry-a");
+        // Only the definite rate-limit row exists; no unknown-consumption
+        // charge for the pre-send cancel.
+        let stats = service.ledger().compute_stats();
+        assert_eq!(stats.total_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn agent_turn_attribution_and_cli_local_first_cover_web_tui() {
+        let mut ollama = test_entry("local-ollama", "ollama", 10, &[]);
+        ollama.model = "llama3.1:8b".to_string();
+        let mut config = test_config(vec![ollama, test_entry("entry-b", "fake", 20, &["key-b"])]);
+        // ollama_first off globally; only the cli caller entry opts in.
+        config.routing.ollama_first = false;
+        config
+            .routing
+            .caller_local_first
+            .insert("cli".to_string(), true);
+        let service = test_service(config, FakeState::new(), HashMap::new());
+
+        for client in ["web", "tui"] {
+            let mut request = InferenceRequest::new(client, "", vec![user_message("hi")]);
+            request.turn_kind = InferenceTurnKind::AgentStep;
+            let routed = service.infer(request).await.unwrap();
+            assert_eq!(
+                routed.provider_entry, "local-ollama",
+                "cli caller_local_first must cover {client} agent turns"
+            );
+        }
+        let stats = service.ledger().compute_stats();
+        let caller = stats.by_caller.get("local").unwrap();
+        assert_eq!(
+            caller.by_turn_type.get("agent_step").unwrap().total_calls,
+            2,
+            "web/tui agent turns must record as agent_step"
+        );
+        assert!(!caller.by_turn_type.contains_key("http_chat"));
+        assert_eq!(caller.clients.get("web").unwrap().total_calls, 1);
+        assert_eq!(caller.clients.get("tui").unwrap().total_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn ledger_duration_records_actual_attempt_time() {
+        let mut state = FakeState::new();
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .gated_entries
+            .insert("entry-a".to_string());
+        let service = test_service(
+            test_config(vec![test_entry("entry-a", "fake", 10, &["key-a"])]),
+            state.clone(),
+            HashMap::new(),
+        );
+        let request = test_request();
+        let request_id = request.request_id.clone();
+        let handle = {
+            let service = service.clone();
+            tokio::spawn(async move { service.infer(request).await })
+        };
+        wait_for_calls(&state, 1).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        state.gate.add_permits(1);
+        assert!(handle.await.unwrap().is_ok());
+        let duration = service
+            .ledger()
+            .recorded_duration_ms(&request_id)
+            .expect("duration_ms must be recorded");
+        assert!(duration >= 20, "duration_ms was {duration}");
     }
 }

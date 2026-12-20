@@ -2,7 +2,8 @@ use agy_session::models::{CanonicalMessage, CanonicalSession, ProviderEvent, Rol
 use agy_session::storage::save_session;
 use chrono::Utc;
 use router::service::{
-    CancelToken, InferencePriority, InferenceRequest, RouterService, RoutingConstraints,
+    CancelToken, InferencePriority, InferenceRequest, InferenceTurnKind, RouterService,
+    RoutingConstraints,
 };
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -196,6 +197,7 @@ pub async fn run_turn<F, Fut>(
             session.system_prompt.clone(),
             session.messages.clone(),
         );
+        inference.turn_kind = InferenceTurnKind::AgentStep;
         inference.tools = tools_def.clone();
         inference.cancel = options.cancel.clone();
         inference.constraints = RoutingConstraints {
@@ -218,7 +220,7 @@ pub async fn run_turn<F, Fut>(
                         timestamp: Utc::now().to_rfc3339(),
                         entry_name: attempt.provider_entry.clone(),
                         model: attempt.model.clone().unwrap_or_default(),
-                        event_kind: format!("{:?}", attempt.outcome),
+                        event_kind: attempt.event_kind.clone(),
                         detail: attempt.detail.clone(),
                     });
                 }
@@ -233,11 +235,7 @@ pub async fn run_turn<F, Fut>(
                 timestamp: Utc::now().to_rfc3339(),
                 entry_name: attempt.provider_entry.clone(),
                 model: attempt.model.clone().unwrap_or_default(),
-                event_kind: if attempt.outcome == router::service::AttemptOutcome::Succeeded {
-                    "selected".to_string()
-                } else {
-                    format!("{:?}", attempt.outcome)
-                },
+                event_kind: attempt.event_kind.clone(),
                 detail: attempt.detail.clone(),
             });
         }

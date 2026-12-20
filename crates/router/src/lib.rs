@@ -36,6 +36,6 @@ pub use ollama::{IntentClassification, OllamaRouter, TaskComplexity};
 pub use pool::PoolRouter;
 pub use service::{
     AttemptOutcome, CancelToken, ChatCompletionOutcome, InferenceAttempt, InferencePriority,
-    InferenceRequest, RoutedCompletion, RouterService, RouterServiceBuilder, RoutingConstraints,
-    RoutingError,
+    InferenceRequest, InferenceTurnKind, RoutedCompletion, RouterService, RouterServiceBuilder,
+    RoutingConstraints, RoutingError,
 };

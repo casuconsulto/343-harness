@@ -1092,6 +1092,20 @@ impl Ledger {
         }
     }
 
+    /// Recorded attempt duration for one inference request, if a
+    /// ledger row exists for it. `None` also when the row predates
+    /// duration recording.
+    pub fn recorded_duration_ms(&self, request_id: &str) -> Option<i64> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT duration_ms FROM ai_usage_ledger WHERE request_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![request_id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
+    }
+
     pub fn quota_snapshot(&self, provider: &str) -> QuotaSnapshot {
         let prov = provider.to_lowercase();
         let mut snapshot = QuotaSnapshot {
