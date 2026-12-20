@@ -21,7 +21,7 @@
 //! that needs cgroup/Job-object containment, out of slice scope.
 
 use crate::model::now_ms;
-use crate::store::KernelStore;
+use crate::store::OwnerStore;
 use anyhow::{anyhow, Result};
 use router::service::CancelToken;
 use serde_json::json;
@@ -252,7 +252,7 @@ impl LiveProcess {
 
 #[derive(Clone)]
 pub struct ProcessManager {
-    store: KernelStore,
+    store: OwnerStore,
     boot_id: String,
     output_cap: usize,
     live: Arc<Mutex<HashMap<String, Arc<LiveProcess>>>>,
@@ -274,7 +274,7 @@ pub struct ProcessManager {
 }
 
 impl ProcessManager {
-    pub fn new(store: KernelStore, boot_id: String, output_cap: usize) -> Self {
+    pub fn new(store: OwnerStore, boot_id: String, output_cap: usize) -> Self {
         Self {
             store,
             boot_id,
@@ -1326,7 +1326,7 @@ fn append_if_not_finalized(finalized: &Mutex<bool>, append: impl FnOnce()) -> bo
 async fn drain_stream<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     buf: Arc<Mutex<OutputBuffer>>,
-    store: &KernelStore,
+    store: &OwnerStore,
     task_id: &str,
     run_id: &str,
     process_id: &str,
@@ -1490,7 +1490,7 @@ mod tests {
         // on a flag nobody sets.
         let home = std::env::temp_dir().join(format!("kernel-proc-wedge-{}", uuid::Uuid::new_v4()));
         let store =
-            crate::store::KernelStore::open(&home, crate::redact::Redactor::default()).unwrap();
+            crate::store::OwnerStore::open(&home, crate::redact::Redactor::default()).unwrap();
         let manager = ProcessManager::new(store, "boot-test".to_string(), 1024);
         #[cfg(unix)]
         let pid = {
@@ -1532,7 +1532,7 @@ mod tests {
     async fn drain_suppresses_output_events_after_finalize() {
         let home = std::env::temp_dir().join(format!("kernel-proc-drain-{}", uuid::Uuid::new_v4()));
         let store =
-            crate::store::KernelStore::open(&home, crate::redact::Redactor::default()).unwrap();
+            crate::store::OwnerStore::open(&home, crate::redact::Redactor::default()).unwrap();
         let created = store
             .create_task(
                 &crate::model::CreateTaskRequest::new("drain"),

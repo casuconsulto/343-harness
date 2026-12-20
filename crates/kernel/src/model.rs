@@ -73,6 +73,10 @@ pub const RUN_LIVE: &[&str] = &[
     "preparing",
     "running",
     "waiting_approval",
+    // Slice 2: parent parked on children. Live (no resume
+    // alongside it) but holds no scheduler slot, like
+    // waiting_approval; not in RUN_ACTIVE.
+    "waiting_children",
     "verifying",
 ];
 
@@ -130,6 +134,308 @@ impl Default for Budget {
             max_estimated_cost_usd: Some(5.0),
             max_input_tokens: None,
             max_output_tokens: None,
+        }
+    }
+}
+
+impl Budget {
+    /// Named validation for a budget that will bound a task or
+    /// child allocation. Zero step/tool/wall caps are allowed
+    /// here (legacy root shape); spawn rejects them by name.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(cap) = self.max_estimated_cost_usd {
+            if !cap.is_finite() || cap < 0.0 {
+                return Err("budget.max_estimated_cost_usd must be finite and non-negative".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Attenuation check (slice 2 §8): is `self` within `cap`
+    /// in every dimension? An uncapped (`None`) dimension in
+    /// `self` under a capped dimension in `cap` widens and is
+    /// never within; a capped dimension under an uncapped cap
+    /// narrows and is within.
+    pub fn is_within(&self, cap: &Budget) -> bool {
+        self.max_model_steps <= cap.max_model_steps
+            && self.max_tool_calls <= cap.max_tool_calls
+            && self.max_wall_secs <= cap.max_wall_secs
+            && opt_within_f64(self.max_estimated_cost_usd, cap.max_estimated_cost_usd)
+            && opt_within_u64(self.max_input_tokens, cap.max_input_tokens)
+            && opt_within_u64(self.max_output_tokens, cap.max_output_tokens)
+    }
+
+    /// Dimension-wise sum (topup). `None + Some` stays `None`
+    /// only when the base was uncapped; topping up a capped
+    /// budget by an uncapped amount is rejected by callers
+    /// before this is used.
+    pub fn saturating_add(&self, other: &Budget) -> Budget {
+        Budget {
+            max_model_steps: self.max_model_steps.saturating_add(other.max_model_steps),
+            max_tool_calls: self.max_tool_calls.saturating_add(other.max_tool_calls),
+            max_wall_secs: self.max_wall_secs.saturating_add(other.max_wall_secs),
+            max_estimated_cost_usd: match (
+                self.max_estimated_cost_usd,
+                other.max_estimated_cost_usd,
+            ) {
+                (Some(a), Some(b)) => Some(a + b),
+                (a, _) => a,
+            },
+            max_input_tokens: match (self.max_input_tokens, other.max_input_tokens) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                (a, _) => a,
+            },
+            max_output_tokens: match (self.max_output_tokens, other.max_output_tokens) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                (a, _) => a,
+            },
+        }
+    }
+
+    /// A proportional share of this budget (default child
+    /// allocation / parent reserve). Integer dimensions floor,
+    /// but a positive dimension never shares down to zero when
+    /// the fraction is positive: a default allocation of 0
+    /// steps would be a child that cannot run.
+    pub fn share(&self, numerator: u64, denominator: u64) -> Budget {
+        let part = |value: u64| -> u64 {
+            if value == 0 || numerator == 0 {
+                0
+            } else {
+                ((value as u128 * numerator as u128) / denominator.max(1) as u128).max(1) as u64
+            }
+        };
+        Budget {
+            max_model_steps: part(self.max_model_steps),
+            max_tool_calls: part(self.max_tool_calls),
+            max_wall_secs: part(self.max_wall_secs),
+            max_estimated_cost_usd: self
+                .max_estimated_cost_usd
+                .map(|cap| cap * numerator as f64 / denominator.max(1) as f64),
+            max_input_tokens: self.max_input_tokens.map(part),
+            max_output_tokens: self.max_output_tokens.map(part),
+        }
+    }
+
+    /// Remainder after consumption, clamped at zero per
+    /// dimension. Uncapped dimensions stay uncapped.
+    pub fn remaining_after(&self, consumed: &BudgetConsumption) -> Budget {
+        Budget {
+            max_model_steps: self.max_model_steps.saturating_sub(consumed.model_steps),
+            max_tool_calls: self.max_tool_calls.saturating_sub(consumed.tool_calls),
+            max_wall_secs: self.max_wall_secs.saturating_sub(consumed.wall_secs),
+            max_estimated_cost_usd: self
+                .max_estimated_cost_usd
+                .map(|cap| (cap - consumed.estimated_cost_usd).max(0.0)),
+            max_input_tokens: self
+                .max_input_tokens
+                .map(|cap| cap.saturating_sub(consumed.input_tokens)),
+            max_output_tokens: self
+                .max_output_tokens
+                .map(|cap| cap.saturating_sub(consumed.output_tokens)),
+        }
+    }
+}
+
+fn opt_within_u64(value: Option<u64>, cap: Option<u64>) -> bool {
+    match (value, cap) {
+        (_, None) => true,
+        (Some(v), Some(c)) => v <= c,
+        (None, Some(_)) => false,
+    }
+}
+
+fn opt_within_f64(value: Option<f64>, cap: Option<f64>) -> bool {
+    match (value, cap) {
+        (_, None) => true,
+        (Some(v), Some(c)) => v.is_finite() && v <= c,
+        (None, Some(_)) => false,
+    }
+}
+
+/// Cumulative budget consumption for one task (slice 2 §8.2),
+/// the `consumed_json` shape on `budget_reservations` and the
+/// parsed form of a run's task-cumulative `usage_json`.
+/// Consumption is monotonic per task across runs (kernel
+/// default 4); the store merges with per-dimension max so a
+/// stale checkpoint can never un-spend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct BudgetConsumption {
+    #[serde(default)]
+    pub model_steps: u64,
+    #[serde(default)]
+    pub tool_calls: u64,
+    #[serde(default)]
+    pub wall_secs: u64,
+    #[serde(default)]
+    pub estimated_cost_usd: f64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+}
+
+impl BudgetConsumption {
+    pub fn from_usage_json(text: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        if !value.is_object() {
+            return None;
+        }
+        Some(Self {
+            model_steps: value
+                .get("model_steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            tool_calls: value.get("tool_calls").and_then(Value::as_u64).unwrap_or(0),
+            wall_secs: value.get("wall_secs").and_then(Value::as_u64).unwrap_or(0),
+            estimated_cost_usd: value
+                .get("estimated_cost_usd")
+                .and_then(Value::as_f64)
+                .filter(|cost| cost.is_finite() && *cost >= 0.0)
+                .unwrap_or(0.0),
+            input_tokens: value
+                .get("input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            output_tokens: value
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        })
+    }
+
+    pub fn merged_max(&self, other: &BudgetConsumption) -> BudgetConsumption {
+        BudgetConsumption {
+            model_steps: self.model_steps.max(other.model_steps),
+            tool_calls: self.tool_calls.max(other.tool_calls),
+            wall_secs: self.wall_secs.max(other.wall_secs),
+            estimated_cost_usd: self.estimated_cost_usd.max(other.estimated_cost_usd),
+            input_tokens: self.input_tokens.max(other.input_tokens),
+            output_tokens: self.output_tokens.max(other.output_tokens),
+        }
+    }
+
+    pub fn saturating_add(&self, other: &BudgetConsumption) -> BudgetConsumption {
+        BudgetConsumption {
+            model_steps: self.model_steps.saturating_add(other.model_steps),
+            tool_calls: self.tool_calls.saturating_add(other.tool_calls),
+            wall_secs: self.wall_secs.saturating_add(other.wall_secs),
+            estimated_cost_usd: self.estimated_cost_usd + other.estimated_cost_usd,
+            input_tokens: self.input_tokens.saturating_add(other.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(other.output_tokens),
+        }
+    }
+
+    /// Has consumption reached the allocation in any capped
+    /// dimension? Steps/tool/wall are always capped; cost and
+    /// tokens only when the allocation caps them.
+    pub fn exhausts(&self, allocation: &Budget) -> bool {
+        self.model_steps >= allocation.max_model_steps
+            || self.tool_calls >= allocation.max_tool_calls
+            || self.wall_secs >= allocation.max_wall_secs
+            || allocation
+                .max_estimated_cost_usd
+                .map(|cap| self.estimated_cost_usd >= cap)
+                .unwrap_or(false)
+            || allocation
+                .max_input_tokens
+                .map(|cap| self.input_tokens >= cap)
+                .unwrap_or(false)
+            || allocation
+                .max_output_tokens
+                .map(|cap| self.output_tokens >= cap)
+                .unwrap_or(false)
+    }
+
+    /// Unused allocation as a consumption-shaped amount (the
+    /// `budget.released` payload shape). Uncapped dimensions
+    /// release 0: there was nothing reserved to return.
+    pub fn released_from(allocation: &Budget, consumed: &BudgetConsumption) -> BudgetConsumption {
+        let remaining = allocation.remaining_after(consumed);
+        BudgetConsumption {
+            model_steps: remaining.max_model_steps,
+            tool_calls: remaining.max_tool_calls,
+            wall_secs: remaining.max_wall_secs,
+            estimated_cost_usd: remaining.max_estimated_cost_usd.unwrap_or(0.0),
+            input_tokens: remaining.max_input_tokens.unwrap_or(0),
+            output_tokens: remaining.max_output_tokens.unwrap_or(0),
+        }
+    }
+}
+
+/// Whether a task may spawn children (slice 2 §6.4).
+/// Inheritance is stricter-only: a child's effective policy is
+/// the stricter of its parent's and its own requested policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildPolicy {
+    #[default]
+    Allow,
+    ApproveEach,
+    Deny,
+}
+
+impl ChildPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ChildPolicy::Allow => "allow",
+            ChildPolicy::ApproveEach => "approve_each",
+            ChildPolicy::Deny => "deny",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "allow" => Some(Self::Allow),
+            "approve_each" => Some(Self::ApproveEach),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+    fn rank(&self) -> u8 {
+        match self {
+            ChildPolicy::Allow => 0,
+            ChildPolicy::ApproveEach => 1,
+            ChildPolicy::Deny => 2,
+        }
+    }
+    pub fn stricter(self, other: ChildPolicy) -> ChildPolicy {
+        if self.rank() >= other.rank() {
+            self
+        } else {
+            other
+        }
+    }
+}
+
+/// Parent/operator integration verdict for a child diff
+/// (slice 2 §11.1). A query/marking state only; setting it
+/// never moves code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrationStatus {
+    #[default]
+    Pending,
+    Integrated,
+    Rejected,
+    Superseded,
+}
+
+impl IntegrationStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            IntegrationStatus::Pending => "pending",
+            IntegrationStatus::Integrated => "integrated",
+            IntegrationStatus::Rejected => "rejected",
+            IntegrationStatus::Superseded => "superseded",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "pending" => Some(Self::Pending),
+            "integrated" => Some(Self::Integrated),
+            "rejected" => Some(Self::Rejected),
+            "superseded" => Some(Self::Superseded),
+            _ => None,
         }
     }
 }
@@ -228,6 +534,11 @@ pub struct CreateTaskRequest {
     pub max_attempts: Option<u64>,
     #[serde(default)]
     pub requested_model: Option<String>,
+    /// Slice 2 §6.4 spawn policy for this task's subtree.
+    /// Operator-created roots default `allow`; surfaces that
+    /// cannot render a tree (web turns) set `deny` explicitly.
+    #[serde(default)]
+    pub child_policy: ChildPolicy,
 }
 
 fn default_source_kind() -> String {
@@ -259,6 +570,7 @@ impl Default for CreateTaskRequest {
             minimum_context_tokens: None,
             max_attempts: None,
             requested_model: None,
+            child_policy: ChildPolicy::Allow,
         }
     }
 }
@@ -363,6 +675,9 @@ pub const ROUTING_KEYS: &[&str] = &[
     "local_first",
     "allow_unknown_cost",
     "max_estimated_cost_usd",
+    // Slice 2 §10.1: soft ranking penalty for entries already
+    // running siblings; best-effort, never a hard constraint.
+    "prefer_distinct_entry",
 ];
 
 /// Validate a routing object: allowlisted keys only, every
@@ -409,7 +724,12 @@ pub fn validate_routing_value(value: &Value) -> Result<(), String> {
             }
         }
     }
-    for key in ["requires_vision", "local_first", "allow_unknown_cost"] {
+    for key in [
+        "requires_vision",
+        "local_first",
+        "allow_unknown_cost",
+        "prefer_distinct_entry",
+    ] {
         if let Some(v) = present(key) {
             if !v.is_boolean() {
                 return Err(format!("routing.{key} must be a boolean; got {v}"));
@@ -478,6 +798,60 @@ pub struct TaskRow {
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub completed_at_ms: Option<i64>,
+    // ---- slice 2 tree columns (schema v2) ----
+    /// Spawning task/run; null for roots. Immutable after create.
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+    /// Tree identity: own id for roots, inherited at spawn.
+    #[serde(default)]
+    pub root_task_id: String,
+    #[serde(default)]
+    pub depth: i64,
+    /// Per-parent monotonic spawn sequence (1-based); null for roots.
+    #[serde(default)]
+    pub spawn_seq: Option<i64>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub brief_artifact_id: Option<String>,
+    /// Allocated sub-budget JSON; null for roots (whose budget
+    /// is `budget_json`).
+    #[serde(default)]
+    pub budget_allocation_json: Option<String>,
+    #[serde(default = "default_child_policy_str")]
+    pub child_policy: String,
+    #[serde(default = "default_integration_status_str")]
+    pub integration_status: String,
+}
+
+fn default_child_policy_str() -> String {
+    "allow".to_string()
+}
+fn default_integration_status_str() -> String {
+    "pending".to_string()
+}
+
+impl TaskRow {
+    pub fn is_root(&self) -> bool {
+        self.parent_task_id.is_none()
+    }
+    pub fn child_policy_enum(&self) -> ChildPolicy {
+        ChildPolicy::parse(&self.child_policy).unwrap_or(ChildPolicy::Deny)
+    }
+    pub fn integration_status_enum(&self) -> IntegrationStatus {
+        IntegrationStatus::parse(&self.integration_status).unwrap_or(IntegrationStatus::Pending)
+    }
+    /// The budget this task may spend: allocation for children,
+    /// task budget for roots. Corrupt JSON is an error, never a
+    /// silent default (M9 shape).
+    pub fn effective_budget(&self) -> Result<Budget, String> {
+        match &self.budget_allocation_json {
+            Some(json) => parse_budget_json(json),
+            None => parse_budget_json(&self.budget_json),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -579,6 +953,13 @@ pub struct GrantRow {
     pub expires_at_ms: Option<i64>,
     pub revoked_at_ms: Option<i64>,
     pub created_at_ms: i64,
+    /// Slice 2 §9.1: set when this grant was inherited at
+    /// spawn from a live parent grant. The inherited grant is
+    /// void when the source is revoked or expires; the store
+    /// rechecks the source on every `grants_for` read and
+    /// cascades revocation with `grant.inheritance_void`.
+    #[serde(default)]
+    pub inherited_from_grant_id: Option<String>,
 }
 
 /// Hard ceiling on grant lifetime (seam 6): no grant minted or
@@ -693,6 +1074,19 @@ pub struct KernelConfig {
     pub artifact_cap_bytes: usize,
     pub model_output_cap_bytes: usize,
     pub verification_repair_loops: usize,
+    // ---- slice 2 child caps (§5.2, §9.3) ----
+    /// Root is depth 0; children may nest this deep. 0 disables
+    /// spawning entirely.
+    pub max_child_depth: usize,
+    /// Concurrent non-terminal children per parent run.
+    pub max_fanout_per_run: usize,
+    /// Total children spawned per parent task across runs.
+    pub max_children_per_task: usize,
+    /// Total tasks in one tree, root included.
+    pub max_tree_tasks: usize,
+    /// Per-tree concurrent-run share; `None` means the global
+    /// cap (no extra limit), per spec §9.3 default.
+    pub max_concurrent_runs_per_tree: Option<usize>,
 }
 
 impl Default for KernelConfig {
@@ -706,6 +1100,11 @@ impl Default for KernelConfig {
             artifact_cap_bytes: 8 * 1024 * 1024,
             model_output_cap_bytes: 32 * 1024,
             verification_repair_loops: 1,
+            max_child_depth: 3,
+            max_fanout_per_run: 8,
+            max_children_per_task: 32,
+            max_tree_tasks: 64,
+            max_concurrent_runs_per_tree: None,
         }
     }
 }
@@ -752,6 +1151,49 @@ impl KernelConfig {
                 "kernel config invalid: model_output_cap_bytes must be >= 1 (got 0)".to_string(),
             );
         }
+        // Slice 2 caps: max_child_depth 0 is meaningful (no
+        // spawning); the rest must admit at least one child or
+        // the spawn path deadlocks against its own caps.
+        if self.max_fanout_per_run == 0 {
+            return Err(
+                "kernel config invalid: max_fanout_per_run must be >= 1 (got 0)".to_string(),
+            );
+        }
+        if self.max_children_per_task == 0 {
+            return Err(
+                "kernel config invalid: max_children_per_task must be >= 1 (got 0)".to_string(),
+            );
+        }
+        if self.max_tree_tasks == 0 {
+            return Err("kernel config invalid: max_tree_tasks must be >= 1 (got 0)".to_string());
+        }
+        if self.max_child_depth > 1024 {
+            return Err(format!(
+                "kernel config invalid: max_child_depth must be <= 1024 (got {})",
+                self.max_child_depth
+            ));
+        }
+        for (key, value) in [
+            ("max_fanout_per_run", self.max_fanout_per_run),
+            ("max_children_per_task", self.max_children_per_task),
+            ("max_tree_tasks", self.max_tree_tasks),
+            (
+                "max_concurrent_runs_per_tree",
+                self.max_concurrent_runs_per_tree.unwrap_or(0),
+            ),
+        ] {
+            if value > 1_000_000 {
+                return Err(format!(
+                    "kernel config invalid: {key} must be <= 1000000 (got {value})"
+                ));
+            }
+        }
+        if self.max_concurrent_runs_per_tree == Some(0) {
+            return Err(
+                "kernel config invalid: max_concurrent_runs_per_tree must be >= 1 (got 0)"
+                    .to_string(),
+            );
+        }
         Ok(())
     }
 
@@ -770,6 +1212,11 @@ impl KernelConfig {
             "heartbeat_secs",
             "approval_timeout_secs",
             "verification_repair_loops",
+            "max_child_depth",
+            "max_fanout_per_run",
+            "max_children_per_task",
+            "max_tree_tasks",
+            "max_concurrent_runs_per_tree",
         ];
         let value: toml::Value = text
             .parse()
@@ -823,6 +1270,35 @@ impl KernelConfig {
         if let Some(v) = get_positive("approval_timeout_secs")? {
             cfg.approval_timeout_secs = v as u64;
         }
+        // Slice 2 child caps (§14): same named-error discipline.
+        // max_child_depth = 0 disables spawning, so it is the
+        // one non-negative (not positive) cap.
+        if let Some(v) = table.get("max_child_depth") {
+            let n = v.as_integer().ok_or_else(|| {
+                format!(
+                    "kernel config invalid: [kernel] max_child_depth must be a non-negative integer (got {})",
+                    v.type_str()
+                )
+            })?;
+            if n < 0 {
+                return Err(format!(
+                    "kernel config invalid: [kernel] max_child_depth must be >= 0 (got {n})"
+                ));
+            }
+            cfg.max_child_depth = n as usize;
+        }
+        if let Some(v) = get_positive("max_fanout_per_run")? {
+            cfg.max_fanout_per_run = v as usize;
+        }
+        if let Some(v) = get_positive("max_children_per_task")? {
+            cfg.max_children_per_task = v as usize;
+        }
+        if let Some(v) = get_positive("max_tree_tasks")? {
+            cfg.max_tree_tasks = v as usize;
+        }
+        if let Some(v) = get_positive("max_concurrent_runs_per_tree")? {
+            cfg.max_concurrent_runs_per_tree = Some(v as usize);
+        }
         // Repair-loop count is global kernel config (M10), not
         // task policy; 0 is meaningful (no repair attempts).
         if let Some(v) = table.get("verification_repair_loops") {
@@ -842,6 +1318,296 @@ impl KernelConfig {
         cfg.validate()?;
         Ok(cfg)
     }
+}
+
+// ---- slice 2 child-agent store types (§5–§12) ----
+
+/// One grant scope a parent asks to pass to a child at spawn
+/// (§9.1). The scope must be a subset of a live parent grant;
+/// `source_grant_id` pins which one, otherwise the store finds
+/// a live parent grant the scope is a subset of. Expiry
+/// defaults to the source grant's and may only be earlier.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InheritedGrantRequest {
+    pub scope: GrantScope,
+    #[serde(default)]
+    pub source_grant_id: Option<String>,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+}
+
+/// Store-level spawn request. The executor's `spawn_child`
+/// tool (lane B) builds this from tool arguments after
+/// resolving `base_ref` to a pinned `base_commit` and
+/// snapshotting any context attachments as artifacts; the
+/// store enforces caps, budget, attenuation, ancestry, and
+/// the recursive-brief tripwire inside the spawn transaction.
+/// Repo/workspace facts default to the parent's: a child
+/// never widens its workspace beyond the parent's repo.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnChildRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Stand-alone brief (§7.1): the child's whole instruction
+    /// set, stored redacted as the brief artifact and used as
+    /// the child task prompt.
+    pub brief: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub workspace_mode: WorkspaceMode,
+    /// Defaults to the parent's repo; a different repo is
+    /// rejected (workspace attenuation).
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub repo_key: Option<String>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    /// Pinned base sha resolved by the caller; defaults to the
+    /// parent's pinned base commit.
+    #[serde(default)]
+    pub base_commit: Option<String>,
+    /// Requested sub-budget; `None` takes the kernel-computed
+    /// share (a quarter of the parent's available remainder).
+    #[serde(default)]
+    pub budget: Option<Budget>,
+    /// Spend into the parent's 25% reserve (§8.1), recorded.
+    #[serde(default)]
+    pub use_reserve: bool,
+    #[serde(default)]
+    pub routing: Value,
+    #[serde(default)]
+    pub minimum_tier: Option<String>,
+    #[serde(default)]
+    pub allowed_entries: Vec<String>,
+    #[serde(default)]
+    pub denied_entries: Vec<String>,
+    #[serde(default)]
+    pub requires_vision: bool,
+    #[serde(default)]
+    pub minimum_context_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_attempts: Option<u64>,
+    #[serde(default)]
+    pub requested_model: Option<String>,
+    /// Explicit parent approval of a below-parent tier when a
+    /// role default allows it (§10.1), recorded in the spawn
+    /// event. Without it the child tier never drops.
+    #[serde(default)]
+    pub allow_lower_tier: bool,
+    #[serde(default)]
+    pub prefer_distinct_entry: bool,
+    #[serde(default)]
+    pub verification: Vec<VerificationSpec>,
+    /// Requested child policy; effective policy is the
+    /// stricter of parent and requested. `None` defaults
+    /// read-only children to `deny`, writing children to
+    /// `allow` (still bounded by the parent's policy).
+    #[serde(default)]
+    pub child_policy: Option<ChildPolicy>,
+    #[serde(default)]
+    pub grants: Vec<InheritedGrantRequest>,
+    /// Artifact ids from the same tree attached as explicit
+    /// context (§7.2); recorded in the spawn event.
+    #[serde(default)]
+    pub context_artifact_ids: Vec<String>,
+    /// Bounded parent-written summary (§7.2), recorded in the
+    /// brief artifact metadata. Never transcript inheritance.
+    #[serde(default)]
+    pub parent_summary: Option<String>,
+    /// Tripwire override for a brief byte-identical to an
+    /// ancestor's (§13), recorded.
+    #[serde(default)]
+    pub allow_recursive_brief: bool,
+    /// Set by the executor only after the user approved this
+    /// spawn under an `approve_each` parent policy (§6.4).
+    #[serde(default)]
+    pub spawn_approved: bool,
+    /// Set by the executor only after the user approved an
+    /// `existing`-mode child whose parent is not itself
+    /// existing-mode (§7.3).
+    #[serde(default)]
+    pub workspace_approved: bool,
+    /// Requested priority; defaults to the parent run's and is
+    /// clamped to at most the root's (§9.3).
+    #[serde(default)]
+    pub priority: Option<i64>,
+}
+
+impl Default for SpawnChildRequest {
+    fn default() -> Self {
+        Self {
+            title: None,
+            brief: String::new(),
+            role: None,
+            workspace_mode: WorkspaceMode::default(),
+            repo_path: None,
+            repo_key: None,
+            base_ref: None,
+            base_commit: None,
+            budget: None,
+            use_reserve: false,
+            routing: Value::Object(Default::default()),
+            minimum_tier: None,
+            allowed_entries: Vec::new(),
+            denied_entries: Vec::new(),
+            requires_vision: false,
+            minimum_context_tokens: None,
+            max_attempts: None,
+            requested_model: None,
+            allow_lower_tier: false,
+            prefer_distinct_entry: false,
+            verification: Vec::new(),
+            child_policy: None,
+            grants: Vec::new(),
+            context_artifact_ids: Vec::new(),
+            parent_summary: None,
+            allow_recursive_brief: false,
+            spawn_approved: false,
+            workspace_approved: false,
+            priority: None,
+        }
+    }
+}
+
+impl SpawnChildRequest {
+    pub fn new(brief: impl Into<String>) -> Self {
+        Self {
+            brief: brief.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Same typed-over-free-form routing merge as
+    /// `CreateTaskRequest::merged_routing`.
+    pub fn merged_routing(&self) -> Value {
+        let probe = CreateTaskRequest {
+            routing: self.routing.clone(),
+            minimum_tier: self.minimum_tier.clone(),
+            allowed_entries: self.allowed_entries.clone(),
+            denied_entries: self.denied_entries.clone(),
+            requires_vision: self.requires_vision,
+            minimum_context_tokens: self.minimum_context_tokens,
+            max_attempts: self.max_attempts,
+            requested_model: self.requested_model.clone(),
+            ..CreateTaskRequest::default()
+        };
+        let mut routing = probe.merged_routing();
+        if self.prefer_distinct_entry {
+            if let Some(obj) = routing.as_object_mut() {
+                obj.insert("prefer_distinct_entry".into(), Value::Bool(true));
+            }
+        }
+        routing
+    }
+}
+
+/// Result of a spawn (or its idempotent replay).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpawnedChild {
+    pub task: TaskRow,
+    pub run: RunRow,
+    pub brief_artifact_id: String,
+    pub allocated_budget: Budget,
+    pub depth: i64,
+    pub spawn_seq: i64,
+    pub inherited_grant_ids: Vec<String>,
+    /// Seq of the `child.spawned` event.
+    pub event_seq: i64,
+    pub replayed: bool,
+}
+
+/// One `budget_reservations` row (§8.2). Every task has one:
+/// roots reserve their whole task budget (`parent_task_id`
+/// null), children reserve their allocation against the
+/// parent. `status` is `active` or `released`; released rows
+/// keep their consumed amount charged to the parent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetReservationRow {
+    pub id: String,
+    pub root_task_id: String,
+    pub task_id: String,
+    pub parent_task_id: Option<String>,
+    pub allocated: Budget,
+    pub consumed: BudgetConsumption,
+    pub status: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Budget state for one task after a consumption/release/topup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetStatus {
+    pub task_id: String,
+    pub allocated: Budget,
+    pub consumed: BudgetConsumption,
+    pub remaining: Budget,
+    pub exhausted: bool,
+    pub reservation_status: String,
+}
+
+/// Outcome of `release_budget`; `replayed` when the
+/// reservation was already released (no second event).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetRelease {
+    pub task_id: String,
+    pub released: BudgetConsumption,
+    pub consumed: BudgetConsumption,
+    pub event_seq: Option<i64>,
+    pub replayed: bool,
+}
+
+/// One node of the tree query (§12.3/§12.4): the task row,
+/// its latest run, budget reservation, pending-approval
+/// count, handoff artifact (when lane B has written one),
+/// and children in spawn order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskTreeNode {
+    pub task: TaskRow,
+    pub latest_run: Option<RunRow>,
+    pub budget: Option<BudgetReservationRow>,
+    pub pending_approvals: i64,
+    pub handoff_artifact_id: Option<String>,
+    pub children: Vec<TaskTreeNode>,
+}
+
+/// Root list entry with tree aggregates (§12.3 `GET /api/roots`
+/// substrate).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RootSummary {
+    pub root: TaskRow,
+    pub task_count: i64,
+    pub counts_by_status: std::collections::BTreeMap<String, i64>,
+    pub pending_approvals: i64,
+    /// Sum of every reservation's consumed amount in the tree.
+    pub consumed: BudgetConsumption,
+}
+
+/// Outcome of a cancel cascade (§9.4), deepest tasks first.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancelCascadeResult {
+    pub root_task_id: String,
+    pub target_task_id: String,
+    /// Tasks whose live run was cancel-requested by this call.
+    pub cancelled_task_ids: Vec<String>,
+    pub cancelled_run_ids: Vec<String>,
+    /// Tasks already terminal / without a live run, untouched.
+    pub skipped_task_ids: Vec<String>,
+    pub event_seq: Option<i64>,
+    pub replayed: bool,
+}
+
+/// Outcome of an integration marking (§11.1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntegrationMark {
+    pub child_task_id: String,
+    pub previous_status: String,
+    pub status: String,
+    pub event_seq: Option<i64>,
+    pub replayed: bool,
 }
 
 #[cfg(test)]
@@ -877,6 +1643,54 @@ mod kernel_config_tests {
         // Untouched keys keep defaults.
         assert_eq!(cfg.max_concurrent_writing_runs_per_repo, 4);
         assert_eq!(cfg.approval_timeout_secs, 86_400);
+        // Slice 2 child-cap defaults (§5.2/§9.3).
+        let cfg = KernelConfig::default();
+        assert_eq!(cfg.max_child_depth, 3);
+        assert_eq!(cfg.max_fanout_per_run, 8);
+        assert_eq!(cfg.max_children_per_task, 32);
+        assert_eq!(cfg.max_tree_tasks, 64);
+        assert_eq!(cfg.max_concurrent_runs_per_tree, None);
+        let cfg = KernelConfig::from_toml_str(
+            "[kernel]\nmax_child_depth = 0\nmax_fanout_per_run = 2\nmax_children_per_task = 5\nmax_tree_tasks = 9\nmax_concurrent_runs_per_tree = 3\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.max_child_depth, 0);
+        assert_eq!(cfg.max_fanout_per_run, 2);
+        assert_eq!(cfg.max_children_per_task, 5);
+        assert_eq!(cfg.max_tree_tasks, 9);
+        assert_eq!(cfg.max_concurrent_runs_per_tree, Some(3));
+        for (text, key) in [
+            ("[kernel]\nmax_child_depth = -1\n", "max_child_depth"),
+            ("[kernel]\nmax_fanout_per_run = 0\n", "max_fanout_per_run"),
+            (
+                "[kernel]\nmax_children_per_task = 0\n",
+                "max_children_per_task",
+            ),
+            ("[kernel]\nmax_tree_tasks = 0\n", "max_tree_tasks"),
+            (
+                "[kernel]\nmax_concurrent_runs_per_tree = 0\n",
+                "max_concurrent_runs_per_tree",
+            ),
+            ("[kernel]\nmax_child_depth = \"deep\"\n", "max_child_depth"),
+        ] {
+            let err = KernelConfig::from_toml_str(text).err().unwrap();
+            assert!(err.contains(key), "{text} -> {err}");
+        }
+        // Programmatic validation names the same caps.
+        let cfg = KernelConfig {
+            max_tree_tasks: 0,
+            ..KernelConfig::default()
+        };
+        assert!(cfg.validate().err().unwrap().contains("max_tree_tasks"));
+        let cfg = KernelConfig {
+            max_concurrent_runs_per_tree: Some(0),
+            ..KernelConfig::default()
+        };
+        assert!(cfg
+            .validate()
+            .err()
+            .unwrap()
+            .contains("max_concurrent_runs_per_tree"));
     }
 
     #[test]

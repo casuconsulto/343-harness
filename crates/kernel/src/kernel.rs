@@ -6,7 +6,7 @@ use crate::executor;
 use crate::model::*;
 use crate::process::ProcessManager;
 use crate::redact::Redactor;
-use crate::store::{resolve_state_home, KernelStore, StoreError};
+use crate::store::{resolve_state_home, OwnerStore, ReadOnlyStore, StoreError};
 use crate::worktree;
 use anyhow::{anyhow, Result};
 use router::service::{CancelToken, RouterService};
@@ -30,7 +30,7 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 pub type RegistryFactory = Arc<dyn Fn(&Path) -> ToolRegistry + Send + Sync>;
 
 pub(crate) struct KernelInner {
-    pub store: KernelStore,
+    pub store: OwnerStore,
     pub router: RouterService,
     pub config: KernelConfig,
     pub boot_id: String,
@@ -354,17 +354,24 @@ impl KernelBuilder {
         // lock or DB is touched.
         self.config.validate().map_err(|e| anyhow!(e))?;
         let home = self.home.unwrap_or_else(resolve_state_home);
-        // KernelStore::open takes the exclusive instance lock
+        // OwnerStore::open takes the exclusive instance lock
         // before migrating (B3); a second kernel on the same
         // home fails here naming the holder, and boot recovery
-        // below only ever runs under the lock.
-        let store = KernelStore::open(&home, Redactor::new(self.known_secrets))?;
+        // below only ever runs under the lock. The daemon
+        // config (child caps) installs on the store before
+        // recovery so spawn transactions enforce it.
+        let store = OwnerStore::open_with_config(
+            &home,
+            Redactor::new(self.known_secrets),
+            self.config.clone(),
+        )?;
         let boot_id = new_id("boot");
         let recovery = store.recover(&boot_id)?;
         // From here the store is kernel-internal: internal
         // writes run through the shutdown drain and stop at
-        // the seal; Kernel::store() downgrades to an external
-        // clone that closes at shutdown start (verdict 3).
+        // the seal; Kernel::owner_store() downgrades to an
+        // external clone that closes at shutdown start
+        // (verdict 3).
         let store = store.internal_clone();
         let processes = ProcessManager::new(
             store.clone(),
@@ -403,34 +410,28 @@ impl Kernel {
         KernelBuilder::new(router)
     }
 
-    /// Owner store clone (verdict 3): full mutation authority
-    /// while the generation is open; mutations refuse from
-    /// shutdown/Drop start (shared closed flag, rechecked
-    /// under the conn lock), so a clone taken earlier can
-    /// never write into a successor kernel's DB or re-acquire
-    /// the flock. This is the daemon owner's surface — the
-    /// http layer reads through it and mutations go through
-    /// the Kernel command surface. Child agents and any
-    /// in-process consumer that only reads must use
-    /// `read_only_store()`; never hand a child this clone.
-    pub fn store(&self) -> KernelStore {
+    /// Owner store clone (slice 2 §13 store type split):
+    /// full mutation authority while the generation is open;
+    /// mutations refuse from shutdown/Drop start (shared
+    /// closed flag, rechecked under the conn lock), so a
+    /// clone taken earlier can never write into a successor
+    /// kernel's DB or re-acquire the flock. This is the
+    /// daemon owner's surface — the http layer reads through
+    /// it and mutations go through the Kernel command
+    /// surface. Child agents and any in-process consumer that
+    /// only reads must use `read_only_store()`; never hand a
+    /// child this clone. (The former `Kernel::store()` name
+    /// is removed: authority is visible at the call site.)
+    pub fn owner_store(&self) -> OwnerStore {
         self.inner.store.external_clone()
     }
 
-    /// Explicit-name alias for `store()` for call sites that
-    /// intend mutation authority: same owner clone, same
-    /// closed/sealed gate. Prefer this name in new code so
-    /// the authority is visible at the call site; readers and
-    /// children use `read_only_store()`.
-    pub fn owner_store(&self) -> KernelStore {
-        self.store()
-    }
-
     /// Explicit read-only store view (children-safe api):
-    /// reads/redaction only, clones stay read-only and cannot
-    /// upgrade or close the generation. This is the only
-    /// store surface child agents get.
-    pub fn read_only_store(&self) -> KernelStore {
+    /// queries/redaction only, by type — `ReadOnlyStore`
+    /// names no mutator, clones stay read-only, and there is
+    /// no upgrade path. This is the only store surface child
+    /// agents get.
+    pub fn read_only_store(&self) -> ReadOnlyStore {
         self.inner.store.read_only_view()
     }
 
@@ -522,8 +523,8 @@ impl Kernel {
     /// instance lock, no directory/DB creation, no migrations.
     /// Safe to run while a daemon kernel holds the home; writes
     /// through it fail at the sqlite layer.
-    pub fn open_read_only_store(home: &Path) -> Result<KernelStore> {
-        KernelStore::open_read_only(home, Redactor::new(Vec::new()))
+    pub fn open_read_only_store(home: &Path) -> Result<ReadOnlyStore> {
+        ReadOnlyStore::open_read_only(home, Redactor::new(Vec::new()))
     }
 
     fn wake(&self) {
@@ -919,7 +920,7 @@ impl Kernel {
     ) -> Result<Value> {
         let _command = self.ensure_open_anyhow()?;
         let _serialized = self.inner.process_command_lock.lock().await;
-        let request_hash = KernelStore::command_request_hash(&[
+        let request_hash = OwnerStore::command_request_hash(&[
             "process_input",
             process_id,
             &crate::sha256::sha256_hex(data.as_bytes()),
@@ -981,7 +982,7 @@ impl Kernel {
     ) -> Result<Value> {
         let _command = self.ensure_open_anyhow()?;
         let _serialized = self.inner.process_command_lock.lock().await;
-        let request_hash = KernelStore::command_request_hash(&["process_kill", process_id]);
+        let request_hash = OwnerStore::command_request_hash(&["process_kill", process_id]);
         if let Some(key) = idempotency_key {
             if let Some(mut resp) = self.inner.store.command_replay(key, &request_hash)? {
                 if let Some(obj) = resp.as_object_mut() {
@@ -1085,6 +1086,11 @@ impl Kernel {
             "scheduler": {
                 "max_concurrent_runs": self.inner.config.max_concurrent_runs,
                 "max_concurrent_writing_runs_per_repo": self.inner.config.max_concurrent_writing_runs_per_repo,
+                "max_child_depth": self.inner.config.max_child_depth,
+                "max_fanout_per_run": self.inner.config.max_fanout_per_run,
+                "max_children_per_task": self.inner.config.max_children_per_task,
+                "max_tree_tasks": self.inner.config.max_tree_tasks,
+                "max_concurrent_runs_per_tree": self.inner.config.max_concurrent_runs_per_tree,
                 "workers": heartbeats,
             },
             "router": {

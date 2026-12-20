@@ -443,7 +443,7 @@ async fn handle_health_detail(State(state): State<AppState>, headers: HeaderMap)
         Json(json!({
             "ok": !kernel_closed,
             "status": if kernel_closed { "closed" } else { "ok" },
-            "kernel": state.kernel.store().redactor().redact_value(&state.kernel.health()),
+            "kernel": state.kernel.owner_store().redactor().redact_value(&state.kernel.health()),
             "service": "343-harness",
             "ollama_first": r.config().routing.ollama_first,
             "active_inferences": r.active_inferences(),

@@ -2,6 +2,7 @@
 //! approvals, artifacts, worktrees, processes, verification, and
 //! recovery over the slice-0 concurrent RouterService.
 
+pub(crate) mod child_store;
 pub mod executor;
 pub mod kernel;
 pub mod model;
@@ -14,7 +15,10 @@ pub mod worktree;
 
 pub use kernel::{Kernel, KernelBuilder, RegistryFactory};
 pub use model::{
-    Budget, CreateTaskRequest, GrantScope, KernelConfig, VerificationSpec, WorkspaceMode,
+    Budget, BudgetConsumption, BudgetRelease, BudgetReservationRow, BudgetStatus,
+    CancelCascadeResult, ChildPolicy, CreateTaskRequest, GrantScope, InheritedGrantRequest,
+    IntegrationMark, IntegrationStatus, KernelConfig, RootSummary, SpawnChildRequest, SpawnedChild,
+    TaskTreeNode, VerificationSpec, WorkspaceMode,
 };
 pub use redact::Redactor;
-pub use store::{resolve_state_home, KernelStore, StoreError};
+pub use store::{resolve_state_home, OwnerStore, ReadOnlyStore, StoreError};

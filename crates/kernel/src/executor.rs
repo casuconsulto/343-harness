@@ -2583,7 +2583,7 @@ fn checkout_authorization_covers(ctx: &RunContext, requested: &GrantScope) -> bo
 }
 
 fn checkout_authorization_valid(
-    store: &crate::store::KernelStore,
+    store: &crate::store::OwnerStore,
     auth: &CheckoutAuthorization,
     requested: &GrantScope,
     at_ms: i64,
@@ -4266,6 +4266,7 @@ mod tests {
             expires_at_ms,
             revoked_at_ms: None,
             created_at_ms: now_ms(),
+            inherited_from_grant_id: None,
         };
         assert!(grant_row_covers(
             &row(Some(now_ms() + 24 * 60 * 60 * 1000)),
@@ -4385,10 +4386,10 @@ mod tests {
     #[test]
     fn checkout_authorization_rechecks_grant_revoke_and_approval_expiry() {
         use crate::redact::Redactor;
-        use crate::store::KernelStore;
+        use crate::store::OwnerStore;
         let home =
             std::env::temp_dir().join(format!("kernel-exec-checkout-{}", uuid::Uuid::new_v4()));
-        let store = KernelStore::open(&home, Redactor::default()).unwrap();
+        let store = OwnerStore::open(&home, Redactor::default()).unwrap();
         let mut req = CreateTaskRequest::new("checkout");
         req.repo_path = Some("/tmp/checkout-recheck".to_string());
         let created = store.create_task(&req, None, None, None).unwrap();
@@ -4496,10 +4497,10 @@ mod tests {
         // backfill from fails closed; a true once decision
         // (no decided scope) still authorizes.
         use crate::redact::Redactor;
-        use crate::store::KernelStore;
+        use crate::store::OwnerStore;
         let home =
             std::env::temp_dir().join(format!("kernel-exec-backfill-{}", uuid::Uuid::new_v4()));
-        let store = KernelStore::open(&home, Redactor::default()).unwrap();
+        let store = OwnerStore::open(&home, Redactor::default()).unwrap();
         let mut req = CreateTaskRequest::new("backfill");
         req.repo_path = Some("/tmp/checkout-backfill".to_string());
         let created = store.create_task(&req, None, None, None).unwrap();
@@ -4515,7 +4516,7 @@ mod tests {
             capability: Some("existing_checkout_write".to_string()),
             ..Default::default()
         };
-        let decide_checkout = |store: &KernelStore, summary: &str| {
+        let decide_checkout = |store: &OwnerStore, summary: &str| {
             let approval = store
                 .create_approval(
                     &created.task.id,
@@ -4606,7 +4607,7 @@ mod tests {
             ))
             .unwrap();
         }
-        let store = KernelStore::open(&home, Redactor::default()).unwrap();
+        let store = OwnerStore::open(&home, Redactor::default()).unwrap();
         for (label, id) in [("minted", &minted.id), ("reused", &reused.id)] {
             let row = store.get_approval(id).unwrap().unwrap();
             assert_eq!(
@@ -4677,12 +4678,12 @@ mod tests {
     #[test]
     fn checkout_authorization_reused_grant_revoke_cards_again() {
         use crate::redact::Redactor;
-        use crate::store::KernelStore;
+        use crate::store::OwnerStore;
         let home = std::env::temp_dir().join(format!(
             "kernel-exec-checkout-reuse-{}",
             uuid::Uuid::new_v4()
         ));
-        let store = KernelStore::open(&home, Redactor::default()).unwrap();
+        let store = OwnerStore::open(&home, Redactor::default()).unwrap();
         let mut req = CreateTaskRequest::new("checkout reuse");
         req.repo_path = Some("/tmp/checkout-reuse-revoke".to_string());
         let created = store.create_task(&req, None, None, None).unwrap();
@@ -4757,12 +4758,12 @@ mod tests {
     #[test]
     fn checkout_authorization_narrower_scope_grant_revoke_cards_again() {
         use crate::redact::Redactor;
-        use crate::store::KernelStore;
+        use crate::store::OwnerStore;
         let home = std::env::temp_dir().join(format!(
             "kernel-exec-checkout-narrow-{}",
             uuid::Uuid::new_v4()
         ));
-        let store = KernelStore::open(&home, Redactor::default()).unwrap();
+        let store = OwnerStore::open(&home, Redactor::default()).unwrap();
         let mut req = CreateTaskRequest::new("checkout narrower");
         req.repo_path = Some("/tmp/checkout-narrower".to_string());
         let created = store.create_task(&req, None, None, None).unwrap();

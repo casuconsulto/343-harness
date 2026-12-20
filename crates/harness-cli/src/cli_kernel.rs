@@ -354,7 +354,7 @@ fn print_keyed(mut value: Value, key: &str) {
 /// inspect, and creating them would make "read-only" a lie (lows).
 /// Opens through the store's read-only api; the existence guard
 /// keeps the error honest when there is no state yet.
-fn direct_store() -> anyhow::Result<kernel::KernelStore> {
+fn direct_store() -> anyhow::Result<kernel::ReadOnlyStore> {
     let home = kernel::store::resolve_state_home();
     let db = home.join("kernel.sqlite3");
     if !db.is_file() {
@@ -365,7 +365,7 @@ fn direct_store() -> anyhow::Result<kernel::KernelStore> {
     }
     // Truly read-only open (lane B): no create, no migrate, no
     // WAL checkpoint writes from inspection.
-    Ok(kernel::KernelStore::open_read_only(
+    Ok(kernel::ReadOnlyStore::open_read_only(
         &home,
         kernel::redact::Redactor::new(Vec::new()),
     )?)

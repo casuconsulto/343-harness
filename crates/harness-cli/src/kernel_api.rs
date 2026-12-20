@@ -66,7 +66,7 @@ pub(crate) fn cap_text(text: &str, max_chars: usize) -> String {
 
 fn redact(state: &AppState, text: &str) -> String {
     cap_text(
-        &state.kernel.store().redactor().redact(text),
+        &state.kernel.owner_store().redactor().redact(text),
         MAX_ERROR_CHARS,
     )
 }
@@ -126,7 +126,7 @@ fn store_error_response_for_run(state: &AppState, e: StoreError, run_id: Option<
         StoreError::InvalidTransition(msg) => {
             let mut extra = json!({});
             if let Some(run_id) = run_id {
-                if let Ok(Some(run)) = state.kernel.store().get_run(run_id) {
+                if let Ok(Some(run)) = state.kernel.owner_store().get_run(run_id) {
                     extra = json!({
                         "run_id": run.id,
                         "current_status": run.status,
@@ -219,7 +219,7 @@ fn with_timestamps(mut value: Value) -> Value {
 fn row_json(state: &AppState, value: Value) -> Value {
     state
         .kernel
-        .store()
+        .owner_store()
         .redactor()
         .redact_value(&with_timestamps(value))
 }
@@ -502,7 +502,7 @@ fn parse_http_create_task(state: &AppState, body: &Value) -> Result<CreateTaskRe
 
     // Verification: unknown keys rejected (the B5 `command` shape
     // fails loudly here), exactly one of argv/shell, redacted.
-    let redactor = state.kernel.store().redactor().clone();
+    let redactor = state.kernel.owner_store().redactor().clone();
     let mut verification = Vec::new();
     if let Some(items) = obj.get("verification") {
         let Some(items) = items.as_array() else {
@@ -759,6 +759,9 @@ fn parse_http_create_task(state: &AppState, body: &Value) -> Result<CreateTaskRe
         minimum_context_tokens: opt_u64("minimum_context_tokens")?,
         max_attempts: opt_u64("max_attempts")?,
         requested_model: opt_string("requested_model")?,
+        // Operator-created http roots default allow (slice 2
+        // §6.4); parsing a client-supplied policy is lane B.
+        child_policy: kernel::ChildPolicy::Allow,
     })
 }
 
@@ -808,7 +811,7 @@ pub async fn handle_list_tasks(
     }
     match state
         .kernel
-        .store()
+        .owner_store()
         .list_tasks(q.status.as_deref(), limit(&q))
     {
         Ok(tasks) => Json(json!({
@@ -827,11 +830,11 @@ pub async fn handle_get_task(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    match state.kernel.store().get_task(&task_id) {
+    match state.kernel.owner_store().get_task(&task_id) {
         Ok(Some(task)) => {
             let runs = state
                 .kernel
-                .store()
+                .owner_store()
                 .runs_for_task(&task_id)
                 .unwrap_or_default();
             Json(json!({
@@ -916,7 +919,7 @@ fn resume_guard(state: &AppState, run: &RunRow, force: bool) -> Option<Response>
         ));
     }
     // One live run per task: a sibling non-terminal run blocks resume.
-    if let Ok(runs) = state.kernel.store().runs_for_task(&run.task_id) {
+    if let Ok(runs) = state.kernel.owner_store().runs_for_task(&run.task_id) {
         if let Some(active) = runs
             .iter()
             .find(|r| r.id != run.id && RESUME_BLOCKED.contains(&r.status.as_str()))
@@ -961,7 +964,7 @@ async fn resume_run_response(
     // naming status/transitions; with a key the store guard
     // still refuses non-replay resumes.
     if key.is_none() {
-        let from = match state.kernel.store().get_run(from_run_id) {
+        let from = match state.kernel.owner_store().get_run(from_run_id) {
             Ok(Some(run)) => run,
             Ok(None) => {
                 return store_error_response(
@@ -1022,7 +1025,7 @@ pub async fn handle_queue_task_run(
         // call below still receives the original request
         // (from_run_id as sent) and resolves authoritatively.
         let source = match &req.from_run_id {
-            Some(id) => match state.kernel.store().get_run(id) {
+            Some(id) => match state.kernel.owner_store().get_run(id) {
                 Ok(Some(run)) if run.task_id == task_id => Some(run),
                 Ok(Some(_)) => {
                     return api_error(
@@ -1038,7 +1041,7 @@ pub async fn handle_queue_task_run(
                 }
                 Err(e) => return store_error_response(&state, e),
             },
-            None => match state.kernel.store().runs_for_task(&task_id) {
+            None => match state.kernel.owner_store().runs_for_task(&task_id) {
                 Ok(runs) => runs.into_iter().last(),
                 Err(e) => return store_error_response(&state, e),
             },
@@ -1106,7 +1109,7 @@ pub async fn handle_list_runs(
     }
     match state
         .kernel
-        .store()
+        .owner_store()
         .list_runs(q.status.as_deref(), q.task_id.as_deref(), limit(&q))
     {
         Ok(runs) => Json(json!({
@@ -1125,7 +1128,7 @@ pub async fn handle_get_run(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    let store = state.kernel.store();
+    let store = state.kernel.owner_store();
     match store.get_run(&run_id) {
         Ok(Some(run)) => {
             let value = json!({
@@ -1138,7 +1141,7 @@ pub async fn handle_get_run(
                 "pending_approval": store.pending_approval_for_run(&run_id).ok().flatten(),
                 "grants": store.grants_for(&run.task_id, &run_id).unwrap_or_default(),
             });
-            Json(state.kernel.store().redactor().redact_value(&value)).into_response()
+            Json(state.kernel.owner_store().redactor().redact_value(&value)).into_response()
         }
         Ok(None) => store_error_response(&state, StoreError::NotFound(format!("run {run_id}"))),
         Err(e) => store_error_response(&state, e),
@@ -1156,7 +1159,7 @@ pub async fn handle_run_events(
     }
     match state
         .kernel
-        .store()
+        .owner_store()
         .events_after(q.after_seq.unwrap_or(0), Some(&run_id), limit(&q))
     {
         Ok(events) => Json(json!({
@@ -1178,7 +1181,7 @@ pub async fn handle_events(
     }
     match state
         .kernel
-        .store()
+        .owner_store()
         .events_after(q.after_seq.unwrap_or(0), None, limit(&q))
     {
         Ok(events) => Json(json!({
@@ -1272,7 +1275,7 @@ pub async fn handle_events_stream(
                         st,
                     ));
                 }
-                match st.state.kernel.store().events_after(st.seq, None, 100) {
+                match st.state.kernel.owner_store().events_after(st.seq, None, 100) {
                     Ok(events) => {
                         st.consecutive_errors = 0;
                         if events.is_empty() {
@@ -1398,7 +1401,7 @@ pub async fn handle_list_approvals(
     }
     match state
         .kernel
-        .store()
+        .owner_store()
         .list_approvals(q.status.as_deref(), limit(&q))
     {
         Ok(approvals) => Json(json!({
@@ -1455,7 +1458,7 @@ fn grant_expiry_for_approval(state: &AppState, approval_id: &str) -> Option<i64>
     // exact provenance: the approval row persists the minted OR
     // reused grant_id, so reused grants (whose approval_id points
     // at an earlier decision) still read back their expiry.
-    let store = state.kernel.store();
+    let store = state.kernel.owner_store();
     let grant_id = store.get_approval(approval_id).ok()??.grant_id?;
     store.get_grant(&grant_id).ok()??.expires_at_ms
 }
@@ -1557,7 +1560,7 @@ pub async fn handle_decide_approval(
     }
     // Decided scope must be a subset of the requested scope (H2).
     if let Some(decided) = &req.grant_scope {
-        match state.kernel.store().get_approval(&approval_id) {
+        match state.kernel.owner_store().get_approval(&approval_id) {
             Ok(Some(approval)) => {
                 let requested: GrantScope =
                     serde_json::from_str(&approval.requested_scope_json).unwrap_or_default();
@@ -1657,8 +1660,8 @@ pub async fn handle_list_grants(
         .filter(|s| !s.is_empty());
     let run_id = q.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let grants = match (task_id, run_id) {
-        (Some(task_id), Some(run_id)) => state.kernel.store().grants_for(task_id, run_id),
-        (None, None) => state.kernel.store().list_grants(1000),
+        (Some(task_id), Some(run_id)) => state.kernel.owner_store().grants_for(task_id, run_id),
+        (None, None) => state.kernel.owner_store().list_grants(1000),
         _ => {
             return bad_request(
                 &state,
@@ -1770,7 +1773,7 @@ pub async fn handle_get_artifact(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    match state.kernel.store().get_artifact(&artifact_id) {
+    match state.kernel.owner_store().get_artifact(&artifact_id) {
         Ok(Some(artifact)) => Json(json!({
             "artifact": row_json(&state, serde_json::to_value(&artifact).unwrap_or(json!({})))
         }))
@@ -1791,7 +1794,7 @@ pub async fn handle_artifact_content(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    match state.kernel.store().read_artifact_bytes(&artifact_id) {
+    match state.kernel.owner_store().read_artifact_bytes(&artifact_id) {
         Ok(Some((artifact, bytes))) => (
             StatusCode::OK,
             [
@@ -1821,7 +1824,7 @@ pub async fn handle_get_process(
         return resp;
     }
     match state.kernel.process_poll(&process_id) {
-        Ok(value) => Json(state.kernel.store().redactor().redact_value(&value)).into_response(),
+        Ok(value) => Json(state.kernel.owner_store().redactor().redact_value(&value)).into_response(),
         Err(_) => api_error(
             &state,
             StatusCode::NOT_FOUND,
@@ -1867,7 +1870,7 @@ pub async fn handle_process_input(
             if let Some(obj) = value.as_object_mut() {
                 obj.insert("idempotency_key".to_string(), json!(key));
             }
-            Json(state.kernel.store().redactor().redact_value(&value)).into_response()
+            Json(state.kernel.owner_store().redactor().redact_value(&value)).into_response()
         }
         Err(e) => api_error(
             &state,
@@ -1900,7 +1903,7 @@ pub async fn handle_process_kill(
             if let Some(obj) = value.as_object_mut() {
                 obj.insert("idempotency_key".to_string(), json!(key));
             }
-            Json(state.kernel.store().redactor().redact_value(&value)).into_response()
+            Json(state.kernel.owner_store().redactor().redact_value(&value)).into_response()
         }
         Err(e) => api_error(
             &state,
@@ -1947,7 +1950,7 @@ pub async fn handle_cleanup_run(
             }
         },
     };
-    match state.kernel.store().get_run(&run_id) {
+    match state.kernel.owner_store().get_run(&run_id) {
         Ok(Some(run)) => {
             if RESUME_BLOCKED.contains(&run.status.as_str()) {
                 return api_error(
@@ -1992,19 +1995,19 @@ pub async fn handle_export_run_session(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    match state.kernel.store().get_run(&run_id) {
+    match state.kernel.owner_store().get_run(&run_id) {
         Ok(Some(_)) => {}
         Ok(None) => {
             return store_error_response(&state, StoreError::NotFound(format!("run {run_id}")));
         }
         Err(e) => return store_error_response(&state, e),
     }
-    match state.kernel.store().load_checkpoint(&run_id) {
+    match state.kernel.owner_store().load_checkpoint(&run_id) {
         Ok(Some(checkpoint)) => {
             let session: Value = serde_json::from_str(&checkpoint).unwrap_or(json!({}));
             Json(json!({
                 "run_id": run_id,
-                "session": state.kernel.store().redactor().redact_value(&session),
+                "session": state.kernel.owner_store().redactor().redact_value(&session),
             }))
             .into_response()
         }
@@ -2026,7 +2029,7 @@ pub async fn handle_kernel_health(State(state): State<AppState>, headers: Header
     Json(
         state
             .kernel
-            .store()
+            .owner_store()
             .redactor()
             .redact_value(&state.kernel.health()),
     )
@@ -2046,7 +2049,7 @@ pub async fn handle_kernel_recover_dry_run(
     if let Some(obj) = value.as_object_mut() {
         obj.insert("dry_run".to_string(), json!(true));
     }
-    Json(state.kernel.store().redactor().redact_value(&value)).into_response()
+    Json(state.kernel.owner_store().redactor().redact_value(&value)).into_response()
 }
 
 // ---- web ui compatibility ------------------------------------------
@@ -2081,10 +2084,10 @@ pub(crate) async fn sync_session_from_checkpoint(
 ) -> Option<agy_session::models::CanonicalSession> {
     let run = state
         .kernel
-        .store()
+        .owner_store()
         .latest_run_for_session(session_id)
         .ok()??;
-    let checkpoint = state.kernel.store().load_checkpoint(&run.id).ok()??;
+    let checkpoint = state.kernel.owner_store().load_checkpoint(&run.id).ok()??;
     let session: agy_session::models::CanonicalSession = serde_json::from_str(&checkpoint).ok()?;
     if session.session_id != session_id {
         return None;
@@ -2095,7 +2098,7 @@ pub(crate) async fn sync_session_from_checkpoint(
         .await
         .insert(session_id.to_string(), session.clone());
     let _ = save_session_redacted(&session, &|text| {
-        state.kernel.store().redactor().redact(text)
+        state.kernel.owner_store().redactor().redact(text)
     });
     Some(session)
 }
@@ -2119,20 +2122,20 @@ fn web_turn_response(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
-            let run = kernel.store().get_run(&run_id).ok().flatten();
+            let run = kernel.owner_store().get_run(&run_id).ok().flatten();
             match run {
                 Some(run)
                     if run_is_terminal(&run.status)
                         || run.status == "needs_attention"
                         || run.status == "interrupted" =>
                 {
-                    if let Ok(Some(checkpoint)) = kernel.store().load_checkpoint(&run_id) {
+                    if let Ok(Some(checkpoint)) = kernel.owner_store().load_checkpoint(&run_id) {
                         if let Ok(session) = serde_json::from_str::<
                             agy_session::models::CanonicalSession,
                         >(&checkpoint)
                         {
                             let _ = save_session_redacted(&session, &|text| {
-                                kernel.store().redactor().redact(text)
+                                kernel.owner_store().redactor().redact(text)
                             });
                             sessions
                                 .lock()
@@ -2243,6 +2246,9 @@ pub async fn handle_agent_turn_compat(
         grant_expires_at_ms: None,
         seed_session_json: seed,
         session_id: Some(req.session_id.clone()),
+        // Web turns cannot render a tree yet: deny spawning
+        // until the ui can (slice 2 §6.4).
+        child_policy: kernel::ChildPolicy::Deny,
         ..Default::default()
     };
     // Replay before every pre-guard and before any grant mint
@@ -2253,11 +2259,11 @@ pub async fn handle_agent_turn_compat(
     // the currently active checkout grant, without minting.
     if let Some(key_str) = key.as_deref() {
         if !state.kernel.is_closed() {
-            match state.kernel.store().create_task_replay(&create, key_str) {
+            match state.kernel.owner_store().create_task_replay(&create, key_str) {
                 Ok(Some(created)) => {
                     let (approval_mode, turn_grants) = match state
                         .kernel
-                        .store()
+                        .owner_store()
                         .active_checkout_grant("existing_checkout_write", &canonical_workspace)
                     {
                         Ok(Some(grant)) => (
@@ -2286,7 +2292,7 @@ pub async fn handle_agent_turn_compat(
     // Active-turn guard for unkeyed turns (keyed fresh turns
     // hit the store's SessionConflict transactionally).
     if key.is_none() {
-        if let Ok(Some(active)) = state.kernel.store().active_run_for_session(&req.session_id) {
+        if let Ok(Some(active)) = state.kernel.owner_store().active_run_for_session(&req.session_id) {
             return api_error(
                 &state,
                 StatusCode::CONFLICT,
@@ -2336,7 +2342,7 @@ pub async fn handle_agent_turn_compat(
         tools::gate::PermissionPolicy::Ask => {
             match state
                 .kernel
-                .store()
+                .owner_store()
                 .active_checkout_grant("existing_checkout_write", &canonical_workspace)
             {
                 Ok(Some(grant)) => (
@@ -2365,7 +2371,7 @@ pub async fn handle_agent_turn_compat(
             if matches!(e, StoreError::SessionConflict { .. }) {
                 return store_error_response(&state, e);
             }
-            if let Ok(Some(active)) = state.kernel.store().active_run_for_session(&req.session_id) {
+            if let Ok(Some(active)) = state.kernel.owner_store().active_run_for_session(&req.session_id) {
                 if matches!(
                     e,
                     StoreError::Conflict(_) | StoreError::InvalidTransition(_)
@@ -2433,7 +2439,7 @@ fn translate_event(state: &AppState, event: &EventRow) -> Option<Value> {
                 .unwrap_or("");
             let approval = state
                 .kernel
-                .store()
+                .owner_store()
                 .get_approval(approval_id)
                 .ok()
                 .flatten();
@@ -2528,7 +2534,7 @@ pub async fn handle_agent_events_compat(
     let run_id = q.turn_id.clone();
     if state
         .kernel
-        .store()
+        .owner_store()
         .get_run(&run_id)
         .ok()
         .flatten()
@@ -2605,7 +2611,7 @@ pub async fn handle_agent_events_compat(
                 match st
                     .state
                     .kernel
-                    .store()
+                    .owner_store()
                     .events_after(st.seq, Some(&st.run_id), 500)
                 {
                     Ok(events) => {
@@ -2634,7 +2640,7 @@ pub async fn handle_agent_events_compat(
                         }
                     }
                 }
-                let run = st.state.kernel.store().get_run(&st.run_id).ok().flatten();
+                let run = st.state.kernel.owner_store().get_run(&st.run_id).ok().flatten();
                 match run {
                     Some(run)
                         if run_is_terminal(&run.status)
@@ -2732,7 +2738,7 @@ pub async fn handle_agent_approve_compat(
             );
         }
     };
-    let approval = match state.kernel.store().get_approval(&approval_id) {
+    let approval = match state.kernel.owner_store().get_approval(&approval_id) {
         Ok(Some(a)) => a,
         Ok(None) => {
             return api_error(
@@ -3245,12 +3251,12 @@ mod tests {
         assert_eq!(value["grants"], json!([]));
         let task_id = value["task_id"].as_str().unwrap();
         let run_id = value["run_id"].as_str().unwrap();
-        let grants = state.kernel.store().grants_for(task_id, run_id).unwrap();
+        let grants = state.kernel.owner_store().grants_for(task_id, run_id).unwrap();
         assert!(
             grants.is_empty(),
             "web turn must not self-grant: {grants:?}"
         );
-        let task = state.kernel.store().get_task(task_id).unwrap().unwrap();
+        let task = state.kernel.owner_store().get_task(task_id).unwrap().unwrap();
         assert_eq!(task.source_kind, "web");
         assert_eq!(task.workspace_mode, "existing_checkout");
     }
@@ -3429,7 +3435,7 @@ mod tests {
         let (status, value) = body_json(resp).await;
         assert_eq!(status, StatusCode::OK, "{value}");
         assert_eq!(value["approval"]["decided_by"], "http");
-        let grants = state.kernel.store().list_grants(10).unwrap();
+        let grants = state.kernel.owner_store().list_grants(10).unwrap();
         assert_eq!(grants.len(), 1);
         assert!(grants[0].expires_at_ms.is_some());
         assert!(grants[0].task_id.is_none() && grants[0].run_id.is_none());
@@ -3538,7 +3544,7 @@ mod tests {
         .await;
         let (status, value) = body_json(resp).await;
         assert_eq!(status, StatusCode::CREATED, "{value}");
-        let grants = state.kernel.store().list_grants(10).unwrap();
+        let grants = state.kernel.owner_store().list_grants(10).unwrap();
         assert_eq!(grants.len(), 1);
         assert!(grants[0].task_id.is_none() && grants[0].run_id.is_none());
         assert!(grants[0].expires_at_ms.is_some());
@@ -3551,7 +3557,7 @@ mod tests {
         .await;
         let (status, value) = body_json(resp).await;
         assert!(status.is_success(), "{value}");
-        assert_eq!(state.kernel.store().list_grants(10).unwrap().len(), 1);
+        assert_eq!(state.kernel.owner_store().list_grants(10).unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -3609,7 +3615,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{value}");
         assert_eq!(value["scope"], "checkout");
         assert!(value["event_seq"].as_i64().is_some());
-        let grants = state.kernel.store().list_grants(10).unwrap();
+        let grants = state.kernel.owner_store().list_grants(10).unwrap();
         assert_eq!(grants.len(), 1);
         assert!(grants[0].task_id.is_none());
         // Deciding again: not pending, error not latest.
@@ -3686,7 +3692,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{value}");
         assert_eq!(value["approval_mode"], "checkout_grant_24h");
         assert_eq!(value["grants"].as_array().unwrap().len(), 1);
-        let grants = state.kernel.store().list_grants(10).unwrap();
+        let grants = state.kernel.owner_store().list_grants(10).unwrap();
         assert_eq!(grants.len(), 1);
         assert_eq!(grants[0].source, "web_ui_yes");
         assert!(grants[0].task_id.is_none() && grants[0].expires_at_ms.is_some());
@@ -3847,7 +3853,7 @@ mod tests {
         assert_eq!(second["event_seq"], first["event_seq"]);
         assert_eq!(second["grant_expires_at_ms"], first["grant_expires_at_ms"]);
         assert_eq!(
-            state.kernel.store().list_grants(10).unwrap().len(),
+            state.kernel.owner_store().list_grants(10).unwrap().len(),
             1,
             "retry must not mint a second grant"
         );
@@ -3889,7 +3895,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{second}");
         assert_eq!(second["event_seq"], first["event_seq"]);
         assert_eq!(second["grant_expires_at_ms"], first["grant_expires_at_ms"]);
-        assert_eq!(state.kernel.store().list_grants(10).unwrap().len(), 1);
+        assert_eq!(state.kernel.owner_store().list_grants(10).unwrap().len(), 1);
         // Honesty: a keyed deny after the approve landed does
         // not claim ok:true.
         let resp = handle_agent_approve_compat(
@@ -3962,7 +3968,7 @@ mod tests {
             .unwrap()
             .contains("per-invocation re-grant"));
         let turn_id = value["turn_id"].as_str().unwrap().to_string();
-        let grants = state.kernel.store().list_grants(10).unwrap();
+        let grants = state.kernel.owner_store().list_grants(10).unwrap();
         assert_eq!(grants.len(), 1);
         let resp = handle_revoke_grant(
             AxumState(state.clone()),
@@ -3982,7 +3988,7 @@ mod tests {
             "revoke wins on replay"
         );
         assert_eq!(
-            state.kernel.store().list_grants(10).unwrap().len(),
+            state.kernel.owner_store().list_grants(10).unwrap().len(),
             1,
             "replay must not mint a fresh --yes grant"
         );
@@ -3998,7 +4004,7 @@ mod tests {
         let (status, value) = body_json(resp).await;
         assert_eq!(status, StatusCode::OK, "{value}");
         assert_eq!(value["approval_mode"], "checkout_grant_24h");
-        assert_eq!(state.kernel.store().list_grants(10).unwrap().len(), 2);
+        assert_eq!(state.kernel.owner_store().list_grants(10).unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -4065,7 +4071,7 @@ mod tests {
         // Wait for the required process to fail and settle.
         let mut process = None;
         for _ in 0..300 {
-            let processes = state.kernel.store().processes_for_task(&task_id).unwrap();
+            let processes = state.kernel.owner_store().processes_for_task(&task_id).unwrap();
             if let Some(p) = processes
                 .into_iter()
                 .find(|p| p.required_for_completion && p.status == "exited")
@@ -4254,7 +4260,7 @@ mod tests {
     /// command surface, since store() is read-only now.
     async fn wait_pending_approval(state: &AppState, run_id: &str) -> ApprovalRow {
         for _ in 0..200 {
-            if let Ok(Some(approval)) = state.kernel.store().pending_approval_for_run(run_id) {
+            if let Ok(Some(approval)) = state.kernel.owner_store().pending_approval_for_run(run_id) {
                 return approval;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -4357,7 +4363,7 @@ mod tests {
 
         let mut final_status = String::new();
         for _ in 0..300 {
-            let run = state.kernel.store().get_run(&run_id).unwrap().unwrap();
+            let run = state.kernel.owner_store().get_run(&run_id).unwrap().unwrap();
             final_status = run.status.clone();
             if kernel::model::run_is_terminal(&run.status)
                 || matches!(
@@ -4371,7 +4377,7 @@ mod tests {
         }
         let events = state
             .kernel
-            .store()
+            .owner_store()
             .events_after(0, Some(&run_id), 200)
             .unwrap();
         assert_eq!(
@@ -4380,7 +4386,7 @@ mod tests {
             "events: {:?}",
             events.iter().map(|e| &e.kind).collect::<Vec<_>>()
         );
-        let verifications = state.kernel.store().verifications_for_run(&run_id).unwrap();
+        let verifications = state.kernel.owner_store().verifications_for_run(&run_id).unwrap();
         assert_eq!(verifications.len(), 1);
         assert!(verifications[0].required);
         state.kernel.shutdown().await.unwrap();

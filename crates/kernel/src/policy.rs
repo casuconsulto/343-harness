@@ -587,6 +587,7 @@ mod tests {
             expires_at_ms: Some(24 * 60 * 60 * 1000),
             revoked_at_ms: None,
             created_at_ms: 0,
+            inherited_from_grant_id: None,
         };
         let inside = GrantScope {
             tool_name: Some("write_file".into()),
@@ -621,6 +622,7 @@ mod tests {
             expires_at_ms,
             revoked_at_ms: None,
             created_at_ms,
+            inherited_from_grant_id: None,
         };
         let checkout = GrantScope {
             capability: Some("existing_checkout_write".into()),
@@ -691,6 +693,7 @@ mod tests {
             expires_at_ms: Some(24 * 60 * 60 * 1000),
             revoked_at_ms: None,
             created_at_ms: 0,
+            inherited_from_grant_id: None,
         };
         for (command, risk) in [
             (

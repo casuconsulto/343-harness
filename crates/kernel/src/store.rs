@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE IF NOT EXISTS tasks(
@@ -196,6 +196,46 @@ CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, expires_at_
 CREATE INDEX IF NOT EXISTS idx_artifacts_run ON artifacts(run_id, kind, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_processes_run ON processes(run_id, status);
 CREATE INDEX IF NOT EXISTS idx_verifications_run ON verifications(run_id, status);
+"#;
+
+/// Slice 2 schema v2 (spec §5.1/§8.2/§14): tree columns on
+/// `tasks`, grant-inheritance provenance on `grants`, and the
+/// `budget_reservations` ledger. Applied additively: columns
+/// are added only when missing (sqlite has no ADD COLUMN IF
+/// NOT EXISTS), existing tasks backfill as roots, and every
+/// existing task gains a root budget reservation. The literal
+/// is the checksum input; the ALTERs below are derived from
+/// the column list in `apply_migration_2`, kept in sync by the
+/// v2 object verification.
+const MIGRATION_2: &str = r#"
+ALTER TABLE tasks ADD COLUMN parent_task_id TEXT REFERENCES tasks(id);
+ALTER TABLE tasks ADD COLUMN parent_run_id TEXT REFERENCES runs(id);
+ALTER TABLE tasks ADD COLUMN root_task_id TEXT;
+ALTER TABLE tasks ADD COLUMN depth INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN spawn_seq INTEGER;
+ALTER TABLE tasks ADD COLUMN role TEXT;
+ALTER TABLE tasks ADD COLUMN brief_artifact_id TEXT REFERENCES artifacts(id);
+ALTER TABLE tasks ADD COLUMN budget_allocation_json TEXT;
+ALTER TABLE tasks ADD COLUMN child_policy TEXT NOT NULL DEFAULT 'allow';
+ALTER TABLE tasks ADD COLUMN integration_status TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE grants ADD COLUMN inherited_from_grant_id TEXT REFERENCES grants(id);
+CREATE TABLE IF NOT EXISTS budget_reservations(
+  id TEXT PRIMARY KEY,
+  root_task_id TEXT NOT NULL REFERENCES tasks(id),
+  task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+  parent_task_id TEXT REFERENCES tasks(id),
+  allocated_json TEXT NOT NULL,
+  consumed_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_root ON tasks(root_task_id, depth, spawn_seq);
+CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id, spawn_seq);
+CREATE INDEX IF NOT EXISTS idx_tasks_parent_run ON tasks(parent_run_id);
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_root ON budget_reservations(root_task_id, status);
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_parent ON budget_reservations(parent_task_id, status);
+CREATE INDEX IF NOT EXISTS idx_grants_inherited_from ON grants(inherited_from_grant_id);
 "#;
 
 #[derive(Debug)]
@@ -444,11 +484,18 @@ enum StoreAccess {
     Internal,
 }
 
+/// The store core. Crate-private since slice 2 (§13 store
+/// type split): outside the kernel crate the only handles are
+/// `OwnerStore` (full mutators, daemon owner) and
+/// `ReadOnlyStore` (queries only, the only handle
+/// child-adjacent code may hold). Inside the crate the core
+/// is still shared by executor/process/scheduler through
+/// `OwnerStore` clones with access-level gating below.
 #[derive(Clone)]
-pub struct KernelStore {
+pub(crate) struct KernelStore {
     conn: Arc<Mutex<Connection>>,
-    home: PathBuf,
-    redactor: Redactor,
+    pub(crate) home: PathBuf,
+    pub(crate) redactor: Redactor,
     /// Single-instance lock, shared by clones. `None` for
     /// read-only opens and after `release_instance_lock`.
     instance_lock: Arc<Mutex<Option<InstanceLock>>>,
@@ -456,6 +503,12 @@ pub struct KernelStore {
     /// binary's constant.
     db_schema_version: i64,
     access: StoreAccess,
+    /// Kernel config (child caps etc.), shared by clones so
+    /// `KernelBuilder` setting it once reaches every clone.
+    /// Spawn/budget transactions read caps from here: caps are
+    /// enforced in the store transaction, never executor-side
+    /// (spec §5.2).
+    kernel_config: Arc<Mutex<KernelConfig>>,
     /// Shared generation flag: set at shutdown/Drop start.
     /// External clones refuse mutations from that moment.
     closed: Arc<AtomicBool>,
@@ -465,12 +518,1167 @@ pub struct KernelStore {
     sealed: Arc<AtomicBool>,
 }
 
+/// Full-authority store handle (slice 2 §13): the daemon
+/// owner's surface. Forwards the crate-private core's full
+/// surface explicitly (no Deref: a deref would leak the core
+/// type and its Clone). This type must never be handed to
+/// child-adjacent code; they get `ReadOnlyStore`. Mutations
+/// still obey the generation gates (closed/sealed/read-only
+/// access level inside the core clone).
+#[derive(Clone)]
+pub struct OwnerStore {
+    inner: KernelStore,
+}
+
+impl OwnerStore {
+    pub fn open(home: &Path, redactor: Redactor) -> Result<Self> {
+        Ok(Self {
+            inner: KernelStore::open(home, redactor)?,
+        })
+    }
+
+    pub fn open_with_config(home: &Path, redactor: Redactor, config: KernelConfig) -> Result<Self> {
+        Ok(Self {
+            inner: KernelStore::open_with_config(home, redactor, config)?,
+        })
+    }
+
+    pub(crate) fn from_inner(inner: KernelStore) -> Self {
+        Self { inner }
+    }
+
+    pub(crate) fn internal_clone(&self) -> Self {
+        Self {
+            inner: self.inner.internal_clone(),
+        }
+    }
+    pub(crate) fn external_clone(&self) -> Self {
+        Self {
+            inner: self.inner.external_clone(),
+        }
+    }
+    pub(crate) fn close_for_shutdown(&self) {
+        self.inner.close_for_shutdown()
+    }
+    pub(crate) fn release_instance_lock(&self) {
+        self.inner.release_instance_lock()
+    }
+    pub(crate) fn acquire_instance_lock(&self) -> Result<()> {
+        self.inner.acquire_instance_lock()
+    }
+
+    /// Downgrade to the children-safe query handle. There is
+    /// no upgrade path back.
+    pub fn read_only_view(&self) -> ReadOnlyStore {
+        ReadOnlyStore {
+            inner: self.inner.read_only_view(),
+        }
+    }
+
+    pub fn home(&self) -> &Path {
+        self.inner.home()
+    }
+    pub fn redactor(&self) -> &Redactor {
+        self.inner.redactor()
+    }
+    pub fn schema_version(&self) -> i64 {
+        self.inner.schema_version()
+    }
+    pub fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+    pub fn instance_lock_holder_pid(&self) -> Option<u32> {
+        self.inner.instance_lock_holder_pid()
+    }
+    pub fn kernel_config(&self) -> KernelConfig {
+        self.inner.kernel_config()
+    }
+    pub fn set_kernel_config(&self, config: KernelConfig) {
+        self.inner.set_kernel_config(config)
+    }
+    pub fn command_request_hash(parts: &[&str]) -> String {
+        KernelStore::command_request_hash(parts)
+    }
+
+    // Full core surface, forwarded explicitly. Keep in sync
+    // when adding store methods (a missing forward is a
+    // compile error at the call site, never a silent
+    // capability gap).
+    pub fn append_event(
+        &self,
+        task_id: Option<&str>,
+        run_id: Option<&str>,
+        kind: &str,
+        actor_kind: &str,
+        payload: Value,
+    ) -> StoreResult<i64> {
+        self.inner
+            .append_event(task_id, run_id, kind, actor_kind, payload)
+    }
+    pub fn create_task_replay(
+        &self,
+        req: &CreateTaskRequest,
+        idempotency_key: &str,
+    ) -> StoreResult<Option<CreatedTask>> {
+        self.inner.create_task_replay(req, idempotency_key)
+    }
+    pub fn create_task(
+        &self,
+        req: &CreateTaskRequest,
+        idempotency_key: Option<&str>,
+        repo_key: Option<&str>,
+        base_commit: Option<&str>,
+    ) -> StoreResult<CreatedTask> {
+        self.inner
+            .create_task(req, idempotency_key, repo_key, base_commit)
+    }
+    pub fn get_task(&self, id: &str) -> StoreResult<Option<TaskRow>> {
+        self.inner.get_task(id)
+    }
+    pub fn get_run(&self, id: &str) -> StoreResult<Option<RunRow>> {
+        self.inner.get_run(id)
+    }
+    pub fn list_tasks(&self, status: Option<&str>, limit: i64) -> StoreResult<Vec<TaskRow>> {
+        self.inner.list_tasks(status, limit)
+    }
+    pub fn list_runs(
+        &self,
+        status: Option<&str>,
+        task_id: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<RunRow>> {
+        self.inner.list_runs(status, task_id, limit)
+    }
+    pub fn runs_for_task(&self, task_id: &str) -> StoreResult<Vec<RunRow>> {
+        self.inner.runs_for_task(task_id)
+    }
+    pub fn events_after(
+        &self,
+        after_seq: i64,
+        run_id: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<EventRow>> {
+        self.inner.events_after(after_seq, run_id, limit)
+    }
+    pub fn latest_event_seq(&self) -> StoreResult<i64> {
+        self.inner.latest_event_seq()
+    }
+    pub fn transition_run(
+        &self,
+        run_id: &str,
+        new_status: &str,
+        actor_kind: &str,
+        reason: &str,
+        extra: Value,
+    ) -> StoreResult<RunRow> {
+        self.inner
+            .transition_run(run_id, new_status, actor_kind, reason, extra)
+    }
+    pub fn update_run_fields(
+        &self,
+        run_id: &str,
+        worktree_path: Option<&str>,
+        workspace_path: Option<&str>,
+        branch_name: Option<&str>,
+        base_commit: Option<&str>,
+        head_commit: Option<&str>,
+        result_summary: Option<&str>,
+        failure: Option<(&str, &str)>,
+        usage_json: Option<&str>,
+    ) -> StoreResult<()> {
+        self.inner.update_run_fields(
+            run_id,
+            worktree_path,
+            workspace_path,
+            branch_name,
+            base_commit,
+            head_commit,
+            result_summary,
+            failure,
+            usage_json,
+        )
+    }
+    pub fn save_checkpoint(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        session_json: &str,
+    ) -> StoreResult<i64> {
+        self.inner.save_checkpoint(run_id, task_id, session_json)
+    }
+    pub fn load_checkpoint(&self, run_id: &str) -> StoreResult<Option<String>> {
+        self.inner.load_checkpoint(run_id)
+    }
+    pub fn reconcile_cancel_requested(&self) -> StoreResult<Vec<String>> {
+        self.inner.reconcile_cancel_requested()
+    }
+    pub fn writing_slot_available(
+        &self,
+        run_id: &str,
+        max_writing_per_repo: usize,
+    ) -> StoreResult<bool> {
+        self.inner
+            .writing_slot_available(run_id, max_writing_per_repo)
+    }
+    pub fn writing_active_count(&self, run_id: &str) -> StoreResult<i64> {
+        self.inner.writing_active_count(run_id)
+    }
+    pub fn try_admit_run(
+        &self,
+        run_id: &str,
+        target_status: &str,
+        worker_id: &str,
+        boot_id: &str,
+        lease_ms: i64,
+        max_concurrent_runs: usize,
+        max_writing_per_repo: usize,
+        reason: &str,
+    ) -> StoreResult<Admission> {
+        self.inner.try_admit_run(
+            run_id,
+            target_status,
+            worker_id,
+            boot_id,
+            lease_ms,
+            max_concurrent_runs,
+            max_writing_per_repo,
+            reason,
+        )
+    }
+    pub fn claim_next_run(
+        &self,
+        worker_id: &str,
+        boot_id: &str,
+        lease_ms: i64,
+        max_concurrent_runs: usize,
+        max_writing_per_repo: usize,
+    ) -> StoreResult<Option<RunRow>> {
+        self.inner.claim_next_run(
+            worker_id,
+            boot_id,
+            lease_ms,
+            max_concurrent_runs,
+            max_writing_per_repo,
+        )
+    }
+    pub fn heartbeat(&self, run_id: &str, lease_ms: i64) -> StoreResult<()> {
+        self.inner.heartbeat(run_id, lease_ms)
+    }
+    pub fn heartbeat_for(&self, run_id: &str, boot_id: &str, lease_ms: i64) -> StoreResult<bool> {
+        self.inner.heartbeat_for(run_id, boot_id, lease_ms)
+    }
+    pub fn active_run_count(&self) -> StoreResult<i64> {
+        self.inner.active_run_count()
+    }
+    pub fn request_cancel(&self, run_id: &str, actor: &str) -> StoreResult<RunRow> {
+        self.inner.request_cancel(run_id, actor)
+    }
+    pub fn request_cancel_with_key(
+        &self,
+        run_id: &str,
+        actor: &str,
+        idempotency_key: Option<&str>,
+    ) -> StoreResult<RunRow> {
+        self.inner
+            .request_cancel_with_key(run_id, actor, idempotency_key)
+    }
+    pub fn request_cancel_with_key_seq(
+        &self,
+        run_id: &str,
+        actor: &str,
+        idempotency_key: Option<&str>,
+    ) -> StoreResult<(RunRow, Option<i64>)> {
+        self.inner
+            .request_cancel_with_key_seq(run_id, actor, idempotency_key)
+    }
+    pub fn message_run(
+        &self,
+        run_id: &str,
+        message: &str,
+        actor: &str,
+        idempotency_key: Option<&str>,
+    ) -> StoreResult<i64> {
+        self.inner
+            .message_run(run_id, message, actor, idempotency_key)
+    }
+    pub fn queue_resume_run(
+        &self,
+        from_run_id: &str,
+        idempotency_key: Option<&str>,
+        fresh_worktree: bool,
+    ) -> StoreResult<(RunRow, bool)> {
+        self.inner
+            .queue_resume_run(from_run_id, idempotency_key, fresh_worktree)
+    }
+    pub fn queue_resume_run_with_options(
+        &self,
+        from_run_id: &str,
+        idempotency_key: Option<&str>,
+        fresh_worktree: bool,
+        force: bool,
+    ) -> StoreResult<(RunRow, bool)> {
+        self.inner.queue_resume_run_with_options(
+            from_run_id,
+            idempotency_key,
+            fresh_worktree,
+            force,
+        )
+    }
+    pub fn queue_resume_run_with_options_seq(
+        &self,
+        from_run_id: &str,
+        idempotency_key: Option<&str>,
+        fresh_worktree: bool,
+        force: bool,
+    ) -> StoreResult<(RunRow, bool, Option<i64>)> {
+        self.inner.queue_resume_run_with_options_seq(
+            from_run_id,
+            idempotency_key,
+            fresh_worktree,
+            force,
+        )
+    }
+    pub fn queue_run_for_task(
+        &self,
+        task_id: &str,
+        from_run_id: Option<&str>,
+        idempotency_key: Option<&str>,
+        fresh_worktree: bool,
+        force: bool,
+    ) -> StoreResult<(RunRow, bool)> {
+        self.inner
+            .queue_run_for_task(task_id, from_run_id, idempotency_key, fresh_worktree, force)
+    }
+    pub fn queue_run_for_task_seq(
+        &self,
+        task_id: &str,
+        from_run_id: Option<&str>,
+        idempotency_key: Option<&str>,
+        fresh_worktree: bool,
+        force: bool,
+    ) -> StoreResult<(RunRow, bool, Option<i64>)> {
+        self.inner.queue_run_for_task_seq(
+            task_id,
+            from_run_id,
+            idempotency_key,
+            fresh_worktree,
+            force,
+        )
+    }
+    pub fn active_run_for_session(&self, session_id: &str) -> StoreResult<Option<RunRow>> {
+        self.inner.active_run_for_session(session_id)
+    }
+    pub fn latest_run_for_session(&self, session_id: &str) -> StoreResult<Option<RunRow>> {
+        self.inner.latest_run_for_session(session_id)
+    }
+    pub fn command_replay(&self, key: &str, request_hash: &str) -> StoreResult<Option<Value>> {
+        self.inner.command_replay(key, request_hash)
+    }
+    pub fn command_record(
+        &self,
+        key: &str,
+        kind: &str,
+        target_id: Option<&str>,
+        request_hash: &str,
+        response: Value,
+    ) -> StoreResult<()> {
+        self.inner
+            .command_record(key, kind, target_id, request_hash, response)
+    }
+    pub fn create_tool_call(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        provider_tool_call_id: Option<&str>,
+        tool_name: &str,
+        arguments: &Value,
+        risk_class: &str,
+    ) -> StoreResult<ToolCallRow> {
+        self.inner.create_tool_call(
+            run_id,
+            task_id,
+            provider_tool_call_id,
+            tool_name,
+            arguments,
+            risk_class,
+        )
+    }
+    pub fn get_tool_call(&self, id: &str) -> StoreResult<Option<ToolCallRow>> {
+        self.inner.get_tool_call(id)
+    }
+    pub fn tool_calls_for_run(&self, run_id: &str) -> StoreResult<Vec<ToolCallRow>> {
+        self.inner.tool_calls_for_run(run_id)
+    }
+    pub fn update_tool_call(
+        &self,
+        id: &str,
+        status: &str,
+        approval_id: Option<&str>,
+        result: Option<&Value>,
+        task_id: &str,
+        run_id: &str,
+        event_kind: Option<&str>,
+        event_payload: Value,
+    ) -> StoreResult<()> {
+        self.inner.update_tool_call(
+            id,
+            status,
+            approval_id,
+            result,
+            task_id,
+            run_id,
+            event_kind,
+            event_payload,
+        )
+    }
+    pub fn create_approval(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        tool_call_id: Option<&str>,
+        kind: &str,
+        summary: &str,
+        detail: Value,
+        requested_scope: &GrantScope,
+        expires_at_ms: Option<i64>,
+    ) -> StoreResult<ApprovalRow> {
+        self.inner.create_approval(
+            task_id,
+            run_id,
+            tool_call_id,
+            kind,
+            summary,
+            detail,
+            requested_scope,
+            expires_at_ms,
+        )
+    }
+    pub fn get_approval(&self, id: &str) -> StoreResult<Option<ApprovalRow>> {
+        self.inner.get_approval(id)
+    }
+    pub fn list_approvals(
+        &self,
+        status: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<ApprovalRow>> {
+        self.inner.list_approvals(status, limit)
+    }
+    pub fn pending_approval_for_run(&self, run_id: &str) -> StoreResult<Option<ApprovalRow>> {
+        self.inner.pending_approval_for_run(run_id)
+    }
+    pub fn reusable_non_tool_approval(
+        &self,
+        run_id: &str,
+        kind: &str,
+        requested_scope_json: &str,
+        detail_json: &str,
+    ) -> StoreResult<Option<ApprovalRow>> {
+        self.inner
+            .reusable_non_tool_approval(run_id, kind, requested_scope_json, detail_json)
+    }
+    pub fn approvals_for_run(&self, run_id: &str) -> StoreResult<Vec<ApprovalRow>> {
+        self.inner.approvals_for_run(run_id)
+    }
+    pub fn decide_approval(
+        &self,
+        approval_id: &str,
+        approve: bool,
+        decided_by: &str,
+        note: Option<&str>,
+        grant_scope: Option<GrantScope>,
+        grant_for: &str,
+        grant_expires_at_ms: Option<i64>,
+    ) -> StoreResult<ApprovalRow> {
+        self.inner.decide_approval(
+            approval_id,
+            approve,
+            decided_by,
+            note,
+            grant_scope,
+            grant_for,
+            grant_expires_at_ms,
+        )
+    }
+    pub fn decide_approval_with_key(
+        &self,
+        approval_id: &str,
+        approve: bool,
+        decided_by: &str,
+        note: Option<&str>,
+        grant_scope: Option<GrantScope>,
+        grant_for: &str,
+        grant_expires_at_ms: Option<i64>,
+        idempotency_key: Option<&str>,
+    ) -> StoreResult<ApprovalRow> {
+        self.inner.decide_approval_with_key(
+            approval_id,
+            approve,
+            decided_by,
+            note,
+            grant_scope,
+            grant_for,
+            grant_expires_at_ms,
+            idempotency_key,
+        )
+    }
+    pub fn decide_approval_with_key_seq(
+        &self,
+        approval_id: &str,
+        approve: bool,
+        decided_by: &str,
+        note: Option<&str>,
+        grant_scope: Option<GrantScope>,
+        grant_for: &str,
+        grant_expires_at_ms: Option<i64>,
+        idempotency_key: Option<&str>,
+    ) -> StoreResult<(ApprovalRow, Option<i64>)> {
+        self.inner.decide_approval_with_key_seq(
+            approval_id,
+            approve,
+            decided_by,
+            note,
+            grant_scope,
+            grant_for,
+            grant_expires_at_ms,
+            idempotency_key,
+        )
+    }
+    pub fn create_grant(
+        &self,
+        task_id: &str,
+        run_id: Option<&str>,
+        scope: &GrantScope,
+        source: &str,
+        expires_at_ms: Option<i64>,
+    ) -> StoreResult<GrantRow> {
+        self.inner
+            .create_grant(task_id, run_id, scope, source, expires_at_ms)
+    }
+    pub fn ensure_checkout_grant(
+        &self,
+        scope: &GrantScope,
+        source: &str,
+        expires_at_ms: Option<i64>,
+    ) -> StoreResult<(GrantRow, bool)> {
+        self.inner
+            .ensure_checkout_grant(scope, source, expires_at_ms)
+    }
+    pub fn active_checkout_grant(
+        &self,
+        capability: &str,
+        checkout: &Path,
+    ) -> StoreResult<Option<GrantRow>> {
+        self.inner.active_checkout_grant(capability, checkout)
+    }
+    pub fn get_grant(&self, grant_id: &str) -> StoreResult<Option<GrantRow>> {
+        self.inner.get_grant(grant_id)
+    }
+    pub fn grants_for(&self, task_id: &str, run_id: &str) -> StoreResult<Vec<GrantRow>> {
+        self.inner.grants_for(task_id, run_id)
+    }
+    pub fn list_grants(&self, limit: i64) -> StoreResult<Vec<GrantRow>> {
+        self.inner.list_grants(limit)
+    }
+    pub fn revoke_grant(&self, grant_id: &str) -> StoreResult<bool> {
+        self.inner.revoke_grant(grant_id)
+    }
+    pub fn revoke_grant_seq(&self, grant_id: &str) -> StoreResult<(bool, Option<i64>)> {
+        self.inner.revoke_grant_seq(grant_id)
+    }
+    pub fn expire_grants(&self) -> StoreResult<Vec<String>> {
+        self.inner.expire_grants()
+    }
+    pub fn create_artifact(
+        &self,
+        task_id: Option<&str>,
+        run_id: Option<&str>,
+        kind: &str,
+        media_type: &str,
+        bytes: &[u8],
+        summary: Option<&str>,
+        metadata: Value,
+    ) -> StoreResult<ArtifactRow> {
+        self.inner
+            .create_artifact(task_id, run_id, kind, media_type, bytes, summary, metadata)
+    }
+    pub fn get_artifact(&self, id: &str) -> StoreResult<Option<ArtifactRow>> {
+        self.inner.get_artifact(id)
+    }
+    pub fn artifacts_for_run(&self, run_id: &str) -> StoreResult<Vec<ArtifactRow>> {
+        self.inner.artifacts_for_run(run_id)
+    }
+    pub fn read_artifact_bytes(&self, id: &str) -> StoreResult<Option<(ArtifactRow, Vec<u8>)>> {
+        self.inner.read_artifact_bytes(id)
+    }
+    pub fn create_process(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        tool_call_id: Option<&str>,
+        purpose: &str,
+        argv: Option<&[String]>,
+        shell_kind: Option<&str>,
+        command_text: Option<&str>,
+        cwd: &str,
+        boot_id: &str,
+        required_for_completion: bool,
+        keep_alive_after_run: bool,
+    ) -> StoreResult<ProcessRow> {
+        self.inner.create_process(
+            run_id,
+            task_id,
+            tool_call_id,
+            purpose,
+            argv,
+            shell_kind,
+            command_text,
+            cwd,
+            boot_id,
+            required_for_completion,
+            keep_alive_after_run,
+        )
+    }
+    pub fn get_process(&self, id: &str) -> StoreResult<Option<ProcessRow>> {
+        self.inner.get_process(id)
+    }
+    pub fn processes_for_run(&self, run_id: &str) -> StoreResult<Vec<ProcessRow>> {
+        self.inner.processes_for_run(run_id)
+    }
+    pub fn processes_for_task(&self, task_id: &str) -> StoreResult<Vec<ProcessRow>> {
+        self.inner.processes_for_task(task_id)
+    }
+    pub fn update_process(
+        &self,
+        id: &str,
+        task_id: &str,
+        run_id: &str,
+        status: &str,
+        pid: Option<i64>,
+        fingerprint: Option<&str>,
+        exit_code: Option<i64>,
+        stdout_artifact_id: Option<&str>,
+        stderr_artifact_id: Option<&str>,
+        event_kind: Option<&str>,
+        event_payload: Value,
+    ) -> StoreResult<()> {
+        self.inner.update_process(
+            id,
+            task_id,
+            run_id,
+            status,
+            pid,
+            fingerprint,
+            exit_code,
+            stdout_artifact_id,
+            stderr_artifact_id,
+            event_kind,
+            event_payload,
+        )
+    }
+    pub fn waive_required_process(
+        &self,
+        task_id: &str,
+        process_id: &str,
+        actor: &str,
+        reason: Option<&str>,
+    ) -> StoreResult<RequiredProcessWaive> {
+        self.inner
+            .waive_required_process(task_id, process_id, actor, reason)
+    }
+    pub fn required_process_waives(&self, task_id: &str) -> StoreResult<Vec<RequiredProcessWaive>> {
+        self.inner.required_process_waives(task_id)
+    }
+    pub fn required_process_blockers(&self, task_id: &str) -> StoreResult<Vec<ProcessRow>> {
+        self.inner.required_process_blockers(task_id)
+    }
+    pub fn approved_waiting_approval_run_ids(&self) -> StoreResult<Vec<String>> {
+        self.inner.approved_waiting_approval_run_ids()
+    }
+    pub fn create_verification(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        name: &str,
+        required: bool,
+    ) -> StoreResult<VerificationRow> {
+        self.inner
+            .create_verification(task_id, run_id, name, required)
+    }
+    pub fn get_verification(&self, id: &str) -> StoreResult<Option<VerificationRow>> {
+        self.inner.get_verification(id)
+    }
+    pub fn verifications_for_run(&self, run_id: &str) -> StoreResult<Vec<VerificationRow>> {
+        self.inner.verifications_for_run(run_id)
+    }
+    pub fn finish_verification(
+        &self,
+        id: &str,
+        task_id: &str,
+        run_id: &str,
+        status: &str,
+        process_id: Option<&str>,
+        artifact_id: Option<&str>,
+        summary: &str,
+    ) -> StoreResult<()> {
+        self.inner.finish_verification(
+            id,
+            task_id,
+            run_id,
+            status,
+            process_id,
+            artifact_id,
+            summary,
+        )
+    }
+    pub fn recover(&self, boot_id: &str) -> StoreResult<Value> {
+        self.inner.recover(boot_id)
+    }
+    pub fn health_counts(&self) -> StoreResult<Value> {
+        self.inner.health_counts()
+    }
+    pub fn worker_heartbeats(&self) -> StoreResult<Vec<Value>> {
+        self.inner.worker_heartbeats()
+    }
+    pub fn expired_lease_runs(&self, boot_id: &str) -> StoreResult<Vec<RunRow>> {
+        self.inner.expired_lease_runs(boot_id)
+    }
+    pub fn waiting_approval_runs(&self) -> StoreResult<Vec<RunRow>> {
+        self.inner.waiting_approval_runs()
+    }
+    pub fn spawn_child(
+        &self,
+        parent_run_id: &str,
+        req: &SpawnChildRequest,
+        idempotency_key: &str,
+    ) -> StoreResult<SpawnedChild> {
+        self.inner.spawn_child(parent_run_id, req, idempotency_key)
+    }
+    pub fn record_budget_consumption(
+        &self,
+        task_id: &str,
+        consumption: &BudgetConsumption,
+    ) -> StoreResult<Option<BudgetStatus>> {
+        self.inner.record_budget_consumption(task_id, consumption)
+    }
+    pub fn release_budget(
+        &self,
+        task_id: &str,
+        reason: &str,
+        actor_kind: &str,
+    ) -> StoreResult<BudgetRelease> {
+        self.inner.release_budget(task_id, reason, actor_kind)
+    }
+    pub fn allocate_budget(
+        &self,
+        parent_task_id: &str,
+        child_task_id: &str,
+        additional: &Budget,
+        use_reserve: bool,
+    ) -> StoreResult<(BudgetReservationRow, Option<i64>, bool)> {
+        self.inner
+            .allocate_budget(parent_task_id, child_task_id, additional, use_reserve)
+    }
+    pub fn topup_child_budget(
+        &self,
+        parent_task_id: &str,
+        child_task_id: &str,
+        additional: &Budget,
+        use_reserve: bool,
+        idempotency_key: Option<&str>,
+    ) -> StoreResult<(BudgetReservationRow, Option<i64>, bool)> {
+        self.inner.topup_child_budget(
+            parent_task_id,
+            child_task_id,
+            additional,
+            use_reserve,
+            idempotency_key,
+        )
+    }
+    pub fn budget_reservation_for(
+        &self,
+        task_id: &str,
+    ) -> StoreResult<Option<BudgetReservationRow>> {
+        self.inner.budget_reservation_for(task_id)
+    }
+    pub fn budget_reservations_for_tree(
+        &self,
+        root_task_id: &str,
+    ) -> StoreResult<Vec<BudgetReservationRow>> {
+        self.inner.budget_reservations_for_tree(root_task_id)
+    }
+    pub fn budget_status(&self, task_id: &str) -> StoreResult<Option<BudgetStatus>> {
+        self.inner.budget_status(task_id)
+    }
+    pub fn parent_remainder(&self, parent_task_id: &str) -> StoreResult<Option<Budget>> {
+        self.inner.parent_remainder(parent_task_id)
+    }
+    pub fn children_of(&self, task_id: &str) -> StoreResult<Vec<TaskRow>> {
+        self.inner.children_of(task_id)
+    }
+    pub fn children_of_run(&self, parent_run_id: &str) -> StoreResult<Vec<TaskRow>> {
+        self.inner.children_of_run(parent_run_id)
+    }
+    pub fn tree_tasks(&self, task_id: &str) -> StoreResult<Vec<TaskRow>> {
+        self.inner.tree_tasks(task_id)
+    }
+    pub fn tree(&self, task_id: &str) -> StoreResult<Option<TaskTreeNode>> {
+        self.inner.tree(task_id)
+    }
+    pub fn roots(&self, limit: i64) -> StoreResult<Vec<RootSummary>> {
+        self.inner.roots(limit)
+    }
+    pub fn ancestry_path(&self, task_id: &str) -> StoreResult<Vec<TaskRow>> {
+        self.inner.ancestry_path(task_id)
+    }
+    pub fn is_descendant(&self, ancestor_task_id: &str, task_id: &str) -> StoreResult<bool> {
+        self.inner.is_descendant(ancestor_task_id, task_id)
+    }
+    pub fn review_queue(&self, parent_task_id: &str) -> StoreResult<Vec<TaskRow>> {
+        self.inner.review_queue(parent_task_id)
+    }
+    pub fn message_child(
+        &self,
+        parent_task_id: &str,
+        child_task_id: &str,
+        message: &str,
+        idempotency_key: Option<&str>,
+    ) -> StoreResult<i64> {
+        self.inner
+            .message_child(parent_task_id, child_task_id, message, idempotency_key)
+    }
+    pub fn cancel_task_tree(
+        &self,
+        target_task_id: &str,
+        actor_kind: &str,
+        reason: &str,
+        idempotency_key: Option<&str>,
+    ) -> StoreResult<CancelCascadeResult> {
+        self.inner
+            .cancel_task_tree(target_task_id, actor_kind, reason, idempotency_key)
+    }
+    pub fn cancel_child(
+        &self,
+        parent_task_id: &str,
+        child_task_id: &str,
+        reason: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> StoreResult<CancelCascadeResult> {
+        self.inner
+            .cancel_child(parent_task_id, child_task_id, reason, idempotency_key)
+    }
+    pub fn mark_integration(
+        &self,
+        child_task_id: &str,
+        status: IntegrationStatus,
+        actor_kind: &str,
+        note: Option<&str>,
+        accept_unverified: bool,
+    ) -> StoreResult<IntegrationMark> {
+        self.inner
+            .mark_integration(child_task_id, status, actor_kind, note, accept_unverified)
+    }
+    pub fn mark_integration_for_parent(
+        &self,
+        parent_task_id: &str,
+        child_task_id: &str,
+        status: IntegrationStatus,
+        note: Option<&str>,
+        accept_unverified: bool,
+    ) -> StoreResult<IntegrationMark> {
+        self.inner.mark_integration_for_parent(
+            parent_task_id,
+            child_task_id,
+            status,
+            note,
+            accept_unverified,
+        )
+    }
+    pub fn inherit_grants(
+        &self,
+        parent_task_id: &str,
+        parent_run_id: &str,
+        child_task_id: &str,
+        requests: &[InheritedGrantRequest],
+    ) -> StoreResult<Vec<GrantRow>> {
+        self.inner
+            .inherit_grants(parent_task_id, parent_run_id, child_task_id, requests)
+    }
+    pub fn record_child_wait_started(
+        &self,
+        parent_task_id: &str,
+        parent_run_id: &str,
+        child_task_ids: &[String],
+        timeout_secs: Option<u64>,
+    ) -> StoreResult<i64> {
+        self.inner.record_child_wait_started(
+            parent_task_id,
+            parent_run_id,
+            child_task_ids,
+            timeout_secs,
+        )
+    }
+    pub fn record_child_wait_finished(
+        &self,
+        parent_task_id: &str,
+        parent_run_id: &str,
+        child_task_ids: &[String],
+        outcome: &str,
+    ) -> StoreResult<i64> {
+        self.inner.record_child_wait_finished(
+            parent_task_id,
+            parent_run_id,
+            child_task_ids,
+            outcome,
+        )
+    }
+    pub fn record_child_handoff(
+        &self,
+        child_task_id: &str,
+        child_run_id: Option<&str>,
+        handoff_artifact_id: &str,
+        status: &str,
+    ) -> StoreResult<i64> {
+        self.inner
+            .record_child_handoff(child_task_id, child_run_id, handoff_artifact_id, status)
+    }
+}
+
+/// Query-only store handle (slice 2 §13): the only store type
+/// child-adjacent code may hold. It forwards reads explicitly
+/// and names no mutator, so a child tool handler holding one
+/// cannot compile a write — the split is by type, not by
+/// convention or access-level flag (the flag remains as
+/// defense in depth inside the core).
+#[derive(Clone)]
+pub struct ReadOnlyStore {
+    inner: KernelStore,
+}
+
+impl ReadOnlyStore {
+    /// Read-only open for `--direct` inspection: no instance
+    /// lock, no directory/DB creation, no migrations.
+    pub fn open_read_only(home: &Path, redactor: Redactor) -> Result<Self> {
+        Ok(Self {
+            inner: KernelStore::open_read_only(home, redactor)?,
+        })
+    }
+
+    pub fn home(&self) -> &Path {
+        self.inner.home()
+    }
+    pub fn redactor(&self) -> &Redactor {
+        self.inner.redactor()
+    }
+    pub fn schema_version(&self) -> i64 {
+        self.inner.schema_version()
+    }
+    pub fn is_read_only(&self) -> bool {
+        true
+    }
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+    pub fn instance_lock_holder_pid(&self) -> Option<u32> {
+        self.inner.instance_lock_holder_pid()
+    }
+    pub fn kernel_config(&self) -> KernelConfig {
+        self.inner.kernel_config()
+    }
+    pub fn get_task(&self, id: &str) -> StoreResult<Option<TaskRow>> {
+        self.inner.get_task(id)
+    }
+    pub fn get_run(&self, id: &str) -> StoreResult<Option<RunRow>> {
+        self.inner.get_run(id)
+    }
+    pub fn list_tasks(&self, status: Option<&str>, limit: i64) -> StoreResult<Vec<TaskRow>> {
+        self.inner.list_tasks(status, limit)
+    }
+    pub fn list_runs(
+        &self,
+        status: Option<&str>,
+        task_id: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<RunRow>> {
+        self.inner.list_runs(status, task_id, limit)
+    }
+    pub fn runs_for_task(&self, task_id: &str) -> StoreResult<Vec<RunRow>> {
+        self.inner.runs_for_task(task_id)
+    }
+    pub fn events_after(
+        &self,
+        after_seq: i64,
+        run_id: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<EventRow>> {
+        self.inner.events_after(after_seq, run_id, limit)
+    }
+    pub fn latest_event_seq(&self) -> StoreResult<i64> {
+        self.inner.latest_event_seq()
+    }
+    pub fn load_checkpoint(&self, run_id: &str) -> StoreResult<Option<String>> {
+        self.inner.load_checkpoint(run_id)
+    }
+    pub fn active_run_count(&self) -> StoreResult<i64> {
+        self.inner.active_run_count()
+    }
+    pub fn writing_slot_available(
+        &self,
+        run_id: &str,
+        max_writing_per_repo: usize,
+    ) -> StoreResult<bool> {
+        self.inner
+            .writing_slot_available(run_id, max_writing_per_repo)
+    }
+    pub fn writing_active_count(&self, run_id: &str) -> StoreResult<i64> {
+        self.inner.writing_active_count(run_id)
+    }
+    pub fn active_run_for_session(&self, session_id: &str) -> StoreResult<Option<RunRow>> {
+        self.inner.active_run_for_session(session_id)
+    }
+    pub fn latest_run_for_session(&self, session_id: &str) -> StoreResult<Option<RunRow>> {
+        self.inner.latest_run_for_session(session_id)
+    }
+    pub fn get_tool_call(&self, id: &str) -> StoreResult<Option<ToolCallRow>> {
+        self.inner.get_tool_call(id)
+    }
+    pub fn tool_calls_for_run(&self, run_id: &str) -> StoreResult<Vec<ToolCallRow>> {
+        self.inner.tool_calls_for_run(run_id)
+    }
+    pub fn get_approval(&self, id: &str) -> StoreResult<Option<ApprovalRow>> {
+        self.inner.get_approval(id)
+    }
+    pub fn list_approvals(
+        &self,
+        status: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<ApprovalRow>> {
+        self.inner.list_approvals(status, limit)
+    }
+    pub fn pending_approval_for_run(&self, run_id: &str) -> StoreResult<Option<ApprovalRow>> {
+        self.inner.pending_approval_for_run(run_id)
+    }
+    pub fn approvals_for_run(&self, run_id: &str) -> StoreResult<Vec<ApprovalRow>> {
+        self.inner.approvals_for_run(run_id)
+    }
+    pub fn active_checkout_grant(
+        &self,
+        capability: &str,
+        checkout: &Path,
+    ) -> StoreResult<Option<GrantRow>> {
+        self.inner.active_checkout_grant(capability, checkout)
+    }
+    pub fn get_grant(&self, grant_id: &str) -> StoreResult<Option<GrantRow>> {
+        self.inner.get_grant(grant_id)
+    }
+    pub fn grants_for(&self, task_id: &str, run_id: &str) -> StoreResult<Vec<GrantRow>> {
+        self.inner.grants_for(task_id, run_id)
+    }
+    pub fn list_grants(&self, limit: i64) -> StoreResult<Vec<GrantRow>> {
+        self.inner.list_grants(limit)
+    }
+    pub fn get_artifact(&self, id: &str) -> StoreResult<Option<ArtifactRow>> {
+        self.inner.get_artifact(id)
+    }
+    pub fn artifacts_for_run(&self, run_id: &str) -> StoreResult<Vec<ArtifactRow>> {
+        self.inner.artifacts_for_run(run_id)
+    }
+    pub fn read_artifact_bytes(&self, id: &str) -> StoreResult<Option<(ArtifactRow, Vec<u8>)>> {
+        self.inner.read_artifact_bytes(id)
+    }
+    pub fn get_process(&self, id: &str) -> StoreResult<Option<ProcessRow>> {
+        self.inner.get_process(id)
+    }
+    pub fn processes_for_run(&self, run_id: &str) -> StoreResult<Vec<ProcessRow>> {
+        self.inner.processes_for_run(run_id)
+    }
+    pub fn processes_for_task(&self, task_id: &str) -> StoreResult<Vec<ProcessRow>> {
+        self.inner.processes_for_task(task_id)
+    }
+    pub fn required_process_waives(&self, task_id: &str) -> StoreResult<Vec<RequiredProcessWaive>> {
+        self.inner.required_process_waives(task_id)
+    }
+    pub fn required_process_blockers(&self, task_id: &str) -> StoreResult<Vec<ProcessRow>> {
+        self.inner.required_process_blockers(task_id)
+    }
+    pub fn approved_waiting_approval_run_ids(&self) -> StoreResult<Vec<String>> {
+        self.inner.approved_waiting_approval_run_ids()
+    }
+    pub fn get_verification(&self, id: &str) -> StoreResult<Option<VerificationRow>> {
+        self.inner.get_verification(id)
+    }
+    pub fn verifications_for_run(&self, run_id: &str) -> StoreResult<Vec<VerificationRow>> {
+        self.inner.verifications_for_run(run_id)
+    }
+    pub fn health_counts(&self) -> StoreResult<Value> {
+        self.inner.health_counts()
+    }
+    pub fn worker_heartbeats(&self) -> StoreResult<Vec<Value>> {
+        self.inner.worker_heartbeats()
+    }
+    pub fn expired_lease_runs(&self, boot_id: &str) -> StoreResult<Vec<RunRow>> {
+        self.inner.expired_lease_runs(boot_id)
+    }
+    pub fn waiting_approval_runs(&self) -> StoreResult<Vec<RunRow>> {
+        self.inner.waiting_approval_runs()
+    }
+    // Slice 2 tree/budget queries (defined in child_store.rs).
+    pub fn children_of(&self, task_id: &str) -> StoreResult<Vec<TaskRow>> {
+        self.inner.children_of(task_id)
+    }
+    pub fn children_of_run(&self, parent_run_id: &str) -> StoreResult<Vec<TaskRow>> {
+        self.inner.children_of_run(parent_run_id)
+    }
+    pub fn tree_tasks(&self, task_id: &str) -> StoreResult<Vec<TaskRow>> {
+        self.inner.tree_tasks(task_id)
+    }
+    pub fn tree(&self, task_id: &str) -> StoreResult<Option<TaskTreeNode>> {
+        self.inner.tree(task_id)
+    }
+    pub fn roots(&self, limit: i64) -> StoreResult<Vec<RootSummary>> {
+        self.inner.roots(limit)
+    }
+    pub fn ancestry_path(&self, task_id: &str) -> StoreResult<Vec<TaskRow>> {
+        self.inner.ancestry_path(task_id)
+    }
+    pub fn is_descendant(&self, ancestor_task_id: &str, task_id: &str) -> StoreResult<bool> {
+        self.inner.is_descendant(ancestor_task_id, task_id)
+    }
+    pub fn review_queue(&self, parent_task_id: &str) -> StoreResult<Vec<TaskRow>> {
+        self.inner.review_queue(parent_task_id)
+    }
+    pub fn budget_reservation_for(
+        &self,
+        task_id: &str,
+    ) -> StoreResult<Option<BudgetReservationRow>> {
+        self.inner.budget_reservation_for(task_id)
+    }
+    pub fn budget_reservations_for_tree(
+        &self,
+        root_task_id: &str,
+    ) -> StoreResult<Vec<BudgetReservationRow>> {
+        self.inner.budget_reservations_for_tree(root_task_id)
+    }
+    pub fn budget_status(&self, task_id: &str) -> StoreResult<Option<BudgetStatus>> {
+        self.inner.budget_status(task_id)
+    }
+    pub fn parent_remainder(&self, parent_task_id: &str) -> StoreResult<Option<Budget>> {
+        self.inner.parent_remainder(parent_task_id)
+    }
+}
+
 impl KernelStore {
     /// Read-write open: creates the state home, takes the
     /// exclusive instance lock (B3) *before* opening/migrating
     /// the DB, so boot recovery in the caller only ever runs
     /// under the lock. Fails if another kernel holds the home.
     pub fn open(home: &Path, redactor: Redactor) -> Result<Self> {
+        Self::open_with_config(home, redactor, KernelConfig::default())
+    }
+
+    pub fn open_with_config(home: &Path, redactor: Redactor, config: KernelConfig) -> Result<Self> {
         std::fs::create_dir_all(home)
             .with_context(|| format!("create kernel state home {:?}", home))?;
         for sub in ["artifacts/sha256", "worktrees", "logs"] {
@@ -496,6 +1704,7 @@ impl KernelStore {
             instance_lock: Arc::new(Mutex::new(Some(lock))),
             db_schema_version,
             access: StoreAccess::External,
+            kernel_config: Arc::new(Mutex::new(config)),
             closed: Arc::new(AtomicBool::new(false)),
             sealed: Arc::new(AtomicBool::new(false)),
         })
@@ -533,9 +1742,24 @@ impl KernelStore {
             instance_lock: Arc::new(Mutex::new(None)),
             db_schema_version,
             access: StoreAccess::ReadOnly,
+            kernel_config: Arc::new(Mutex::new(KernelConfig::default())),
             closed: Arc::new(AtomicBool::new(false)),
             sealed: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Install the daemon's kernel config (child caps) on this
+    /// store generation; clones share it. Called by
+    /// `KernelBuilder::build` before recovery.
+    pub fn set_kernel_config(&self, config: KernelConfig) {
+        *self.kernel_config.lock().unwrap_or_else(|e| e.into_inner()) = config;
+    }
+
+    pub fn kernel_config(&self) -> KernelConfig {
+        self.kernel_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -610,7 +1834,7 @@ impl KernelStore {
     /// gate linearizable: a mutator either holds the conn
     /// before the seal (commits before any successor can open)
     /// or acquires it after and refuses.
-    fn ensure_writable(&self) -> StoreResult<()> {
+    pub(crate) fn ensure_writable(&self) -> StoreResult<()> {
         if self.sealed.load(Ordering::SeqCst) {
             return Err(StoreError::Conflict(
                 "kernel store is shut down (generation sealed); mutations from a previous kernel instance are refused"
@@ -811,8 +2035,8 @@ impl KernelStore {
             }
         }
         let checksum = sha256_hex(MIGRATION_1.as_bytes());
-        match recorded.iter().find(|(version, _)| *version == 1) {
-            Some((_, existing)) if *existing == checksum => Ok(SCHEMA_VERSION),
+        let v1_result: Result<()> = match recorded.iter().find(|(version, _)| *version == 1) {
+            Some((_, existing)) if *existing == checksum => Ok(()),
             Some((_, existing)) => {
                 Self::verify_schema_objects(conn).map_err(|detail| {
                     anyhow!(
@@ -838,7 +2062,7 @@ impl KernelStore {
                 tracing::warn!(
                     "kernel schema migration 1 checksum updated after forward-migration verification"
                 );
-                Ok(SCHEMA_VERSION)
+                Ok(())
             }
             None => {
                 // No record: either a fresh DB, or tables exist
@@ -873,7 +2097,7 @@ impl KernelStore {
                         }),
                     )?;
                     tx.commit()?;
-                    return Ok(SCHEMA_VERSION);
+                    return Self::apply_migration_2(conn, &recorded);
                 }
                 let tx = conn.transaction()?;
                 tx.execute_batch(MIGRATION_1)?;
@@ -882,9 +2106,222 @@ impl KernelStore {
                     params![now_ms(), checksum],
                 )?;
                 tx.commit()?;
-                Ok(SCHEMA_VERSION)
+                Ok(())
+            }
+        };
+        v1_result?;
+        Self::apply_migration_2(conn, &recorded)
+    }
+
+    /// Apply/verify schema v2 (slice 2 §14). Forward-only and
+    /// additive: a v1 DB gains tree columns (existing tasks
+    /// become roots), grant-inheritance provenance, and the
+    /// budget-reservation ledger with root reservations
+    /// backfilled from task budgets + latest-run usage, all in
+    /// one transaction with a `schema.migrated` event. A
+    /// recorded v2 checksum that differs follows the v1
+    /// policy: verify objects, then update + event; unverified
+    /// shapes refuse to open.
+    fn apply_migration_2(conn: &mut Connection, recorded: &[(i64, String)]) -> Result<i64> {
+        let checksum = sha256_hex(MIGRATION_2.as_bytes());
+        if let Some((_, existing)) = recorded.iter().find(|(version, _)| *version == 2) {
+            if *existing == checksum {
+                return Ok(SCHEMA_VERSION);
+            }
+            Self::verify_v2_objects(conn).map_err(|detail| {
+                anyhow!(
+                    "kernel schema migration 2 checksum mismatch and schema does not verify ({detail}); refusing to open corrupt store"
+                )
+            })?;
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE schema_migrations SET checksum = ?1 WHERE version = 2",
+                params![checksum],
+            )?;
+            insert_schema_event_tx(
+                &tx,
+                "schema.checksum_updated",
+                json!({
+                    "version": 2,
+                    "previous_checksum": existing,
+                    "checksum": checksum,
+                    "reason": "forward migration: integrity_check passed and v2 schema objects verified",
+                }),
+            )?;
+            tx.commit()?;
+            return Ok(SCHEMA_VERSION);
+        }
+        let from_version = recorded.last().map(|(version, _)| *version).unwrap_or(1);
+        let tx = conn.transaction()?;
+        // Additive columns, only when missing, so a DB that a
+        // partial/forward shape already extended still migrates.
+        let task_columns = table_columns(&tx, "tasks").map_err(|e| anyhow!(e))?;
+        for (column, ddl) in [
+            ("parent_task_id", "TEXT REFERENCES tasks(id)"),
+            ("parent_run_id", "TEXT REFERENCES runs(id)"),
+            ("root_task_id", "TEXT"),
+            ("depth", "INTEGER NOT NULL DEFAULT 0"),
+            ("spawn_seq", "INTEGER"),
+            ("role", "TEXT"),
+            ("brief_artifact_id", "TEXT REFERENCES artifacts(id)"),
+            ("budget_allocation_json", "TEXT"),
+            ("child_policy", "TEXT NOT NULL DEFAULT 'allow'"),
+            ("integration_status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ] {
+            if !task_columns.iter().any(|c| c == column) {
+                tx.execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {column} {ddl}"))?;
             }
         }
+        let grant_columns = table_columns(&tx, "grants").map_err(|e| anyhow!(e))?;
+        if !grant_columns.iter().any(|c| c == "inherited_from_grant_id") {
+            tx.execute_batch(
+                "ALTER TABLE grants ADD COLUMN inherited_from_grant_id TEXT REFERENCES grants(id)",
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS budget_reservations(
+               id TEXT PRIMARY KEY,
+               root_task_id TEXT NOT NULL REFERENCES tasks(id),
+               task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+               parent_task_id TEXT REFERENCES tasks(id),
+               allocated_json TEXT NOT NULL,
+               consumed_json TEXT NOT NULL DEFAULT '{}',
+               status TEXT NOT NULL DEFAULT 'active',
+               created_at_ms INTEGER NOT NULL,
+               updated_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_tasks_root ON tasks(root_task_id, depth, spawn_seq);
+             CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id, spawn_seq);
+             CREATE INDEX IF NOT EXISTS idx_tasks_parent_run ON tasks(parent_run_id);
+             CREATE INDEX IF NOT EXISTS idx_budget_reservations_root ON budget_reservations(root_task_id, status);
+             CREATE INDEX IF NOT EXISTS idx_budget_reservations_parent ON budget_reservations(parent_task_id, status);
+             CREATE INDEX IF NOT EXISTS idx_grants_inherited_from ON grants(inherited_from_grant_id);",
+        )?;
+        // Existing tasks become roots of their own trees.
+        tx.execute(
+            "UPDATE tasks SET root_task_id = id WHERE root_task_id IS NULL OR root_task_id = ''",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET depth = 0 WHERE parent_task_id IS NULL",
+            [],
+        )?;
+        // Backfill one reservation per existing task: allocated
+        // is the task budget, consumed is the latest run's
+        // task-cumulative usage (best durable record; a corrupt
+        // budget/usage degrades to defaults here rather than
+        // refusing the migration, and the task itself will
+        // surface needs_attention on its own corrupt JSON).
+        let existing_tasks: Vec<(String, String, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, budget_json, created_at_ms FROM tasks ORDER BY created_at_ms",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let now = now_ms();
+        let mut reservations_backfilled = 0i64;
+        for (task_id, budget_json, created_at_ms) in &existing_tasks {
+            let allocated_json = match parse_budget_json(budget_json) {
+                Ok(budget) => serde_json::to_string(&budget).unwrap_or_else(|_| "{}".into()),
+                Err(_) => serde_json::to_string(&Budget::default()).unwrap_or_else(|_| "{}".into()),
+            };
+            let usage_json: Option<String> = tx
+                .query_row(
+                    "SELECT usage_json FROM runs WHERE task_id = ?1 ORDER BY attempt_index DESC LIMIT 1",
+                    params![task_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let consumed = usage_json
+                .as_deref()
+                .and_then(BudgetConsumption::from_usage_json)
+                .unwrap_or_default();
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO budget_reservations(id, root_task_id, task_id, parent_task_id, allocated_json, consumed_json, status, created_at_ms, updated_at_ms)
+                 VALUES(?1, ?2, ?2, NULL, ?3, ?4, 'active', ?5, ?6)",
+                params![
+                    new_id("budget"),
+                    task_id,
+                    allocated_json,
+                    serde_json::to_string(&consumed).unwrap_or_else(|_| "{}".into()),
+                    created_at_ms,
+                    now
+                ],
+            )?;
+            reservations_backfilled += inserted as i64;
+        }
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(2, ?1, ?2)",
+            params![now, checksum],
+        )?;
+        insert_schema_event_tx(
+            &tx,
+            "schema.migrated",
+            json!({
+                "from_version": from_version,
+                "to_version": 2,
+                "existing_tasks_became_roots": existing_tasks.len(),
+                "budget_reservations_backfilled": reservations_backfilled,
+            }),
+        )?;
+        tx.commit()?;
+        Ok(SCHEMA_VERSION)
+    }
+
+    fn verify_v2_objects(conn: &Connection) -> std::result::Result<(), String> {
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if integrity != "ok" {
+            return Err(format!("integrity_check: {integrity}"));
+        }
+        let task_columns = table_columns(conn, "tasks")?;
+        for column in [
+            "parent_task_id",
+            "parent_run_id",
+            "root_task_id",
+            "depth",
+            "spawn_seq",
+            "role",
+            "brief_artifact_id",
+            "budget_allocation_json",
+            "child_policy",
+            "integration_status",
+        ] {
+            if !task_columns.iter().any(|c| c == column) {
+                return Err(format!("table tasks missing column {column}"));
+            }
+        }
+        if !table_columns(conn, "grants")?
+            .iter()
+            .any(|c| c == "inherited_from_grant_id")
+        {
+            return Err("table grants missing column inherited_from_grant_id".into());
+        }
+        let reservation_columns = table_columns(conn, "budget_reservations")?;
+        for column in [
+            "id",
+            "root_task_id",
+            "task_id",
+            "parent_task_id",
+            "allocated_json",
+            "consumed_json",
+            "status",
+            "created_at_ms",
+            "updated_at_ms",
+        ] {
+            if !reservation_columns.iter().any(|c| c == column) {
+                return Err(format!("table budget_reservations missing column {column}"));
+            }
+        }
+        Ok(())
     }
 
     /// Verify the live schema contains everything migration 1
@@ -953,7 +2390,7 @@ impl KernelStore {
         self.db_schema_version
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -962,7 +2399,7 @@ impl KernelStore {
     /// here, never `lock()` directly, so closed/sealed state
     /// that landed during pre-lock work or while blocked on
     /// the mutex is honored before any write.
-    fn lock_writable(&self) -> StoreResult<std::sync::MutexGuard<'_, Connection>> {
+    pub(crate) fn lock_writable(&self) -> StoreResult<std::sync::MutexGuard<'_, Connection>> {
         let conn = self.lock();
         self.ensure_writable()?;
         Ok(conn)
@@ -970,7 +2407,7 @@ impl KernelStore {
 
     /// Append one event inside an open transaction. Payload is
     /// redacted before it can reach disk.
-    fn append_event_tx(
+    pub(crate) fn append_event_tx(
         &self,
         tx: &Transaction,
         task_id: Option<&str>,
@@ -1038,7 +2475,7 @@ fn insert_schema_event_tx(tx: &Transaction, kind: &str, payload: Value) -> Resul
     Ok(())
 }
 
-fn set_owner_only(path: &Path) {
+pub(crate) fn set_owner_only(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1050,7 +2487,7 @@ fn set_owner_only(path: &Path) {
     }
 }
 
-fn task_from_row(row: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
+pub(crate) fn task_from_row(row: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
     Ok(TaskRow {
         id: row.get("id")?,
         idempotency_key: row.get("idempotency_key")?,
@@ -1070,10 +2507,32 @@ fn task_from_row(row: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
         created_at_ms: row.get("created_at_ms")?,
         updated_at_ms: row.get("updated_at_ms")?,
         completed_at_ms: row.get("completed_at_ms")?,
+        // Tolerate a pre-v2 DB opened read-only (no migration
+        // runs there): missing tree columns read as a root.
+        parent_task_id: row.get("parent_task_id").unwrap_or(None),
+        parent_run_id: row.get("parent_run_id").unwrap_or(None),
+        root_task_id: row
+            .get::<_, Option<String>>("root_task_id")
+            .unwrap_or(None)
+            .filter(|root| !root.is_empty())
+            .unwrap_or_else(|| row.get::<_, String>("id").unwrap_or_default()),
+        depth: row.get("depth").unwrap_or(0),
+        spawn_seq: row.get("spawn_seq").unwrap_or(None),
+        role: row.get("role").unwrap_or(None),
+        brief_artifact_id: row.get("brief_artifact_id").unwrap_or(None),
+        budget_allocation_json: row.get("budget_allocation_json").unwrap_or(None),
+        child_policy: row
+            .get::<_, Option<String>>("child_policy")
+            .unwrap_or(None)
+            .unwrap_or_else(|| "allow".to_string()),
+        integration_status: row
+            .get::<_, Option<String>>("integration_status")
+            .unwrap_or(None)
+            .unwrap_or_else(|| "pending".to_string()),
     })
 }
 
-fn run_from_row(row: &rusqlite::Row) -> rusqlite::Result<RunRow> {
+pub(crate) fn run_from_row(row: &rusqlite::Row) -> rusqlite::Result<RunRow> {
     Ok(RunRow {
         id: row.get("id")?,
         task_id: row.get("task_id")?,
@@ -1134,7 +2593,7 @@ pub struct CreatedTask {
 /// different request. Callers check this *before* any other
 /// validation so a retry replays the original result even if
 /// the world (repo path, run status) has since moved.
-fn command_replay_tx(
+pub(crate) fn command_replay_tx(
     tx: &Transaction,
     key: &str,
     request_hash: &str,
@@ -1157,7 +2616,7 @@ fn command_replay_tx(
     }
 }
 
-fn command_record_tx(
+pub(crate) fn command_record_tx(
     tx: &Transaction,
     key: &str,
     kind: &str,
@@ -1172,7 +2631,7 @@ fn command_record_tx(
     Ok(())
 }
 
-fn command_hash(parts: &[&str]) -> String {
+pub(crate) fn command_hash(parts: &[&str]) -> String {
     sha256_hex(parts.join("\u{1f}").as_bytes())
 }
 
@@ -1247,7 +2706,7 @@ fn extend_checkout_grant_tx(
 /// store enforces exactly the well-formedness the executor
 /// honors — empty/root-path/capability-only (non-checkout)/
 /// destructive-without-hash scopes never persist.
-fn validate_grant_scope(scope: &GrantScope) -> StoreResult<()> {
+pub(crate) fn validate_grant_scope(scope: &GrantScope) -> StoreResult<()> {
     match scope.well_formed_error() {
         Some(reason) => Err(StoreError::Validation(reason)),
         None => Ok(()),
@@ -1300,13 +2759,7 @@ fn validate_create_request(req: &CreateTaskRequest) -> StoreResult<()> {
             )));
         }
     }
-    if let Some(cap) = req.budget.max_estimated_cost_usd {
-        if !cap.is_finite() || cap < 0.0 {
-            return Err(StoreError::Validation(
-                "budget.max_estimated_cost_usd must be finite and non-negative".into(),
-            ));
-        }
-    }
+    req.budget.validate().map_err(StoreError::Validation)?;
     if !req.grants.is_empty() {
         require_grant_expiry(req.grant_expires_at_ms, "task grants")?;
         for scope in &req.grants {
@@ -1323,7 +2776,7 @@ fn validate_create_request(req: &CreateTaskRequest) -> StoreResult<()> {
 fn live_run_for_session_tx(tx: &Transaction, session_id: &str) -> StoreResult<Option<RunRow>> {
     Ok(tx
         .query_row(
-            "SELECT * FROM runs WHERE session_id = ?1 AND status IN ('queued','preparing','running','waiting_approval','verifying') ORDER BY created_at_ms DESC LIMIT 1",
+            "SELECT * FROM runs WHERE session_id = ?1 AND status IN ('queued','preparing','running','waiting_approval','waiting_children','verifying') ORDER BY created_at_ms DESC LIMIT 1",
             params![session_id],
             run_from_row,
         )
@@ -1440,8 +2893,8 @@ impl KernelStore {
             .redact_value(&serde_json::to_value(&req.verification).unwrap_or(json!([])))
             .to_string();
         tx.execute(
-            "INSERT INTO tasks(id, idempotency_key, title, prompt, status, source_kind, source_ref, repo_path, repo_key, workspace_mode, base_ref, base_commit, routing_json, budget_json, verification_json, created_at_ms, updated_at_ms)
-             VALUES(?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+            "INSERT INTO tasks(id, idempotency_key, title, prompt, status, source_kind, source_ref, repo_path, repo_key, workspace_mode, base_ref, base_commit, routing_json, budget_json, verification_json, created_at_ms, updated_at_ms, root_task_id, depth, child_policy, integration_status)
+             VALUES(?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?1, 0, ?16, 'pending')",
             params![
                 task_id,
                 idempotency_key,
@@ -1457,8 +2910,17 @@ impl KernelStore {
                 routing_json,
                 budget_json,
                 verification_json,
-                now
+                now,
+                req.child_policy.as_str()
             ],
+        )?;
+        // Root budget reservation (slice 2 §8.2): the root
+        // reserves its whole task budget; children subdivide
+        // from it. Same transaction as the task row.
+        tx.execute(
+            "INSERT INTO budget_reservations(id, root_task_id, task_id, parent_task_id, allocated_json, consumed_json, status, created_at_ms, updated_at_ms)
+             VALUES(?1, ?2, ?2, NULL, ?3, '{}', 'active', ?4, ?4)",
+            params![new_id("budget"), task_id, budget_json, now],
         )?;
         tx.execute(
             "INSERT INTO runs(id, task_id, attempt_index, status, priority, session_id, base_commit, routing_json, budget_json, created_at_ms)
@@ -1546,6 +3008,9 @@ impl KernelStore {
                 "base_ref": req.base_ref,
                 "base_commit": base_commit,
                 "verification": req.verification.iter().map(|v| json!({"name": v.name, "required": v.required})).collect::<Vec<_>>(),
+                "root_task_id": task_id,
+                "depth": 0,
+                "child_policy": req.child_policy.as_str(),
             }),
         )?;
         self.append_event_tx(
@@ -1751,9 +3216,41 @@ impl KernelStore {
             None,
             payload,
         )?;
+        self.release_child_budget_on_terminal_tx(&tx, &run.task_id, new_status)?;
         let updated = get_run_tx(&tx, run_id)?.expect("exists");
         tx.commit()?;
         Ok(updated)
+    }
+
+    /// Slice 2 §8.1: a child reaching `succeeded_*` or
+    /// `cancelled` returns its unused allocation to the
+    /// parent in the same transaction as the transition.
+    /// `failed` / `failed_verification` deliberately keep the
+    /// allocation held: the parent may resume/top up the
+    /// child, and releasing would let the remainder be spent
+    /// twice. The executor releases explicitly when it
+    /// abandons a failed child.
+    pub(crate) fn release_child_budget_on_terminal_tx(
+        &self,
+        tx: &Transaction,
+        task_id: &str,
+        new_status: &str,
+    ) -> StoreResult<()> {
+        if !matches!(
+            new_status,
+            "succeeded_verified" | "succeeded_unverified" | "cancelled"
+        ) {
+            return Ok(());
+        }
+        if self.db_schema_version < 2 {
+            return Ok(());
+        }
+        if let Some(task) = get_task_tx(tx, task_id)? {
+            if task.parent_task_id.is_some() {
+                crate::child_store::release_budget_tx(self, tx, &task, "child_terminal", "kernel")?;
+            }
+        }
+        Ok(())
     }
 
     pub fn update_run_fields(
@@ -1769,8 +3266,9 @@ impl KernelStore {
         usage_json: Option<&str>,
     ) -> StoreResult<()> {
         self.ensure_writable()?;
-        let conn = self.lock_writable()?;
-        conn.execute(
+        let mut conn = self.lock_writable()?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "UPDATE runs SET
                worktree_path = COALESCE(?1, worktree_path),
                workspace_path = COALESCE(?2, workspace_path),
@@ -1795,6 +3293,28 @@ impl KernelStore {
                 run_id
             ],
         )?;
+        // Slice 2 §8.2: consumption rides the checkpoint
+        // persistence. The executor's task-cumulative usage
+        // syncs into the budget reservation in the same
+        // transaction, so tree totals never lag a checkpoint
+        // and a crash cannot double-spend.
+        if let Some(usage_json) = usage_json {
+            if self.db_schema_version >= 2 {
+                if let Some(consumption) = BudgetConsumption::from_usage_json(usage_json) {
+                    if let Some(run) = get_run_tx(&tx, run_id)? {
+                        if let Some(task) = get_task_tx(&tx, &run.task_id)? {
+                            crate::child_store::record_consumption_tx(
+                                self,
+                                &tx,
+                                &task,
+                                &consumption,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1861,17 +3381,18 @@ fn verify_checkpoint_sha(run_id: &str, session_json: &str, recorded_sha: &str) -
     Ok(())
 }
 
-fn derive_task_status(run_status: &str) -> &str {
+pub(crate) fn derive_task_status(run_status: &str) -> &str {
     match run_status {
         "queued" => "queued",
         "preparing" | "running" | "verifying" => "running",
         "waiting_approval" => "waiting_approval",
+        "waiting_children" => "waiting_children",
         "interrupted" | "needs_attention" => "needs_attention",
         other => other,
     }
 }
 
-fn get_task_tx(tx: &Transaction, id: &str) -> StoreResult<Option<TaskRow>> {
+pub(crate) fn get_task_tx(tx: &Transaction, id: &str) -> StoreResult<Option<TaskRow>> {
     Ok(tx
         .query_row(
             "SELECT * FROM tasks WHERE id = ?1",
@@ -1881,7 +3402,7 @@ fn get_task_tx(tx: &Transaction, id: &str) -> StoreResult<Option<TaskRow>> {
         .optional()?)
 }
 
-fn get_run_tx(tx: &Transaction, id: &str) -> StoreResult<Option<RunRow>> {
+pub(crate) fn get_run_tx(tx: &Transaction, id: &str) -> StoreResult<Option<RunRow>> {
     Ok(tx
         .query_row(
             "SELECT * FROM runs WHERE id = ?1",
@@ -2052,7 +3573,11 @@ impl KernelStore {
     /// Cancel every pending approval for a run inside `tx`,
     /// marking its tool call denied, with one event per approval
     /// (H9). Returns how many were cancelled.
-    fn cancel_pending_approvals_tx(&self, tx: &Transaction, run: &RunRow) -> StoreResult<usize> {
+    pub(crate) fn cancel_pending_approvals_tx(
+        &self,
+        tx: &Transaction,
+        run: &RunRow,
+    ) -> StoreResult<usize> {
         let pending: Vec<(String, Option<String>)> = {
             let mut stmt = tx.prepare(
                 "SELECT id, tool_call_id FROM approvals WHERE run_id = ?1 AND status = 'pending'",
@@ -2091,7 +3616,7 @@ impl KernelStore {
     /// Transition a run inside an open transaction (status +
     /// derived task status + event). Caller has already checked
     /// the transition is legal for the run's current status.
-    fn transition_run_tx(
+    pub(crate) fn transition_run_tx(
         &self,
         tx: &Transaction,
         run: &RunRow,
@@ -2148,6 +3673,7 @@ impl KernelStore {
             None,
             payload,
         )?;
+        self.release_child_budget_on_terminal_tx(tx, &run.task_id, new_status)?;
         Ok(())
     }
 
@@ -2162,7 +3688,7 @@ impl KernelStore {
         let stuck: Vec<RunRow> = {
             let mut stmt = tx.prepare(
                 "SELECT * FROM runs WHERE cancel_requested = 1
-                   AND status IN ('queued','waiting_approval','needs_attention','interrupted')
+                   AND status IN ('queued','waiting_approval','waiting_children','needs_attention','interrupted')
                  ORDER BY created_at_ms",
             )?;
             let rows = stmt.query_map([], run_from_row)?;
@@ -2668,7 +4194,7 @@ impl KernelStore {
         self.cancel_pending_approvals_tx(&tx, &run)?;
         let direct = matches!(
             run.status.as_str(),
-            "queued" | "waiting_approval" | "needs_attention" | "interrupted"
+            "queued" | "waiting_approval" | "waiting_children" | "needs_attention" | "interrupted"
         );
         if direct {
             self.transition_run_tx(
@@ -2943,7 +4469,7 @@ impl KernelStore {
         let other_live: Option<RunRow> = tx
             .query_row(
                 "SELECT * FROM runs WHERE task_id = ?1 AND id != ?2
-                   AND status IN ('queued','preparing','running','waiting_approval','verifying')
+                   AND status IN ('queued','preparing','running','waiting_approval','waiting_children','verifying')
                  ORDER BY created_at_ms LIMIT 1",
                 params![from.task_id, from.id],
                 run_from_row,
@@ -2977,6 +4503,10 @@ impl KernelStore {
             params![from.task_id],
             |row| row.get(0),
         )?;
+        // Slice 2 §8.1: a released child allocation must
+        // still fit the parent remainder before resume
+        // reactivates it; no fresh budget is minted.
+        crate::child_store::reactivate_reservation_on_resume_tx(self, tx, &from.task_id)?;
         let run_id = new_id("run");
         let now = now_ms();
         tx.execute(
@@ -3045,7 +4575,7 @@ impl KernelStore {
         let conn = self.lock();
         Ok(conn
             .query_row(
-                "SELECT * FROM runs WHERE session_id = ?1 AND status IN ('queued','preparing','running','waiting_approval','verifying') ORDER BY created_at_ms DESC LIMIT 1",
+                "SELECT * FROM runs WHERE session_id = ?1 AND status IN ('queued','preparing','running','waiting_approval','waiting_children','verifying') ORDER BY created_at_ms DESC LIMIT 1",
                 params![session_id],
                 run_from_row,
             )
@@ -3906,6 +5436,22 @@ impl KernelStore {
             }
             out.push(grant);
         }
+        // Slice 2 §9.1: an inherited grant is void when its
+        // source chain is revoked/expired. Revocation cascades
+        // eagerly; expiry is rechecked here at use time.
+        if self.db_schema_version >= 2 {
+            let now = now_ms();
+            let mut filtered = Vec::new();
+            for grant in out {
+                if grant.inherited_from_grant_id.is_some() {
+                    if !crate::child_store::grant_source_chain_live_tx(&conn, &grant, now)? {
+                        continue;
+                    }
+                }
+                filtered.push(grant);
+            }
+            return Ok(filtered);
+        }
         Ok(out)
     }
 
@@ -3956,6 +5502,11 @@ impl KernelStore {
             None,
             json!({"grant_id": grant_id}),
         )?;
+        // Slice 2 §9.1: revoking a source grant voids every
+        // grant inherited from it, in the same transaction.
+        if self.db_schema_version >= 2 {
+            crate::child_store::void_inherited_tx(self, &tx, grant_id, "source_revoked")?;
+        }
         tx.commit()?;
         Ok((true, Some(seq)))
     }
@@ -3995,6 +5546,13 @@ impl KernelStore {
         };
         let mut ids = Vec::new();
         for grant in &grants {
+            // A grant voided as an inheritance earlier in this
+            // pass reports grant.inheritance_void, not expiry.
+            if let Some(current) = get_grant_tx(tx, &grant.id)? {
+                if current.revoked_at_ms.is_some() {
+                    continue;
+                }
+            }
             self.append_event_tx(
                 tx,
                 grant.task_id.as_deref(),
@@ -4005,6 +5563,10 @@ impl KernelStore {
                 json!({"grant_id": grant.id, "expires_at_ms": grant.expires_at_ms}),
             )?;
             ids.push(grant.id.clone());
+            // Slice 2 §9.1: source expiry voids inheritances.
+            if self.db_schema_version >= 2 {
+                crate::child_store::void_inherited_tx(self, tx, &grant.id, "source_expired")?;
+            }
         }
         Ok(ids)
     }
@@ -4036,7 +5598,7 @@ fn get_approval_tx(tx: &Transaction, id: &str) -> StoreResult<Option<ApprovalRow
         .optional()?)
 }
 
-fn get_grant_tx(tx: &Transaction, id: &str) -> StoreResult<Option<GrantRow>> {
+pub(crate) fn get_grant_tx(tx: &rusqlite::Connection, id: &str) -> StoreResult<Option<GrantRow>> {
     Ok(tx
         .query_row(
             "SELECT * FROM grants WHERE id = ?1",
@@ -4086,7 +5648,7 @@ fn approval_from_row(row: &rusqlite::Row) -> rusqlite::Result<ApprovalRow> {
     })
 }
 
-fn grant_from_row(row: &rusqlite::Row) -> rusqlite::Result<GrantRow> {
+pub(crate) fn grant_from_row(row: &rusqlite::Row) -> rusqlite::Result<GrantRow> {
     let scope_json: String = row.get("scope_json")?;
     Ok(GrantRow {
         id: row.get("id")?,
@@ -4098,6 +5660,7 @@ fn grant_from_row(row: &rusqlite::Row) -> rusqlite::Result<GrantRow> {
         expires_at_ms: row.get("expires_at_ms")?,
         revoked_at_ms: row.get("revoked_at_ms")?,
         created_at_ms: row.get("created_at_ms")?,
+        inherited_from_grant_id: row.get("inherited_from_grant_id").unwrap_or(None),
     })
 }
 
@@ -5956,5 +7519,124 @@ mod tests {
             .approved_waiting_approval_run_ids()
             .unwrap()
             .is_empty());
+    }
+
+    /// Build a schema-v1 DB exactly as the slice-1 binary
+    /// left it: MIGRATION_1 objects, one recorded migration
+    /// with the v1 checksum, one task + run with usage.
+    fn make_v1_home(label: &str) -> PathBuf {
+        let home =
+            std::env::temp_dir().join(format!("kernel-store-{}-{}", label, uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(home.join("artifacts/sha256")).unwrap();
+        std::fs::create_dir_all(home.join("worktrees")).unwrap();
+        std::fs::create_dir_all(home.join("logs")).unwrap();
+        let conn = Connection::open(home.join("kernel.sqlite3")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations(
+               version INTEGER PRIMARY KEY,
+               applied_at_ms INTEGER NOT NULL,
+               checksum TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute_batch(MIGRATION_1).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(1, ?1, ?2)",
+            params![now_ms(), sha256_hex(MIGRATION_1.as_bytes())],
+        )
+        .unwrap();
+        let budget = serde_json::to_string(&Budget {
+            max_model_steps: 50,
+            ..Budget::default()
+        })
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tasks(id, title, prompt, status, source_kind, workspace_mode, routing_json, budget_json, verification_json, created_at_ms, updated_at_ms)
+             VALUES('task_v1', 'legacy', 'legacy prompt', 'queued', 'http', 'worktree', '{}', ?1, '[]', ?2, ?2)",
+            params![budget, now_ms()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs(id, task_id, attempt_index, status, priority, routing_json, budget_json, usage_json, created_at_ms)
+             VALUES('run_v1', 'task_v1', 0, 'queued', 0, '{}', ?1, ?2, ?3)",
+            params![
+                budget,
+                json!({"model_steps": 7, "tool_calls": 11, "estimated_cost_usd": 0.25}).to_string(),
+                now_ms()
+            ],
+        )
+        .unwrap();
+        drop(conn);
+        home
+    }
+
+    #[test]
+    fn migration_v1_to_v2_backfills_roots_and_reservations() {
+        let home = make_v1_home("migrate-v2");
+        let store = KernelStore::open(&home, Redactor::default()).unwrap();
+        assert_eq!(store.schema_version(), 2);
+        let task = store.get_task("task_v1").unwrap().unwrap();
+        assert_eq!(task.root_task_id, "task_v1");
+        assert_eq!(task.depth, 0);
+        assert!(task.parent_task_id.is_none());
+        assert_eq!(task.child_policy, "allow");
+        assert_eq!(task.integration_status, "pending");
+        let reservation = store.budget_reservation_for("task_v1").unwrap().unwrap();
+        assert_eq!(reservation.allocated.max_model_steps, 50);
+        assert_eq!(reservation.consumed.model_steps, 7);
+        assert_eq!(reservation.consumed.tool_calls, 11);
+        assert_eq!(reservation.status, "active");
+        assert!(reservation.parent_task_id.is_none());
+        let kinds: Vec<String> = store
+            .events_after(0, None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|event| event.kind)
+            .collect();
+        assert!(kinds.contains(&"schema.migrated".to_string()), "{kinds:?}");
+        // The migrated root can spawn under v2 rules.
+        let child = store
+            .spawn_child(
+                "run_v1",
+                &SpawnChildRequest::new("legacy child brief"),
+                "legacy-spawn",
+            )
+            .unwrap();
+        assert_eq!(child.task.root_task_id, "task_v1");
+        assert_eq!(child.task.depth, 1);
+        store.release_instance_lock();
+        // Reopen is a no-op migration-wise.
+        let reopened = KernelStore::open(&home, Redactor::default()).unwrap();
+        assert_eq!(reopened.schema_version(), 2);
+        assert_eq!(reopened.tree_tasks("task_v1").unwrap().len(), 2);
+        reopened.release_instance_lock();
+    }
+
+    #[test]
+    fn read_only_open_of_v1_db_reads_tasks_as_roots() {
+        let home = make_v1_home("ro-v1");
+        let ro = ReadOnlyStore::open_read_only(&home, Redactor::default()).unwrap();
+        assert_eq!(ro.schema_version(), 1);
+        let task = ro.get_task("task_v1").unwrap().unwrap();
+        assert_eq!(task.root_task_id, "task_v1");
+        assert_eq!(task.depth, 0);
+        assert!(ro.children_of("task_v1").unwrap().is_empty());
+        assert_eq!(ro.tree_tasks("task_v1").unwrap().len(), 1);
+        assert!(ro.budget_status("task_v1").unwrap().is_some());
+    }
+
+    #[test]
+    fn newer_schema_db_refuses_open() {
+        let home = make_v1_home("newer-db");
+        let conn = Connection::open(home.join("kernel.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(99, ?1, 'x')",
+            params![now_ms()],
+        )
+        .unwrap();
+        drop(conn);
+        let err = KernelStore::open(&home, Redactor::default()).err().unwrap();
+        assert!(err.to_string().contains("newer than this binary"), "{err}");
+        assert!(ReadOnlyStore::open_read_only(&home, Redactor::default()).is_err());
     }
 }
