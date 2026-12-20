@@ -160,7 +160,18 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::Status => {
-            let router = RouterService::try_new(router_config)?;
+            // Read-only inspection: no quota seeding, no legacy
+            // state.json import/rename, no ledger creation/migration.
+            let ledger_path = router::ledger::default_ledger_path(None);
+            let ledger = if ledger_path.exists() {
+                router::ledger::Ledger::open_read_only(&ledger_path)?
+            } else {
+                router::ledger::Ledger::open(Some(std::path::Path::new(":memory:")))?
+            };
+            let router = RouterService::builder(router_config)
+                .ledger(ledger)
+                .read_only(true)
+                .build()?;
             print_pool_status(router.config(), &router.health_snapshot(), None);
             print_ledger_summary(router.ledger());
         }

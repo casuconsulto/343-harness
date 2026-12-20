@@ -121,13 +121,18 @@ tier = "strong"
 
 - ollama entries default to `capability_tier = "weak"` and
   `max_concurrent = 1`; cloud entries default to standard tier.
-- unknown protocols fail at startup naming the entry and protocol.
-  there is no silent openai fallthrough: openai-compatible endpoints
-  (including cloudflare workers ai) must set `protocol = "openai"`.
+- legacy openai-compatible protocol aliases (`groq`, `openrouter`,
+  `mistral`, `cerebras`, `cohere`, `nvidia`, `cloudflare`, any case)
+  are normalized to `openai` at startup with a warning, matching the
+  parent router's dispatch. true unknown protocols still fail at
+  startup naming the entry and protocol; there is no silent fallthrough
+  for anything else. new configs should set `protocol = "openai"`.
 - provider/key health lives in the sqlite ledger db
   (`provider_health` / `key_health`). a legacy `state.json` is imported
-  once at startup and renamed to `state.json.migrated-<timestamp>`;
-  if import fails the file is left untouched and the error is logged.
+  exactly once at startup — marker and import land in one transaction —
+  and renamed to `state.json.migrated-<timestamp>` as cleanup. if the
+  rename fails, the marker still prevents re-import from clobbering
+  newer sqlite health. `harness status` is read-only and never imports.
 - provider pins are per request/session. `POST /api/provider` now sets
   only the stateless `/v1/chat/completions` default and says so in its
   response (`scope: "stateless_chat"`); agent turns take an optional

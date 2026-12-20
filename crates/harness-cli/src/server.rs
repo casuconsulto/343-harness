@@ -1597,4 +1597,14 @@ mod tests {
         assert_eq!(body["scope"], "stateless_chat");
         assert!(body["message"].as_str().unwrap().contains("stateless"));
     }
+
+    #[test]
+    fn web_ui_sends_per_turn_provider() {
+        // The pin must be real for agent turns, not only stateless
+        // chat: ui state holds the selection and the turn body sends it.
+        assert!(INDEX_HTML.contains("selectedProvider: null"));
+        assert!(INDEX_HTML.contains("state.selectedProvider = name || null"));
+        assert!(INDEX_HTML.contains("provider: state.selectedProvider"));
+        assert!(INDEX_HTML.contains("for agent turns and stateless chat"));
+    }
 }

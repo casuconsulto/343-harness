@@ -228,6 +228,7 @@ const state = {
   usage: null,
   quota: null,
   planSteps: [],
+  selectedProvider: null,
   touchedFiles: [],
   wsFiles: [],
 };
@@ -447,11 +448,15 @@ async function loadSession(sessionId) {
 }
 
 async function pinProvider(name) {
+  // Agent turns carry this per turn; /api/provider only sets the
+  // stateless-chat default. Keep both in sync so the pin is real
+  // for agent turns and honest for stateless chat.
+  state.selectedProvider = name || null;
   await api('/api/provider', {
     method: 'POST',
     body: JSON.stringify({ provider: name || null }),
   });
-  appendMessage('system', 'Router', name ? `Pinned provider to ${name}` : 'Reset to auto-pool routing');
+  appendMessage('system', 'Router', name ? `Pinned provider to ${name} for agent turns and stateless chat` : 'Reset to auto-pool routing');
 }
 
 async function quotaAction(provider, action) {
@@ -558,7 +563,7 @@ async function sendPrompt() {
 
   const res = await api('/api/agent/turn', {
     method: 'POST',
-    body: JSON.stringify({ session_id: state.sessionId, prompt: text }),
+    body: JSON.stringify({ session_id: state.sessionId, prompt: text, provider: state.selectedProvider }),
   });
   const { turn_id } = await res.json();
   state.activeTurnId = turn_id;
