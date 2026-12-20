@@ -93,6 +93,51 @@ pub enum TaskCommands {
         #[arg(long)]
         direct: bool,
     },
+    /// Show the task tree containing a task (any node id
+    /// resolves to its root): nested, or --flat preorder
+    /// pages. --direct is read-only store inspection.
+    Tree {
+        task_id: String,
+        #[arg(long)]
+        flat: bool,
+        /// Flat pagination cursor: node seq to page after
+        #[arg(long)]
+        after_seq: Option<i64>,
+        #[arg(long)]
+        limit: Option<i64>,
+        /// Re-print whenever the tree snapshot changes
+        #[arg(long)]
+        watch: bool,
+        #[arg(long)]
+        direct: bool,
+    },
+    /// List a task's direct children in spawn order, with
+    /// the review queue (terminal, unintegrated diffs)
+    Children {
+        task_id: String,
+        /// Pagination cursor: spawn_seq to page after
+        #[arg(long)]
+        after_seq: Option<i64>,
+        #[arg(long)]
+        limit: Option<i64>,
+        #[arg(long)]
+        direct: bool,
+    },
+    /// Mark a child's integration status (operator verdict
+    /// on its diff; moves no code). Daemon-only mutation:
+    /// there is deliberately no --direct form.
+    Integrate {
+        child_task_id: String,
+        /// pending | integrated | rejected | superseded
+        #[arg(long)]
+        status: String,
+        #[arg(long)]
+        note: Option<String>,
+        /// Required (with --note) to integrate a child that
+        /// did not succeed verified; recorded on the event
+        #[arg(long)]
+        accept_unverified: bool,
+    },
     /// Waive a failed required process so it no longer blocks
     /// task success (explicit human act; recorded as a
     /// process.required_waived event; the agent has no waive
@@ -104,6 +149,18 @@ pub enum TaskCommands {
         /// Optional reason recorded on the waive event
         #[arg(long)]
         reason: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RootsCommands {
+    /// List root tasks with tree aggregates (node counts by
+    /// status, pending approvals, budget totals)
+    List {
+        #[arg(long)]
+        limit: Option<i64>,
+        #[arg(long)]
+        direct: bool,
     },
 }
 
@@ -250,6 +307,246 @@ pub(crate) fn waive_process_request(
         ),
         json!({ "reason": reason.map(str::trim).filter(|s| !s.is_empty()) }),
     )
+}
+
+/// Tree request path (pure): nested by default, flat
+/// preorder pages with after_seq/limit when asked.
+pub(crate) fn tree_request(
+    task_id: &str,
+    flat: bool,
+    after_seq: Option<i64>,
+    limit: Option<i64>,
+) -> String {
+    let mut path = format!("/api/tasks/{}/tree", seg(task_id));
+    let mut query: Vec<String> = Vec::new();
+    if flat {
+        query.push("flat=true".to_string());
+    }
+    if let Some(after_seq) = after_seq {
+        query.push(format!("after_seq={after_seq}"));
+    }
+    if let Some(limit) = limit {
+        query.push(format!("limit={limit}"));
+    }
+    if !query.is_empty() {
+        path.push('?');
+        path.push_str(&query.join("&"));
+    }
+    path
+}
+
+/// Children request path (pure): spawn_seq pagination.
+pub(crate) fn children_request(
+    task_id: &str,
+    after_seq: Option<i64>,
+    limit: Option<i64>,
+) -> String {
+    let mut path = format!("/api/tasks/{}/children", seg(task_id));
+    let mut query: Vec<String> = Vec::new();
+    if let Some(after_seq) = after_seq {
+        query.push(format!("after_seq={after_seq}"));
+    }
+    if let Some(limit) = limit {
+        query.push(format!("limit={limit}"));
+    }
+    if !query.is_empty() {
+        path.push('?');
+        path.push_str(&query.join("&"));
+    }
+    path
+}
+
+/// Roots request path (pure).
+pub(crate) fn roots_request(limit: Option<i64>) -> String {
+    match limit {
+        Some(limit) => format!("/api/roots?limit={limit}"),
+        None => "/api/roots".to_string(),
+    }
+}
+
+/// Integration request shape (pure): status validated here
+/// so a typo fails before the daemon round-trip; the api
+/// validates again (named 400). No idempotency key: the
+/// store marking itself replays on same-status re-mark.
+pub(crate) fn integrate_request(
+    child_task_id: &str,
+    status: &str,
+    note: Option<&str>,
+    accept_unverified: bool,
+) -> anyhow::Result<(String, Value)> {
+    if kernel::IntegrationStatus::parse(status).is_none() {
+        anyhow::bail!(
+            "unknown integration status '{status}' (pending|integrated|rejected|superseded)"
+        );
+    }
+    if accept_unverified && note.map(|n| n.trim().is_empty()).unwrap_or(true) {
+        anyhow::bail!("--accept-unverified requires --note recording the reason");
+    }
+    Ok((
+        format!("/api/tasks/{}/integration", seg(child_task_id)),
+        json!({
+            "status": status,
+            "note": note.map(str::trim).filter(|s| !s.is_empty()),
+            "accept_unverified": accept_unverified,
+        }),
+    ))
+}
+
+/// Direct (read-only store) tree value mirroring the api
+/// shape: nested, or flat preorder pages with seq cursors.
+pub(crate) fn direct_tree_value(
+    store: &kernel::ReadOnlyStore,
+    task_id: &str,
+    flat: bool,
+    after_seq: Option<i64>,
+    limit: Option<i64>,
+) -> anyhow::Result<Value> {
+    let task = store
+        .get_task(task_id)?
+        .ok_or_else(|| anyhow::anyhow!("task {task_id} not found"))?;
+    let tree = store
+        .tree(task_id)?
+        .ok_or_else(|| anyhow::anyhow!("task {task_id} not found"))?;
+    let snapshot_seq = store.latest_event_seq().unwrap_or(0);
+    if flat {
+        fn flatten(node: &kernel::TaskTreeNode, out: &mut Vec<Value>) {
+            let mut value = serde_json::to_value(node).unwrap_or(json!({}));
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("seq".to_string(), json!(out.len() + 1));
+                obj.insert(
+                    "child_task_ids".to_string(),
+                    json!(node
+                        .children
+                        .iter()
+                        .map(|child| child.task.id.clone())
+                        .collect::<Vec<_>>()),
+                );
+                obj.remove("children");
+            }
+            out.push(value);
+            for child in &node.children {
+                flatten(child, out);
+            }
+        }
+        let mut nodes = Vec::new();
+        flatten(&tree, &mut nodes);
+        let total = nodes.len() as i64;
+        let after = after_seq.unwrap_or(0).max(0);
+        let page: Vec<Value> = nodes
+            .into_iter()
+            .filter(|node| node["seq"].as_i64().unwrap_or(0) > after)
+            .take(limit.unwrap_or(100).clamp(1, 1000) as usize)
+            .collect();
+        let next_after_seq = page.last().and_then(|node| node["seq"].as_i64());
+        Ok(json!({
+            "root_task_id": task.root_task_id,
+            "task_id": task_id,
+            "snapshot_seq": snapshot_seq,
+            "flat": true,
+            "nodes": page,
+            "total": total,
+            "next_after_seq": next_after_seq,
+            "has_more": next_after_seq.map(|seq| seq < total).unwrap_or(false),
+            "direct": true,
+        }))
+    } else {
+        Ok(json!({
+            "root_task_id": task.root_task_id,
+            "task_id": task_id,
+            "snapshot_seq": snapshot_seq,
+            "flat": false,
+            "tree": tree,
+            "direct": true,
+        }))
+    }
+}
+
+/// Direct children value mirroring the api shape.
+pub(crate) fn direct_children_value(
+    store: &kernel::ReadOnlyStore,
+    task_id: &str,
+    after_seq: Option<i64>,
+    limit: Option<i64>,
+) -> anyhow::Result<Value> {
+    let task = store
+        .get_task(task_id)?
+        .ok_or_else(|| anyhow::anyhow!("task {task_id} not found"))?;
+    let tree = store
+        .tree(task_id)?
+        .ok_or_else(|| anyhow::anyhow!("task {task_id} not found"))?;
+    fn find<'a>(node: &'a kernel::TaskTreeNode, task_id: &str) -> Option<&'a kernel::TaskTreeNode> {
+        if node.task.id == task_id {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find(child, task_id))
+    }
+    let node = find(&tree, task_id).ok_or_else(|| anyhow::anyhow!("task {task_id} not found"))?;
+    let after = after_seq.unwrap_or(0);
+    let total = node.children.len() as i64;
+    let page: Vec<&kernel::TaskTreeNode> = node
+        .children
+        .iter()
+        .filter(|child| child.task.spawn_seq.unwrap_or(0) > after)
+        .take(limit.unwrap_or(100).clamp(1, 1000) as usize)
+        .collect();
+    let next_after_seq = page.last().and_then(|child| child.task.spawn_seq);
+    let review_queue = store
+        .review_queue(task_id)
+        .unwrap_or_default()
+        .iter()
+        .map(|child| child.id.clone())
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "root_task_id": task.root_task_id,
+        "task_id": task_id,
+        "children": page,
+        "total": total,
+        "next_after_seq": next_after_seq,
+        "has_more": next_after_seq
+            .map(|seq| {
+                node.children
+                    .iter()
+                    .any(|child| child.task.spawn_seq.unwrap_or(0) > seq)
+            })
+            .unwrap_or(false),
+        "review_queue": review_queue,
+        "direct": true,
+    }))
+}
+
+/// Direct roots value mirroring the api aggregates.
+pub(crate) fn direct_roots_value(
+    store: &kernel::ReadOnlyStore,
+    limit: Option<i64>,
+) -> anyhow::Result<Value> {
+    let roots = store.roots(limit.unwrap_or(100).clamp(1, 1000))?;
+    Ok(json!({
+        "roots": roots
+            .iter()
+            .map(|summary| {
+                let allocated = store
+                    .budget_reservation_for(&summary.root.id)
+                    .ok()
+                    .flatten()
+                    .map(|reservation| json!(reservation.allocated))
+                    .unwrap_or_else(|| {
+                        json!(summary.root.effective_budget().unwrap_or_default())
+                    });
+                json!({
+                    "root": summary.root,
+                    "task_count": summary.task_count,
+                    "counts_by_status": summary.counts_by_status,
+                    "pending_approvals": summary.pending_approvals,
+                    "budget": {
+                        "allocated": allocated,
+                        "consumed": summary.consumed,
+                    },
+                    "consumed": summary.consumed,
+                })
+            })
+            .collect::<Vec<_>>(),
+        "direct": true,
+    }))
 }
 
 /// Decide request shape (pure): grant lifetime as a relative
@@ -625,6 +922,66 @@ pub async fn run_task_command(cmd: TaskCommands) -> anyhow::Result<()> {
                 );
             }
         }
+        TaskCommands::Tree {
+            task_id,
+            flat,
+            after_seq,
+            limit,
+            watch,
+            direct,
+        } => {
+            // --watch re-prints on snapshot change (poll;
+            // ctrl-c ends it). One-shot otherwise.
+            let mut last_printed: Option<String> = None;
+            loop {
+                let value = if direct {
+                    let store = direct_store()?;
+                    direct_tree_value(&store, &task_id, flat, after_seq, limit)?
+                } else {
+                    daemon_request("GET", &tree_request(&task_id, flat, after_seq, limit), None)
+                        .await?
+                };
+                let rendered =
+                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+                if last_printed.as_deref() != Some(rendered.as_str()) {
+                    println!("{rendered}");
+                    last_printed = Some(rendered);
+                }
+                if !watch {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+        TaskCommands::Children {
+            task_id,
+            after_seq,
+            limit,
+            direct,
+        } => {
+            if direct {
+                let store = direct_store()?;
+                print_json(&direct_children_value(&store, &task_id, after_seq, limit)?);
+            } else {
+                print_json(
+                    &daemon_request("GET", &children_request(&task_id, after_seq, limit), None)
+                        .await?,
+                );
+            }
+        }
+        TaskCommands::Integrate {
+            child_task_id,
+            status,
+            note,
+            accept_unverified,
+        } => {
+            // Operator mutation through the daemon (auth
+            // token applies); no --direct form, marking is a
+            // recorded act, not inspection.
+            let (path, body) =
+                integrate_request(&child_task_id, &status, note.as_deref(), accept_unverified)?;
+            print_json(&daemon_request("POST", &path, Some(body)).await?);
+        }
         TaskCommands::WaiveProcess {
             task_id,
             process_id,
@@ -636,6 +993,20 @@ pub async fn run_task_command(cmd: TaskCommands) -> anyhow::Result<()> {
             // not inspection.
             let (path, body) = waive_process_request(&task_id, &process_id, reason.as_deref());
             print_json(&daemon_request("POST", &path, Some(body)).await?);
+        }
+    }
+    Ok(())
+}
+
+pub async fn run_roots_command(cmd: RootsCommands) -> anyhow::Result<()> {
+    match cmd {
+        RootsCommands::List { limit, direct } => {
+            if direct {
+                let store = direct_store()?;
+                print_json(&direct_roots_value(&store, limit)?);
+            } else {
+                print_json(&daemon_request("GET", &roots_request(limit), None).await?);
+            }
         }
     }
     Ok(())
@@ -1076,5 +1447,87 @@ mod tests {
             decide_body(false, "run", 24, None)["grant_ttl_ms"],
             json!(null)
         );
+    }
+    #[test]
+    fn tree_children_roots_integrate_request_shapes() {
+        assert_eq!(
+            tree_request("task_1", false, None, None),
+            "/api/tasks/task_1/tree"
+        );
+        assert_eq!(
+            tree_request("task_1", true, Some(2), Some(5)),
+            "/api/tasks/task_1/tree?flat=true&after_seq=2&limit=5"
+        );
+        assert_eq!(
+            children_request("a/b", Some(1), None),
+            "/api/tasks/a%2Fb/children?after_seq=1"
+        );
+        assert_eq!(roots_request(None), "/api/roots");
+        assert_eq!(roots_request(Some(3)), "/api/roots?limit=3");
+        let (path, body) =
+            integrate_request("child_1", "integrated", Some("  reviewed  "), true).unwrap();
+        assert_eq!(path, "/api/tasks/child_1/integration");
+        assert_eq!(
+            body,
+            json!({"status": "integrated", "note": "reviewed", "accept_unverified": true})
+        );
+        // Typos and unreasoned accept-unverified fail locally.
+        assert!(integrate_request("child_1", "merged", None, false).is_err());
+        assert!(integrate_request("child_1", "integrated", None, true).is_err());
+        assert!(integrate_request("child_1", "rejected", None, false).is_ok());
+    }
+
+    #[test]
+    fn direct_tree_children_roots_read_only_shapes() {
+        // --direct inspection mirrors the api shapes from the
+        // read-only store: nested + flat tree, children page,
+        // roots aggregates.
+        let home = std::env::temp_dir().join(format!(
+            "harness-cli-direct-tree-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let store = kernel::OwnerStore::open(&home, kernel::Redactor::default()).unwrap();
+        let mut req = kernel::CreateTaskRequest::new("root prompt");
+        req.repo_path = Some("/tmp/repo".to_string());
+        let root = store.create_task(&req, None, None, None).unwrap();
+        let child = store
+            .spawn_child(
+                &root.run.id,
+                &kernel::SpawnChildRequest::new("child brief"),
+                "cli-direct-spawn",
+            )
+            .unwrap();
+        let ro = kernel::ReadOnlyStore::open_read_only(&home, kernel::Redactor::default()).unwrap();
+
+        let nested = direct_tree_value(&ro, &child.task.id, false, None, None).unwrap();
+        assert_eq!(nested["root_task_id"], json!(root.task.id));
+        assert_eq!(nested["direct"], true);
+        assert_eq!(nested["tree"]["task"]["id"], json!(root.task.id));
+        assert_eq!(
+            nested["tree"]["children"][0]["task"]["id"],
+            json!(child.task.id)
+        );
+        assert!(nested["snapshot_seq"].as_i64().unwrap() > 0);
+
+        let flat = direct_tree_value(&ro, &root.task.id, true, Some(1), Some(1)).unwrap();
+        assert_eq!(flat["total"], 2);
+        assert_eq!(flat["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(flat["nodes"][0]["seq"], 2);
+        assert_eq!(flat["nodes"][0]["task"]["id"], json!(child.task.id));
+        assert_eq!(flat["has_more"], false);
+
+        let children = direct_children_value(&ro, &root.task.id, None, None).unwrap();
+        assert_eq!(children["total"], 1);
+        assert_eq!(children["children"][0]["task"]["id"], json!(child.task.id));
+        assert_eq!(children["review_queue"], json!([]));
+
+        let roots = direct_roots_value(&ro, None).unwrap();
+        assert_eq!(roots["roots"].as_array().unwrap().len(), 1);
+        assert_eq!(roots["roots"][0]["task_count"], 2);
+        assert_eq!(roots["roots"][0]["root"]["id"], json!(root.task.id));
+        assert!(roots["roots"][0]["budget"]["allocated"].is_object());
+
+        assert!(direct_tree_value(&ro, "task_nope", false, None, None).is_err());
     }
 }

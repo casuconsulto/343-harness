@@ -663,6 +663,16 @@ impl OwnerStore {
     ) -> StoreResult<Vec<EventRow>> {
         self.inner.events_after(after_seq, run_id, limit)
     }
+    /// Events in one tree (slice 2 §12.3 sse root filter):
+    /// every event whose task belongs to `root_task_id`.
+    pub fn events_after_root(
+        &self,
+        after_seq: i64,
+        root_task_id: &str,
+        limit: i64,
+    ) -> StoreResult<Vec<EventRow>> {
+        self.inner.events_after_root(after_seq, root_task_id, limit)
+    }
     pub fn latest_event_seq(&self) -> StoreResult<i64> {
         self.inner.latest_event_seq()
     }
@@ -1257,10 +1267,7 @@ impl OwnerStore {
     ) -> StoreResult<Vec<(TaskRow, RunRow)>> {
         self.inner.terminal_children_without_handoff(limit)
     }
-    pub fn latest_provider_entry_for_run(
-        &self,
-        run_id: &str,
-    ) -> StoreResult<Option<String>> {
+    pub fn latest_provider_entry_for_run(&self, run_id: &str) -> StoreResult<Option<String>> {
         self.inner.latest_provider_entry_for_run(run_id)
     }
     pub fn integration_accepted_unverified(&self, child_task_id: &str) -> StoreResult<bool> {
@@ -1533,6 +1540,16 @@ impl ReadOnlyStore {
     ) -> StoreResult<Vec<EventRow>> {
         self.inner.events_after(after_seq, run_id, limit)
     }
+    /// Events in one tree (slice 2 §12.3 sse root filter):
+    /// every event whose task belongs to `root_task_id`.
+    pub fn events_after_root(
+        &self,
+        after_seq: i64,
+        root_task_id: &str,
+        limit: i64,
+    ) -> StoreResult<Vec<EventRow>> {
+        self.inner.events_after_root(after_seq, root_task_id, limit)
+    }
     pub fn latest_event_seq(&self) -> StoreResult<i64> {
         self.inner.latest_event_seq()
     }
@@ -1645,10 +1662,7 @@ impl ReadOnlyStore {
     pub fn waiting_children_runs(&self) -> StoreResult<Vec<RunRow>> {
         self.inner.waiting_children_runs()
     }
-    pub fn latest_provider_entry_for_run(
-        &self,
-        run_id: &str,
-    ) -> StoreResult<Option<String>> {
+    pub fn latest_provider_entry_for_run(&self, run_id: &str) -> StoreResult<Option<String>> {
         self.inner.latest_provider_entry_for_run(run_id)
     }
     pub fn integration_accepted_unverified(&self, child_task_id: &str) -> StoreResult<bool> {
@@ -3180,6 +3194,37 @@ impl KernelStore {
         Ok(out)
     }
 
+    /// Tree-filtered event read for the sse `?root_task_id=`
+    /// filter (§12.3). Membership is by the event's task row
+    /// (join on `tasks.root_task_id`), not by payload, so
+    /// slice-1-shaped events without tree fields in the
+    /// payload are still included. Events with no task
+    /// (kernel-global) are excluded: they belong to no tree.
+    /// On a pre-v2 read-only DB every task is its own root,
+    /// so the filter degrades to that task's events.
+    pub fn events_after_root(
+        &self,
+        after_seq: i64,
+        root_task_id: &str,
+        limit: i64,
+    ) -> StoreResult<Vec<EventRow>> {
+        let conn = self.lock();
+        let sql = if self.db_schema_version >= 2 {
+            "SELECT e.* FROM events e JOIN tasks t ON t.id = e.task_id
+             WHERE e.seq > ?1 AND t.root_task_id = ?2 ORDER BY e.seq LIMIT ?3"
+        } else {
+            "SELECT e.* FROM events e JOIN tasks t ON t.id = e.task_id
+             WHERE e.seq > ?1 AND t.id = ?2 ORDER BY e.seq LIMIT ?3"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params![after_seq, root_task_id, limit], event_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn latest_event_seq(&self) -> StoreResult<i64> {
         let conn = self.lock();
         Ok(
@@ -3909,7 +3954,8 @@ impl KernelStore {
         // through the same admission as waiting_approval —
         // park released every slot, re-entry re-acquires
         // global + writing bucket + per-tree share atomically.
-        if !already_active && !matches!(run.status.as_str(), "waiting_approval" | "waiting_children")
+        if !already_active
+            && !matches!(run.status.as_str(), "waiting_approval" | "waiting_children")
         {
             return Err(StoreError::InvalidTransition(format!(
                 "run {run_id} is {}; only waiting_approval/waiting_children runs re-enter through admission",
@@ -6704,7 +6750,9 @@ impl KernelStore {
     }
 
     /// Terminal child tasks whose latest run has no
-    /// `child_handoff` artifact yet (slice 2 §12.1): direct
+    /// `child_handoff` artifact yet, or has the artifact but
+    /// crashed before its `child.handoff` event (slice 2
+    /// §12.1): direct
     /// store transitions (queued/parked cancel cascade,
     /// recovery reconcile) bypass the executor finish path,
     /// so the scheduler sweeps these and writes the handoff.
@@ -6724,7 +6772,8 @@ impl KernelStore {
                AND t.status IN ('succeeded_verified','succeeded_unverified','failed','failed_verification','cancelled')
                AND r.attempt_index = (SELECT MAX(attempt_index) FROM runs WHERE task_id = t.id)
                AND r.status IN ('succeeded_verified','succeeded_unverified','failed','failed_verification','cancelled')
-               AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.run_id = r.id AND a.kind = 'child_handoff')
+               AND (NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.run_id = r.id AND a.kind = 'child_handoff')
+                    OR NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'child.handoff' AND e.task_id = t.id AND e.run_id = r.id))
              ORDER BY t.updated_at_ms LIMIT ?1",
         )?;
         let rows: Vec<(TaskRow, String)> = stmt
@@ -6736,7 +6785,11 @@ impl KernelStore {
         let mut out = Vec::new();
         for (task, run_id) in rows {
             if let Some(run) = conn
-                .query_row("SELECT * FROM runs WHERE id = ?1", params![run_id], run_from_row)
+                .query_row(
+                    "SELECT * FROM runs WHERE id = ?1",
+                    params![run_id],
+                    run_from_row,
+                )
                 .optional()?
             {
                 out.push((task, run));
@@ -6747,10 +6800,7 @@ impl KernelStore {
 
     /// Provider entry of a run's latest finished inference
     /// (slice 2 §10.1 prefer_distinct_entry sibling check).
-    pub fn latest_provider_entry_for_run(
-        &self,
-        run_id: &str,
-    ) -> StoreResult<Option<String>> {
+    pub fn latest_provider_entry_for_run(&self, run_id: &str) -> StoreResult<Option<String>> {
         let conn = self.lock();
         let payload: Option<String> = conn
             .query_row(
@@ -7859,6 +7909,16 @@ mod tests {
             .map(|event| event.kind)
             .collect();
         assert!(kinds.contains(&"schema.migrated".to_string()), "{kinds:?}");
+        // Roots query over the migrated DB: the legacy task
+        // is a root of one with its usage aggregated.
+        let roots = store.roots(10).unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].root.id, "task_v1");
+        assert_eq!(roots[0].task_count, 1);
+        assert_eq!(roots[0].counts_by_status.get("queued"), Some(&1));
+        assert_eq!(roots[0].pending_approvals, 0);
+        assert_eq!(roots[0].consumed.model_steps, 7);
+        assert_eq!(roots[0].consumed.tool_calls, 11);
         // The migrated root can spawn under v2 rules.
         let child = store
             .spawn_child(
@@ -7888,6 +7948,19 @@ mod tests {
         assert!(ro.children_of("task_v1").unwrap().is_empty());
         assert_eq!(ro.tree_tasks("task_v1").unwrap().len(), 1);
         assert!(ro.budget_status("task_v1").unwrap().is_some());
+        // Roots query on the unmigrated DB (read-only
+        // inspection of a slice-1 home): legacy task is a
+        // root of one, consumed synthesized from run usage,
+        // never a misleading zero.
+        let roots = ro.roots(10).unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].root.id, "task_v1");
+        assert_eq!(roots[0].task_count, 1);
+        assert_eq!(roots[0].consumed.model_steps, 7);
+        let tree = ro.tree("task_v1").unwrap().unwrap();
+        assert_eq!(tree.task.id, "task_v1");
+        assert!(tree.children.is_empty());
+        assert!(ro.events_after_root(0, "task_v1", 10).unwrap().is_empty());
     }
 
     #[test]

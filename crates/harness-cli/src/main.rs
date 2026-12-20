@@ -116,6 +116,11 @@ enum Commands {
         #[command(subcommand)]
         command: cli_kernel::TaskCommands,
     },
+    /// Root tasks with child-tree aggregates (kernel)
+    Roots {
+        #[command(subcommand)]
+        command: cli_kernel::RootsCommands,
+    },
     /// Kernel runs (existing interactive `run` keeps its name)
     Runs {
         #[command(subcommand)]
@@ -417,6 +422,9 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::Task { command } => {
             cli_kernel::run_task_command(command).await?;
+        }
+        Commands::Roots { command } => {
+            cli_kernel::run_roots_command(command).await?;
         }
         Commands::Runs { command } => {
             cli_kernel::run_runs_command(command).await?;

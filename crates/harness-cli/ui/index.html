@@ -667,6 +667,13 @@ async function sendPrompt() {
         setBusy(false, ev.cancelled ? 'Turn cancelled' : 'Idle — ready');
         refreshTelemetry();
         break;
+      default:
+        // Unknown event types are ignored, including slice-2
+        // tree events (child.*/budget.*/grant.*): web turns
+        // are roots with child_policy deny until this ui can
+        // render a tree, so tree vocabulary must never break
+        // a turn stream.
+        break;
     }
   };
   es.onerror = () => {

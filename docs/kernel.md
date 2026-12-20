@@ -1,4 +1,4 @@
-# durable dev-run kernel (slice 1)
+# durable dev-run kernel (slices 1–2)
 
 `crates/kernel` is the durable execution layer under the router:
 tasks and runs persist in sqlite (WAL) under the harness state
@@ -163,6 +163,205 @@ silent behavior:
     shutdown-timeout survivor — the lock does not stay held
     under live work once the process is gone.
 
+16. **child caps: depth 3, fanout 8, children 32, tree 64.**
+    a child is an ordinary task with `parent_task_id` /
+    `parent_run_id` / `root_task_id` / `depth` / `spawn_seq`
+    (schema v2; existing tasks migrate to roots of one).
+    config `[kernel] max_child_depth` (default 3, 0 disables
+    spawning), `max_fanout_per_run` (8 concurrent
+    non-terminal children per parent run),
+    `max_children_per_task` (32 total per parent task),
+    `max_tree_tasks` (64 per tree, root included),
+    `max_concurrent_runs_per_tree` (unset = global cap only).
+    caps are counted and enforced inside the spawn
+    transaction; hitting one fails the `spawn_child` tool
+    call with a named error (`child.spawn_rejected` event),
+    never queues silently and never kills siblings. a brief
+    byte-identical to an ancestor's is rejected
+    (`recursive_brief`) unless the spawn records
+    `allow_recursive_brief`.
+17. **child policy: allow / approve_each / deny, stricter
+    wins.** operator-created roots default `allow`; web-turn
+    roots are `deny` until the web ui renders trees (unknown
+    tree events are ignored by the ui, never a turn error);
+    read-only children default `deny`. a child inherits the
+    stricter of its parent's policy and its own — `deny`
+    subtrees cannot spawn and `approve_each` cannot be
+    relaxed from below. under `approve_each` **every** spawn
+    cards to the user, always: a prior approval or a minted
+    run/task grant never covers the next spawn. when one
+    spawn needs both the approve_each card and the
+    existing-checkout shared-write card, they collapse into
+    one combined card naming both reasons, scoped to the
+    stricter existing-workspace scope (hash-bound to the
+    exact spawn args), so a grant minted from it covers no
+    benign write and no different spawn. secret-like context
+    attachments still card per file, exact-path, before any
+    content is read.
+18. **budgets subdivide; the tree ledger is reservations.**
+    the root budget is the tree budget. each spawn allocates
+    from the parent's remainder (allocation − own consumed −
+    active sibling allocations − released children's
+    consumption); the parent keeps a 25% reserve of its
+    remainder unless the spawn/topup records
+    `use_reserve: true`. an omitted child budget defaults to
+    a quarter of the post-reserve remainder. allocation is a
+    hard cap for the subtree; `topup_child` is the explicit,
+    recorded way to raise a live child from the parent's
+    remainder. unused allocation returns on child terminal
+    state (`budget.released`); consumed stays charged;
+    resume mints nothing (default 4, tree-wide). exhaustion
+    parks the child `needs_attention`
+    (`budget_exhausted`), resumable after topup — nothing is
+    killed mid-tool-call. **tree wall accounting is by
+    subdivision, not by a separate tree clock:** wall secs
+    allocate and release like every other dimension, a
+    parent's own-spend cap is its consumption plus its
+    unreserved remainder, and approval-park /
+    waiting-children time is excluded from each run's wall
+    clock — so no subtree can outlive the root wall budget,
+    and parked time is never charged twice. the deviation
+    from a literal "root creation + max_wall_secs" deadline
+    is deliberate: a tree whose root sat parked on approvals
+    does not expire underneath its children.
+19. **grants attenuate only; the parent never approves.**
+    a spawn may pass grant scopes the parent currently
+    holds; each must be a subset (`is_subset_of`, every
+    dimension) of a live parent grant, expiry no later than
+    the source. inherited grants record
+    `inherited_from_grant_id`, are revocable independently,
+    and void automatically when the source is revoked or
+    expires (rechecked per covered call). a worktree child
+    does not inherit the parent's checkout grant — its
+    worktree is its own workspace; an existing-mode child
+    may rely on the same checkout grant only when spawn
+    records that reliance, and revoke then cards the child
+    mid-run like the parent. destructive / external / secret
+    / unknown / keep-alive / process-kill are never
+    grant-covered at any depth. every approval in the tree
+    bubbles to the user surface labeled with its tree path;
+    the parent is notified but has no decide path, and the
+    store refuses agent-surface decisions.
+20. **wait settles on needs_attention / interrupted, not
+    only terminal.** `wait_children` parks the parent in
+    `waiting_children` holding no scheduler slot and no
+    writing bucket (park is state + checkpoint, re-entry
+    through admission ahead of fresh claims). the wait
+    settles when every named child is terminal **or** parked
+    in `needs_attention` / `interrupted` — states only the
+    parent (topup / resume / cancel) or the operator can
+    move. waiting for terminal-only would deadlock a
+    budget-exhausted child against its waiting parent. the
+    result names each child's status and `settled` flag, so
+    partial results are first-class; timeout is not an
+    error. failure does not cascade up: a failed child is a
+    handoff the parent handles. cancellation does cascade
+    down (depth-first, `ancestor_cancelled`, pending
+    approvals voided in the same tree transaction; a crash
+    mid-cascade is reconciled on recovery). a parent cannot
+    reach `succeeded_*` over live descendants — it waits,
+    cancels, or explicitly abandons them
+    (`parent_completed_abandon`, recorded).
+21. **integration is marking, not merging.** a terminal
+    child gets a kernel-computed handoff artifact +
+    `child.handoff` event (status/budget/verification/routing
+    are kernel fields; the agent summary is bounded text,
+    never trusted for state). handoff writes are serialized
+    in-process between the executor finish path and the
+    scheduler sweep that heals terminal children whose
+    transition bypassed an executor (queued/parked cancel)
+    and the crash window between handoff artifact create
+    and its event (`record_child_handoff` is idempotent per
+    artifact, so healing appends exactly the missing event,
+    never a second handoff). the
+    review queue is a query (terminal children, pending
+    integration, unintegrated diff); `mark_integrated` (tool)
+    and `POST /api/tasks/{id}/integration` /
+    `harness task integrate` (operator) set
+    `pending|integrated|rejected|superseded` as an event and
+    move no code. integrating a child that did not succeed
+    verified requires `accept_unverified` with a recorded
+    reason. no auto-merge, no auto-commit, at any depth; the
+    parent applies diffs in its own worktree and its own
+    verification gates its success.
+
+## child agents (slice 2)
+
+the agent-facing surface is kernel-mediated tools, present
+in every kernel run unless policy disables spawning:
+`spawn_child`, `wait_children`, `message_child`,
+`cancel_child`, `list_children`, `topup_child`,
+`mark_integrated`, `resume_child`, `finish`. a parent can
+only address its own descendants (ancestry checked in the
+store); messaging a terminal child is a named error, not a
+resume; a parent may resume its own interrupted /
+needs-attention children, force-resume of terminal-verified
+stays operator-only. spawn is idempotent on
+(parent run, tool call): a replayed spawn returns the
+original child instead of a twin.
+
+context is a stand-alone brief, never inherited transcript.
+the brief (≤128KiB) is stored as a redacted artifact and
+hashed into the spawn event; the child's first message is
+kernel-composed from brief + workspace facts. explicit
+attachments only: tree artifact ids, repo file paths
+snapshotted at spawn (secret-like paths card first), a
+bounded `parent_summary` (≤16KiB); total attachments
+≤256KiB, each named in the spawn event.
+
+workspace modes: `worktree` (writing default, own worktree
++ branch off the pinned base), `read_only` (no worktree,
+write/process denied by policy, default 5), `existing`
+(child writes in the parent's checkout; only with a
+covering checkout grant or the shared-write card, and
+serialized — at most one active existing writer per
+checkout in the tree, parent included).
+
+routing attenuates: child `minimum_tier` is at least the
+parent's unless a role default is lower and the spawn
+explicitly records `allow_lower_tier` (`implement` /
+`review` / `research` default standard, `test` /
+`mechanical` may go weak, no role inherits);
+`allowed_entries` intersect, `denied_entries` union, a
+requested-model pin does not inherit, priority may lower
+but never rise above the root's. `prefer_distinct_entry`
+is a soft ranking penalty, never a starvation constraint.
+kernel runs still load no MCP at any depth (default 12).
+
+tree state is queryable and streamable: `GET
+/api/tasks/{id}/tree` (nested, or `?flat=true` preorder
+pages by node `seq` via `after_seq`/`limit`; any node id
+resolves to its root; `snapshot_seq` names the event seq
+the snapshot is consistent with), `GET
+/api/tasks/{id}/children` (direct children, spawn_seq
+pagination, review queue), `GET /api/roots` (aggregates:
+task count, counts by status, pending approvals, budget
+allocated/consumed), `POST /api/tasks/{id}/integration`,
+and `GET /api/events/stream?root_task_id=` (tree-filtered
+sse; any node id resolves to its root, unknown id is a 404
+before the stream opens, reconnect with `after_seq`
+unchanged; the plain `/api/events` list takes the same
+filter). auth is the existing shape: bearer everywhere,
+query token sse-only. cli mirrors it: `harness task tree
+<id> [--flat] [--after-seq n] [--limit n] [--watch]`,
+`harness task children <id>`, `harness roots list`,
+`harness task integrate <child> --status … [--note …]
+[--accept-unverified]`. `--direct` read-only inspection
+works for tree/children/roots (lock-free, refuses to create
+state); integrate is a daemon mutation with deliberately
+no `--direct` form. a pre-v2 database opened read-only
+reads every task as a root of one, with consumed budget
+synthesized from recorded run usage.
+
+schema v2 migration is additive (tree columns +
+`budget_reservations` + indexes), forward-only under the
+default-7 checksum policy: existing tasks become roots,
+reservations backfill from task budget + latest run usage,
+a `schema.migrated` event records it, and an older binary
+refuses the migrated db. rollback is the slice-1 binary
+plus the pre-migration db backup, never the old binary on
+the migrated db.
+
 ## trust model
 
 - **http surface.** bearer token auth on every kernel/compat
@@ -296,9 +495,12 @@ silent behavior:
 
 ## api + cli surface
 
-api: `/api/tasks`, `/api/tasks/{id}/runs`, `/api/runs`
+api: `/api/tasks`, `/api/tasks/{id}/runs`,
+`/api/tasks/{id}/tree`, `/api/tasks/{id}/children`,
+`/api/tasks/{id}/integration`, `/api/roots`, `/api/runs`
 (+`/events`, `/cancel`, `/resume`, `/message`, `/cleanup`,
-`/session` export), `/api/events` (+`/stream` sse replay),
+`/session` export), `/api/events` (+`/stream` sse replay, both taking a
+`root_task_id` tree filter),
 `/api/approvals` (+`/{id}/decision`), `/api/grants`
 (+`/{id}/revoke`), `/api/artifacts`, `/api/processes`,
 `/api/kernel/health`, `/api/kernel/recover/dry-run`,
@@ -317,7 +519,8 @@ cache. process output artifacts are bounded head+tail
 windows (head + omission marker + tail) with true byte totals
 in metadata — not the full stream.
 
-cli: `harness task create|list|show`, `harness runs
+cli: `harness task create|list|show|tree|children|integrate`,
+`harness roots list`, `harness runs
 list|show|events|cancel|resume|message|grants|cleanup|
 export-session`, `harness task waive-process`,
 `harness approval list|decide|revoke`,
@@ -356,7 +559,10 @@ name program + cwd + length, never command args.
 config: optional `[kernel]` in providers.toml
 (`max_concurrent_runs`, `max_concurrent_writing_runs_per_repo`,
 `lease_secs`, `heartbeat_secs`, `approval_timeout_secs`,
-`verification_repair_loops`). unknown keys, wrong types, and
+`verification_repair_loops`, and the slice-2 child caps
+`max_child_depth`, `max_fanout_per_run`,
+`max_children_per_task`, `max_tree_tasks`,
+`max_concurrent_runs_per_tree` — default 16). unknown keys, wrong types, and
 out-of-range values are named startup errors
 (`invalid kernel config in <path>: [kernel] <key> …`), never
 silent defaults. `verification_repair_loops` is global kernel

@@ -4958,73 +4958,23 @@ async fn spawn_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResul
             Err(e) => return tool_err("approval_failed", format!("{e:#}")),
         }
     }
-    // approve_each (§6.4): every spawn cards, never
-    // grant-covered, even if a prior decision minted a grant.
-    let mut spawn_approved = false;
-    if parent.child_policy_enum() == ChildPolicy::ApproveEach {
-        let brief_hash = crate::sha256::sha256_hex(parsed.brief.as_bytes());
-        let scope = GrantScope {
-            tool_name: Some("spawn_child".into()),
-            risk_class: Some("spawn".into()),
-            path: Some(env.workspace.display().to_string()),
-            capability: Some("spawn_child".into()),
-            command_hash: Some(args_hash.clone()),
-            ..Default::default()
-        };
-        let outcome = request_approval_and_park(
-            &env.inner,
-            &parent,
-            &env.run,
-            None,
-            "spawn_child",
-            &format!(
-                "spawn child '{}' (role {}, mode {})",
-                parsed.title.as_deref().unwrap_or("(untitled)"),
-                parsed.role.as_deref().unwrap_or("-"),
-                mode.as_str()
-            ),
-            json!({
-                "title": parsed.title,
-                "role": parsed.role,
-                "workspace_mode": mode.as_str(),
-                "budget": budget,
-                "brief_sha256": brief_hash,
-                "brief_preview": truncate(&parsed.brief, 1000),
-                "args_hash": args_hash,
-            }),
-            &scope,
-            &env.cancel,
-            Some(&env.wall),
-            false,
-        )
-        .await;
-        match outcome {
-            Ok(ApprovalOutcome::Approved { scope: decided, .. })
-                if scope_covers(&decided, &scope) =>
-            {
-                spawn_approved = true;
-            }
-            Ok(ApprovalOutcome::Approved { .. }) => {
-                return tool_err(
-                    "approval_scope_too_narrow",
-                    "approved scope does not cover this spawn",
-                )
-            }
-            Ok(ApprovalOutcome::Denied(reason)) => {
-                return tool_err("approval_denied", reason)
-            }
-            Ok(ApprovalOutcome::Cancelled) => {
-                return tool_err("cancelled", "spawn cancelled during approval")
-            }
-            Err(e) => return tool_err("approval_failed", format!("{e:#}")),
-        }
-    }
-    // Existing-mode child (§7.3): authorized without a card
-    // only by a covering checkout grant the parent itself holds
-    // (parent existing) or an inherited checkout grant recorded
-    // at spawn; otherwise the shared-write card decides.
-    let mut workspace_approved = false;
-    if mode == WorkspaceMode::ExistingCheckout {
+    // Spawn authorization cards. Two independent reasons can
+    // card one spawn: approve_each policy (§6.4, every spawn
+    // cards, never grant-covered) and an existing-mode child
+    // without a covering checkout grant (§7.3, shared-write
+    // risk). When both apply they collapse into ONE combined
+    // card naming both reasons (lane C): the combined scope
+    // is the stricter existing-workspace scope (tool
+    // spawn_child, risk spawn, checkout path, capability
+    // existing_checkout_write, hash-bound to the exact spawn
+    // args), so a minted run/task grant from it covers no
+    // benign write and no different spawn; the decided scope
+    // must still cover it whole or the spawn fails closed.
+    // Single-reason cards keep their exact prior kind/scope/
+    // detail shapes, so a pending card from before a restart
+    // still reuses instead of re-asking.
+    let needs_spawn_card = parent.child_policy_enum() == ChildPolicy::ApproveEach;
+    let needs_existing_card = if mode == WorkspaceMode::ExistingCheckout {
         let inherited_checkout = parsed
             .grants
             .iter()
@@ -5045,24 +4995,74 @@ async fn spawn_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResul
                             })
                             .unwrap_or(false)
                 });
-        if !inherited_checkout && !parent_grant_covers {
-            let scope = GrantScope {
-                tool_name: Some("spawn_child".into()),
-                risk_class: Some("spawn".into()),
-                path: Some(repo_path.clone()),
-                capability: Some("existing_checkout_write".into()),
-                command_hash: Some(args_hash.clone()),
-                ..Default::default()
-            };
-            let outcome = request_approval_and_park(
-                &env.inner,
-                &parent,
-                &env.run,
-                None,
+        !inherited_checkout && !parent_grant_covers
+    } else {
+        false
+    };
+    let mut spawn_approved = false;
+    let mut workspace_approved = false;
+    if needs_spawn_card || needs_existing_card {
+        let brief_hash = crate::sha256::sha256_hex(parsed.brief.as_bytes());
+        let title = parsed.title.as_deref().unwrap_or("(untitled)");
+        let (kind, summary, detail, scope) = match (needs_spawn_card, needs_existing_card) {
+            (true, true) => (
+                "spawn_child",
+                format!(
+                    "spawn child '{title}' (role {}, mode {}): approve_each policy + existing-checkout child writing directly in {} (serialized with other writers)",
+                    parsed.role.as_deref().unwrap_or("-"),
+                    mode.as_str(),
+                    repo_path
+                ),
+                json!({
+                    "title": parsed.title,
+                    "role": parsed.role,
+                    "workspace_mode": mode.as_str(),
+                    "budget": budget,
+                    "brief_sha256": brief_hash,
+                    "brief_preview": truncate(&parsed.brief, 1000),
+                    "checkout_path": repo_path,
+                    "serialization": "at most one active existing writer per checkout, parent included",
+                    "combined_card": ["approve_each_spawn", "existing_workspace"],
+                    "args_hash": args_hash,
+                }),
+                GrantScope {
+                    tool_name: Some("spawn_child".into()),
+                    risk_class: Some("spawn".into()),
+                    path: Some(repo_path.clone()),
+                    capability: Some("existing_checkout_write".into()),
+                    command_hash: Some(args_hash.clone()),
+                    ..Default::default()
+                },
+            ),
+            (true, false) => (
+                "spawn_child",
+                format!(
+                    "spawn child '{title}' (role {}, mode {})",
+                    parsed.role.as_deref().unwrap_or("-"),
+                    mode.as_str()
+                ),
+                json!({
+                    "title": parsed.title,
+                    "role": parsed.role,
+                    "workspace_mode": mode.as_str(),
+                    "budget": budget,
+                    "brief_sha256": brief_hash,
+                    "brief_preview": truncate(&parsed.brief, 1000),
+                    "args_hash": args_hash,
+                }),
+                GrantScope {
+                    tool_name: Some("spawn_child".into()),
+                    risk_class: Some("spawn".into()),
+                    path: Some(env.workspace.display().to_string()),
+                    capability: Some("spawn_child".into()),
+                    command_hash: Some(args_hash.clone()),
+                    ..Default::default()
+                },
+            ),
+            (false, true) => (
                 "existing_workspace",
-                &format!(
-                    "spawn existing-checkout child '{}' writing directly in {} (serialized with other writers)",
-                    parsed.title.as_deref().unwrap_or("(untitled)"),
+                format!(
+                    "spawn existing-checkout child '{title}' writing directly in {} (serialized with other writers)",
                     repo_path
                 ),
                 json!({
@@ -5072,32 +5072,51 @@ async fn spawn_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResul
                     "serialization": "at most one active existing writer per checkout, parent included",
                     "args_hash": args_hash,
                 }),
-                &scope,
-                &env.cancel,
-                Some(&env.wall),
-                false,
-            )
-            .await;
-            match outcome {
-                Ok(ApprovalOutcome::Approved { scope: decided, .. })
-                    if scope_covers(&decided, &scope) =>
-                {
-                    workspace_approved = true;
-                }
-                Ok(ApprovalOutcome::Approved { .. }) => {
-                    return tool_err(
-                        "approval_scope_too_narrow",
-                        "approved scope does not cover the existing-checkout child",
-                    )
-                }
-                Ok(ApprovalOutcome::Denied(reason)) => {
-                    return tool_err("approval_denied", reason)
-                }
-                Ok(ApprovalOutcome::Cancelled) => {
-                    return tool_err("cancelled", "spawn cancelled during approval")
-                }
-                Err(e) => return tool_err("approval_failed", format!("{e:#}")),
+                GrantScope {
+                    tool_name: Some("spawn_child".into()),
+                    risk_class: Some("spawn".into()),
+                    path: Some(repo_path.clone()),
+                    capability: Some("existing_checkout_write".into()),
+                    command_hash: Some(args_hash.clone()),
+                    ..Default::default()
+                },
+            ),
+            (false, false) => unreachable!("guarded by needs_*_card"),
+        };
+        let outcome = request_approval_and_park(
+            &env.inner,
+            &parent,
+            &env.run,
+            None,
+            kind,
+            &summary,
+            detail,
+            &scope,
+            &env.cancel,
+            Some(&env.wall),
+            false,
+        )
+        .await;
+        match outcome {
+            Ok(ApprovalOutcome::Approved { scope: decided, .. })
+                if scope_covers(&decided, &scope) =>
+            {
+                spawn_approved = needs_spawn_card;
+                workspace_approved = needs_existing_card;
             }
+            Ok(ApprovalOutcome::Approved { .. }) => {
+                return tool_err(
+                    "approval_scope_too_narrow",
+                    "approved scope does not cover this spawn",
+                )
+            }
+            Ok(ApprovalOutcome::Denied(reason)) => {
+                return tool_err("approval_denied", reason)
+            }
+            Ok(ApprovalOutcome::Cancelled) => {
+                return tool_err("cancelled", "spawn cancelled during approval")
+            }
+            Err(e) => return tool_err("approval_failed", format!("{e:#}")),
         }
     }
     // Snapshot context files as artifacts (content-addressed,
@@ -6202,6 +6221,14 @@ fn write_child_handoff(
     if task.parent_task_id.is_none() {
         return None;
     }
+    // Serialize finish-path vs scheduler-sweep writers: the
+    // existence check below and the artifact create are not
+    // one store transaction, and both callers can race on
+    // the same terminal child (handoff sweep race).
+    let _handoff_guard = inner
+        .handoff_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let store = &inner.store;
     // Fresh rows: status/budget/integration may have moved.
     let task = store.get_task(&task.id).ok().flatten().unwrap_or_else(|| task.clone());
@@ -6211,6 +6238,10 @@ fn write_child_handoff(
     }
     let artifacts = store.artifacts_for_run(&run.id).unwrap_or_default();
     if let Some(existing) = artifacts.iter().find(|a| a.kind == "child_handoff") {
+        // Heal the crash window between artifact create and
+        // its event; record_child_handoff is idempotent per
+        // artifact, so the common path appends nothing.
+        let _ = store.record_child_handoff(&task.id, Some(&run.id), &existing.id, &run.status);
         return Some(existing.id.clone());
     }
     let diff_artifacts: Vec<String> = artifacts

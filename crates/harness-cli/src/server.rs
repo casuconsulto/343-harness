@@ -1468,6 +1468,19 @@ pub async fn run_server(
         )
         .route("/api/tasks/{task_id}", get(kernel_api::handle_get_task))
         .route(
+            "/api/tasks/{task_id}/tree",
+            get(kernel_api::handle_get_task_tree),
+        )
+        .route(
+            "/api/tasks/{task_id}/children",
+            get(kernel_api::handle_list_task_children),
+        )
+        .route(
+            "/api/tasks/{task_id}/integration",
+            post(kernel_api::handle_mark_integration),
+        )
+        .route("/api/roots", get(kernel_api::handle_list_roots))
+        .route(
             "/api/tasks/{task_id}/processes/{process_id}/waive",
             post(kernel_api::handle_waive_required_process),
         )

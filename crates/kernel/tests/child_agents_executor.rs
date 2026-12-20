@@ -1112,6 +1112,72 @@ async fn existing_mode_child_cards_and_writes_checkout() {
 }
 
 #[tokio::test]
+async fn approve_each_existing_child_gets_one_combined_card() {
+    // Lane C double-card collapse: approve_each policy +
+    // existing-mode shared write used to card twice for one
+    // spawn. Now exactly one combined spawn_child card names
+    // both reasons; the child's own existing-checkout prep
+    // card is separate (it authorizes the child's writes,
+    // not the spawn).
+    let home = temp_dir("home-combined-card");
+    let repo = make_repo("repo-combined-card");
+    let kernel = make_kernel(&home);
+    let mut request = task_request("EXISTING_PARENT", &repo);
+    request.child_policy = ChildPolicy::ApproveEach;
+    let created = kernel.create_task(&request, None).unwrap();
+    let mut kinds = Vec::new();
+    let mut combined = 0;
+    for _ in 0..2400 {
+        let run = kernel
+            .owner_store()
+            .get_run(&created.run.id)
+            .unwrap()
+            .unwrap();
+        if run.status == "succeeded_unverified" {
+            break;
+        }
+        for approval in kernel
+            .owner_store()
+            .list_approvals(Some("pending"), 10)
+            .unwrap()
+        {
+            kinds.push(approval.kind.clone());
+            if approval.detail_json.contains("combined_card") {
+                combined += 1;
+                assert_eq!(approval.kind, "spawn_child");
+                assert!(
+                    approval.summary.contains("approve_each"),
+                    "{}",
+                    approval.summary
+                );
+                assert!(
+                    approval.summary.contains("existing-checkout"),
+                    "{}",
+                    approval.summary
+                );
+            }
+            kernel
+                .decide_approval(&approval.id, true, "test", None, None, "once", None)
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    wait_for_status(&kernel, &created.run.id, &["succeeded_unverified"]).await;
+    assert_eq!(combined, 1, "one combined spawn card: {kinds:?}");
+    assert!(
+        !kinds.iter().any(|k| k == "existing_workspace"),
+        "no second shared-write spawn card: {kinds:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shared.txt")).unwrap(),
+        "existing-child",
+        "existing child still wrote directly in the checkout"
+    );
+    kernel.shutdown().await.unwrap();
+}
+
+
+#[tokio::test]
 async fn secret_context_attachment_cards_and_snapshots() {
     let home = temp_dir("home-secret-ctx");
     let repo = make_repo("repo-secret-ctx");

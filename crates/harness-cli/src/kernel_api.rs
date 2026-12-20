@@ -299,7 +299,7 @@ fn reject_unknown_grant_scope_keys(state: &AppState, body: &Value) -> Option<Res
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 pub struct ListQuery {
     #[serde(default)]
     pub status: Option<String>,
@@ -315,6 +315,18 @@ pub struct ListQuery {
     pub cursor: Option<String>,
     #[serde(default)]
     pub token: Option<String>,
+    /// Tree query shape (slice 2 §12.3): `flat=true` returns
+    /// preorder nodes paginated by `after_seq` (node seq),
+    /// instead of the nested tree. Parsed by hand so a bad
+    /// value is a named 400, not an axum rejection shape.
+    #[serde(default)]
+    pub flat: Option<String>,
+    /// Sse/events tree filter (slice 2 §12.3): only events
+    /// whose task belongs to this tree. Any node id resolves
+    /// to its root; an unknown id is a named 404 before the
+    /// stream opens, never a silently empty stream.
+    #[serde(default)]
+    pub root_task_id: Option<String>,
 }
 
 fn limit(q: &ListQuery) -> i64 {
@@ -848,6 +860,390 @@ pub async fn handle_get_task(
     }
 }
 
+// ---- slice 2 tree queries + integration (§12.3) ------------------
+//
+// Auth shapes are the existing ones: bearer token on every
+// handler here; the query token stays sse-only. There is no
+// http shape that creates a child — children exist only via
+// the agent's spawn_child tool — and no agent-surface decide
+// path for descendant approvals.
+
+/// One tree node as the api presents it: task + latest run
+/// (both timestamped/redacted like every row), budget
+/// reservation, pending-approval count, handoff artifact id,
+/// and children in spawn order. Integration status rides on
+/// the task row.
+fn tree_node_json(state: &AppState, node: &TaskTreeNode) -> Value {
+    json!({
+        "task": task_json(state, &node.task),
+        "latest_run": node.latest_run.as_ref().map(|run| run_json(state, run)),
+        "budget": node.budget.as_ref().map(|budget| {
+            row_json(state, serde_json::to_value(budget).unwrap_or(json!({})))
+        }),
+        "pending_approvals": node.pending_approvals,
+        "handoff_artifact_id": node.handoff_artifact_id,
+        "children": node
+            .children
+            .iter()
+            .map(|child| tree_node_json(state, child))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Preorder flattening for `?flat=true`: parent before
+/// children, siblings in spawn order. Each node carries a
+/// 1-based `seq` (its preorder index) so `after_seq`
+/// paginates stably within one snapshot shape; children are
+/// named by id instead of nested.
+fn flatten_tree(state: &AppState, node: &TaskTreeNode, out: &mut Vec<Value>) {
+    let mut value = tree_node_json(state, node);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("seq".to_string(), json!(out.len() + 1));
+        obj.insert(
+            "child_task_ids".to_string(),
+            json!(node
+                .children
+                .iter()
+                .map(|child| child.task.id.clone())
+                .collect::<Vec<_>>()),
+        );
+        obj.remove("children");
+    }
+    out.push(value);
+    for child in &node.children {
+        flatten_tree(state, child, out);
+    }
+}
+
+fn parse_flat(state: &AppState, q: &ListQuery) -> Result<bool, Response> {
+    match q.flat.as_deref() {
+        None | Some("false") | Some("0") => Ok(false),
+        Some("true") | Some("1") => Ok(true),
+        Some(other) => Err(bad_request(
+            state,
+            "invalid_flat",
+            format!("flat must be true|false (got '{other}')"),
+        )),
+    }
+}
+
+/// Resolve a tree query target: the task must exist (named
+/// 404, never an empty tree for a typo'd id) and any node
+/// resolves to its whole tree.
+fn resolve_tree(state: &AppState, task_id: &str) -> Result<(TaskRow, TaskTreeNode), Response> {
+    let store = state.kernel.owner_store();
+    let task = match store.get_task(task_id) {
+        Ok(Some(task)) => task,
+        Ok(None) => {
+            return Err(store_error_response(
+                state,
+                StoreError::NotFound(format!("task {task_id}")),
+            ));
+        }
+        Err(e) => return Err(store_error_response(state, e)),
+    };
+    match store.tree(task_id) {
+        Ok(Some(tree)) => Ok((task, tree)),
+        Ok(None) => Err(store_error_response(
+            state,
+            StoreError::NotFound(format!("task {task_id}")),
+        )),
+        Err(e) => Err(store_error_response(state, e)),
+    }
+}
+
+/// GET /api/tasks/{id}/tree — nested tree snapshot, or
+/// `?flat=true&after_seq=&limit=` preorder pages. The
+/// snapshot names the event seq it is consistent with
+/// (§12.4): every event at or below `snapshot_seq` is
+/// reflected or superseded by the rows returned, and a view
+/// can resume the sse stream from there.
+pub async fn handle_get_task_tree(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+    Query(q): Query<ListQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    if let Some(resp) = reject_cursor(&state, &q) {
+        return resp;
+    }
+    let flat = match parse_flat(&state, &q) {
+        Ok(flat) => flat,
+        Err(resp) => return resp,
+    };
+    let (task, tree) = match resolve_tree(&state, &task_id) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    let snapshot_seq = state.kernel.owner_store().latest_event_seq().unwrap_or(0);
+    if flat {
+        let mut nodes = Vec::new();
+        flatten_tree(&state, &tree, &mut nodes);
+        let total = nodes.len() as i64;
+        let after = q.after_seq.unwrap_or(0).max(0);
+        let page: Vec<Value> = nodes
+            .into_iter()
+            .filter(|node| node["seq"].as_i64().unwrap_or(0) > after)
+            .take(limit(&q) as usize)
+            .collect();
+        let next_after_seq = page.last().and_then(|node| node["seq"].as_i64());
+        Json(json!({
+            "root_task_id": task.root_task_id,
+            "task_id": task_id,
+            "snapshot_seq": snapshot_seq,
+            "flat": true,
+            "nodes": page,
+            "total": total,
+            "next_after_seq": next_after_seq,
+            "has_more": next_after_seq.map(|seq| seq < total).unwrap_or(false),
+        }))
+        .into_response()
+    } else {
+        Json(json!({
+            "root_task_id": task.root_task_id,
+            "task_id": task_id,
+            "snapshot_seq": snapshot_seq,
+            "flat": false,
+            "tree": tree_node_json(&state, &tree),
+        }))
+        .into_response()
+    }
+}
+
+/// GET /api/tasks/{id}/children — direct children in spawn
+/// order (each a full tree node, grandchildren nested),
+/// paginated by spawn_seq via `after_seq` + `limit`. Also
+/// names the review queue: terminal children with an
+/// unintegrated diff (§11.1).
+pub async fn handle_list_task_children(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+    Query(q): Query<ListQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    if let Some(resp) = reject_cursor(&state, &q) {
+        return resp;
+    }
+    let (task, tree) = match resolve_tree(&state, &task_id) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    // The requested node may be below the root; its direct
+    // children are the node matching task_id in the tree.
+    fn find<'a>(node: &'a TaskTreeNode, task_id: &str) -> Option<&'a TaskTreeNode> {
+        if node.task.id == task_id {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find(child, task_id))
+    }
+    let Some(node) = find(&tree, &task_id) else {
+        return store_error_response(&state, StoreError::NotFound(format!("task {task_id}")));
+    };
+    let after = q.after_seq.unwrap_or(0);
+    let total = node.children.len() as i64;
+    let page: Vec<&TaskTreeNode> = node
+        .children
+        .iter()
+        .filter(|child| child.task.spawn_seq.unwrap_or(0) > after)
+        .take(limit(&q) as usize)
+        .collect();
+    let next_after_seq = page.last().and_then(|child| child.task.spawn_seq);
+    let review_queue = state
+        .kernel
+        .owner_store()
+        .review_queue(&task_id)
+        .unwrap_or_default()
+        .iter()
+        .map(|child| child.id.clone())
+        .collect::<Vec<_>>();
+    Json(json!({
+        "root_task_id": task.root_task_id,
+        "task_id": task_id,
+        "children": page
+            .iter()
+            .map(|child| tree_node_json(&state, child))
+            .collect::<Vec<_>>(),
+        "total": total,
+        "next_after_seq": next_after_seq,
+        "has_more": next_after_seq
+            .map(|seq| {
+                node.children
+                    .iter()
+                    .any(|child| child.task.spawn_seq.unwrap_or(0) > seq)
+            })
+            .unwrap_or(false),
+        "review_queue": review_queue,
+    }))
+    .into_response()
+}
+
+/// GET /api/roots — root tasks (newest first) with tree
+/// aggregates: node count, counts by status, pending
+/// approvals across the tree, and budget allocated (the
+/// root reservation) vs consumed (summed reservations).
+/// Pre-v2 tasks read as roots of one (§14 migration shape).
+pub async fn handle_list_roots(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ListQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    if let Some(resp) = reject_cursor(&state, &q) {
+        return resp;
+    }
+    let store = state.kernel.owner_store();
+    match store.roots(limit(&q)) {
+        Ok(roots) => Json(json!({
+            "roots": roots
+                .iter()
+                .map(|summary| {
+                    let allocated = store
+                        .budget_reservation_for(&summary.root.id)
+                        .ok()
+                        .flatten()
+                        .map(|reservation| json!(reservation.allocated))
+                        .unwrap_or_else(|| {
+                            json!(summary.root.effective_budget().unwrap_or_default())
+                        });
+                    json!({
+                        "root": task_json(&state, &summary.root),
+                        "task_count": summary.task_count,
+                        "counts_by_status": summary.counts_by_status,
+                        "pending_approvals": summary.pending_approvals,
+                        "budget": {
+                            "allocated": allocated,
+                            "consumed": summary.consumed,
+                        },
+                        "consumed": summary.consumed,
+                    })
+                })
+                .collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(e) => store_error_response(&state, e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationRequest {
+    /// pending | integrated | rejected | superseded
+    pub status: String,
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Required (with a note) to integrate a child that did
+    /// not succeed verified (§11.2); recorded on the event.
+    #[serde(default)]
+    pub accept_unverified: bool,
+}
+
+/// POST /api/tasks/{id}/integration — operator integration
+/// marking for a child diff (§11.1). A status + event only;
+/// it never moves code, merges, or commits. Actor is
+/// derived from this authenticated surface ("http"), never
+/// client-asserted. Re-marking the same status replays
+/// (`replayed: true`, no second event).
+pub async fn handle_mark_integration(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    let req: IntegrationRequest = match body {
+        Some(Json(value)) if !value.is_null() => match serde_json::from_value(value) {
+            Ok(req) => req,
+            Err(e) => {
+                return bad_request(
+                    &state,
+                    "invalid_request",
+                    format!("invalid body: {}", cap_text(&e.to_string(), 200)),
+                );
+            }
+        },
+        _ => {
+            return bad_request(
+                &state,
+                "invalid_request",
+                "body must name status (pending|integrated|rejected|superseded)",
+            );
+        }
+    };
+    let Some(status) = IntegrationStatus::parse(&req.status) else {
+        return bad_request(
+            &state,
+            "invalid_integration_status",
+            format!(
+                "status '{}' is not pending|integrated|rejected|superseded",
+                req.status
+            ),
+        );
+    };
+    let note = req
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| redact(&state, s));
+    match state.kernel.mark_integration(
+        &task_id,
+        status,
+        "http",
+        note.as_deref(),
+        req.accept_unverified,
+    ) {
+        Ok(mark) => Json(json!({
+            "ok": true,
+            "child_task_id": mark.child_task_id,
+            "previous_status": mark.previous_status,
+            "status": mark.status,
+            "event_seq": mark.event_seq,
+            "replayed": mark.replayed,
+        }))
+        .into_response(),
+        Err(e) => store_error_response(&state, e),
+    }
+}
+
+/// Resolve an sse/events `root_task_id` filter to the tree
+/// root it names. Unknown/empty is a named error before any
+/// stream opens.
+fn resolve_root_filter(state: &AppState, q: &ListQuery) -> Result<Option<String>, Response> {
+    let Some(raw) = q.root_task_id.as_deref() else {
+        return Ok(None);
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(bad_request(
+            state,
+            "invalid_root_task_id",
+            "root_task_id must be a non-empty task id",
+        ));
+    }
+    match state.kernel.owner_store().get_task(raw) {
+        Ok(Some(task)) => Ok(Some(if task.root_task_id.is_empty() {
+            task.id
+        } else {
+            task.root_task_id
+        })),
+        Ok(None) => Err(store_error_response(
+            state,
+            StoreError::NotFound(format!("task {raw}")),
+        )),
+        Err(e) => Err(store_error_response(state, e)),
+    }
+}
+
 // ---- resume / queue (B4) -----------------------------------------
 
 #[derive(Debug, Deserialize, Default)]
@@ -1157,11 +1553,11 @@ pub async fn handle_run_events(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    match state
-        .kernel
-        .owner_store()
-        .events_after(q.after_seq.unwrap_or(0), Some(&run_id), limit(&q))
-    {
+    match state.kernel.owner_store().events_after(
+        q.after_seq.unwrap_or(0),
+        Some(&run_id),
+        limit(&q),
+    ) {
         Ok(events) => Json(json!({
             "events": events.iter().map(|e| event_json(&state, e)).collect::<Vec<_>>(),
             "latest_seq": events.last().map(|e| e.seq),
@@ -1179,14 +1575,22 @@ pub async fn handle_events(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    match state
-        .kernel
-        .owner_store()
-        .events_after(q.after_seq.unwrap_or(0), None, limit(&q))
-    {
+    let root = match resolve_root_filter(&state, &q) {
+        Ok(root) => root,
+        Err(resp) => return resp,
+    };
+    let store = state.kernel.owner_store();
+    let result = match &root {
+        Some(root_task_id) => {
+            store.events_after_root(q.after_seq.unwrap_or(0), root_task_id, limit(&q))
+        }
+        None => store.events_after(q.after_seq.unwrap_or(0), None, limit(&q)),
+    };
+    match result {
         Ok(events) => Json(json!({
             "events": events.iter().map(|e| event_json(&state, e)).collect::<Vec<_>>(),
             "latest_seq": events.last().map(|e| e.seq),
+            "root_task_id": root,
         }))
         .into_response(),
         Err(e) => store_error_response(&state, e),
@@ -1209,8 +1613,15 @@ pub async fn handle_events_stream(
     if let Err(resp) = check_auth_with_query(&headers, q.token.as_deref(), &state.api_token) {
         return resp;
     }
+    // Tree filter (§12.3): resolved (and 404'd) before the
+    // stream opens; reconnect with after_seq unchanged.
+    let root_task_id = match resolve_root_filter(&state, &q) {
+        Ok(root) => root,
+        Err(resp) => return resp,
+    };
     struct StreamState {
         state: AppState,
+        root_task_id: Option<String>,
         seq: i64,
         buffer: VecDeque<EventRow>,
         consecutive_errors: u32,
@@ -1220,6 +1631,7 @@ pub async fn handle_events_stream(
     let stream = futures_util::stream::unfold(
         StreamState {
             state,
+            root_task_id,
             seq: q.after_seq.unwrap_or(0),
             buffer: VecDeque::new(),
             consecutive_errors: 0,
@@ -1275,7 +1687,12 @@ pub async fn handle_events_stream(
                         st,
                     ));
                 }
-                match st.state.kernel.owner_store().events_after(st.seq, None, 100) {
+                let store = st.state.kernel.owner_store();
+                let batch = match &st.root_task_id {
+                    Some(root_task_id) => store.events_after_root(st.seq, root_task_id, 100),
+                    None => store.events_after(st.seq, None, 100),
+                };
+                match batch {
                     Ok(events) => {
                         st.consecutive_errors = 0;
                         if events.is_empty() {
@@ -1824,7 +2241,9 @@ pub async fn handle_get_process(
         return resp;
     }
     match state.kernel.process_poll(&process_id) {
-        Ok(value) => Json(state.kernel.owner_store().redactor().redact_value(&value)).into_response(),
+        Ok(value) => {
+            Json(state.kernel.owner_store().redactor().redact_value(&value)).into_response()
+        }
         Err(_) => api_error(
             &state,
             StatusCode::NOT_FOUND,
@@ -2259,7 +2678,11 @@ pub async fn handle_agent_turn_compat(
     // the currently active checkout grant, without minting.
     if let Some(key_str) = key.as_deref() {
         if !state.kernel.is_closed() {
-            match state.kernel.owner_store().create_task_replay(&create, key_str) {
+            match state
+                .kernel
+                .owner_store()
+                .create_task_replay(&create, key_str)
+            {
                 Ok(Some(created)) => {
                     let (approval_mode, turn_grants) = match state
                         .kernel
@@ -2292,7 +2715,11 @@ pub async fn handle_agent_turn_compat(
     // Active-turn guard for unkeyed turns (keyed fresh turns
     // hit the store's SessionConflict transactionally).
     if key.is_none() {
-        if let Ok(Some(active)) = state.kernel.owner_store().active_run_for_session(&req.session_id) {
+        if let Ok(Some(active)) = state
+            .kernel
+            .owner_store()
+            .active_run_for_session(&req.session_id)
+        {
             return api_error(
                 &state,
                 StatusCode::CONFLICT,
@@ -2371,7 +2798,11 @@ pub async fn handle_agent_turn_compat(
             if matches!(e, StoreError::SessionConflict { .. }) {
                 return store_error_response(&state, e);
             }
-            if let Ok(Some(active)) = state.kernel.owner_store().active_run_for_session(&req.session_id) {
+            if let Ok(Some(active)) = state
+                .kernel
+                .owner_store()
+                .active_run_for_session(&req.session_id)
+            {
                 if matches!(
                     e,
                     StoreError::Conflict(_) | StoreError::InvalidTransition(_)
@@ -2640,7 +3071,13 @@ pub async fn handle_agent_events_compat(
                         }
                     }
                 }
-                let run = st.state.kernel.owner_store().get_run(&st.run_id).ok().flatten();
+                let run = st
+                    .state
+                    .kernel
+                    .owner_store()
+                    .get_run(&st.run_id)
+                    .ok()
+                    .flatten();
                 match run {
                     Some(run)
                         if run_is_terminal(&run.status)
@@ -3105,6 +3542,7 @@ mod tests {
                 after_seq: None,
                 cursor: None,
                 token: Some("test-token".to_string()),
+                ..Default::default()
             }),
         )
         .await;
@@ -3119,6 +3557,7 @@ mod tests {
                 after_seq: None,
                 cursor: None,
                 token: Some("wrong".to_string()),
+                ..Default::default()
             }),
         )
         .await;
@@ -3144,6 +3583,7 @@ mod tests {
                 after_seq: None,
                 cursor: None,
                 token: None,
+                ..Default::default()
             }),
         )
         .await;
@@ -3251,12 +3691,21 @@ mod tests {
         assert_eq!(value["grants"], json!([]));
         let task_id = value["task_id"].as_str().unwrap();
         let run_id = value["run_id"].as_str().unwrap();
-        let grants = state.kernel.owner_store().grants_for(task_id, run_id).unwrap();
+        let grants = state
+            .kernel
+            .owner_store()
+            .grants_for(task_id, run_id)
+            .unwrap();
         assert!(
             grants.is_empty(),
             "web turn must not self-grant: {grants:?}"
         );
-        let task = state.kernel.owner_store().get_task(task_id).unwrap().unwrap();
+        let task = state
+            .kernel
+            .owner_store()
+            .get_task(task_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(task.source_kind, "web");
         assert_eq!(task.workspace_mode, "existing_checkout");
     }
@@ -4071,7 +4520,11 @@ mod tests {
         // Wait for the required process to fail and settle.
         let mut process = None;
         for _ in 0..300 {
-            let processes = state.kernel.owner_store().processes_for_task(&task_id).unwrap();
+            let processes = state
+                .kernel
+                .owner_store()
+                .processes_for_task(&task_id)
+                .unwrap();
             if let Some(p) = processes
                 .into_iter()
                 .find(|p| p.required_for_completion && p.status == "exited")
@@ -4260,7 +4713,8 @@ mod tests {
     /// command surface, since store() is read-only now.
     async fn wait_pending_approval(state: &AppState, run_id: &str) -> ApprovalRow {
         for _ in 0..200 {
-            if let Ok(Some(approval)) = state.kernel.owner_store().pending_approval_for_run(run_id) {
+            if let Ok(Some(approval)) = state.kernel.owner_store().pending_approval_for_run(run_id)
+            {
                 return approval;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -4363,7 +4817,12 @@ mod tests {
 
         let mut final_status = String::new();
         for _ in 0..300 {
-            let run = state.kernel.owner_store().get_run(&run_id).unwrap().unwrap();
+            let run = state
+                .kernel
+                .owner_store()
+                .get_run(&run_id)
+                .unwrap()
+                .unwrap();
             final_status = run.status.clone();
             if kernel::model::run_is_terminal(&run.status)
                 || matches!(
@@ -4386,9 +4845,514 @@ mod tests {
             "events: {:?}",
             events.iter().map(|e| &e.kind).collect::<Vec<_>>()
         );
-        let verifications = state.kernel.owner_store().verifications_for_run(&run_id).unwrap();
+        let verifications = state
+            .kernel
+            .owner_store()
+            .verifications_for_run(&run_id)
+            .unwrap();
         assert_eq!(verifications.len(), 1);
         assert!(verifications[0].required);
         state.kernel.shutdown().await.unwrap();
+    }
+    /// Seed root + two children + one grandchild directly in
+    /// the store (children exist only via spawn; the api has
+    /// no child-create shape to seed through).
+    fn seed_tree(state: &AppState) -> (String, String, String, String) {
+        let store = state.kernel.owner_store();
+        let mut req = kernel::CreateTaskRequest::new("root prompt");
+        req.repo_path = Some("/tmp/repo".to_string());
+        req.title = Some("root".to_string());
+        let root = store.create_task(&req, None, None, None).unwrap();
+        let mut child_req = kernel::SpawnChildRequest::new("child a brief");
+        child_req.title = Some("child-a".to_string());
+        child_req.role = Some("implement".to_string());
+        let child_a = store
+            .spawn_child(&root.run.id, &child_req, "api-tree-a")
+            .unwrap();
+        let child_b = store
+            .spawn_child(
+                &root.run.id,
+                &kernel::SpawnChildRequest::new("child b brief"),
+                "api-tree-b",
+            )
+            .unwrap();
+        let grandchild = store
+            .spawn_child(
+                &child_a.run.id,
+                &kernel::SpawnChildRequest::new("grandchild brief"),
+                "api-tree-g",
+            )
+            .unwrap();
+        (
+            root.task.id,
+            child_a.task.id,
+            child_b.task.id,
+            grandchild.task.id,
+        )
+    }
+
+    #[tokio::test]
+    async fn tree_children_roots_shapes_and_snapshot_vs_events() {
+        let state = test_state(None);
+        let (root_id, child_a, child_b, grandchild) = seed_tree(&state);
+
+        // Nested tree, addressed by a non-root node.
+        let resp = handle_get_task_tree(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(grandchild.clone()),
+            Query(ListQuery::default()),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["root_task_id"], json!(root_id));
+        assert_eq!(value["flat"], false);
+        let tree = &value["tree"];
+        assert_eq!(tree["task"]["id"], json!(root_id));
+        assert_eq!(tree["task"]["depth"], 0);
+        assert_eq!(tree["children"].as_array().unwrap().len(), 2);
+        assert_eq!(tree["children"][0]["task"]["id"], json!(child_a));
+        assert_eq!(tree["children"][0]["task"]["role"], "implement");
+        assert_eq!(tree["children"][0]["task"]["integration_status"], "pending");
+        assert_eq!(tree["children"][0]["pending_approvals"], 0);
+        assert!(tree["children"][0]["budget"]["allocated"].is_object());
+        assert_eq!(
+            tree["children"][0]["children"][0]["task"]["id"],
+            json!(grandchild)
+        );
+        assert_eq!(tree["children"][1]["task"]["id"], json!(child_b));
+
+        // Snapshot vs events: the flat node set is exactly
+        // root + every child.spawned in the tree's event log,
+        // and snapshot_seq covers those events.
+        let snapshot_seq = value["snapshot_seq"].as_i64().unwrap();
+        let spawned: Vec<String> = state
+            .kernel
+            .owner_store()
+            .events_after_root(0, &root_id, 1000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "child.spawned")
+            .map(|e| {
+                assert!(e.seq <= snapshot_seq, "spawn event past snapshot");
+                e.payload["child_task_id"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(spawned.len(), 3);
+
+        // Flat pagination: pages union to the whole preorder.
+        let mut seen: Vec<String> = Vec::new();
+        let mut after = 0i64;
+        loop {
+            let resp = handle_get_task_tree(
+                AxumState(state.clone()),
+                HeaderMap::new(),
+                Path(root_id.clone()),
+                Query(ListQuery {
+                    flat: Some("true".to_string()),
+                    after_seq: Some(after),
+                    limit: Some(2),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            let (status, page) = body_json(resp).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            assert_eq!(page["total"], 4);
+            for node in page["nodes"].as_array().unwrap() {
+                seen.push(node["task"]["id"].as_str().unwrap().to_string());
+                assert!(node.get("children").is_none(), "flat nodes do not nest");
+            }
+            if page["has_more"] == json!(false) {
+                break;
+            }
+            after = page["next_after_seq"].as_i64().unwrap();
+        }
+        assert_eq!(
+            seen,
+            vec![
+                root_id.clone(),
+                child_a.clone(),
+                grandchild.clone(),
+                child_b.clone()
+            ],
+            "preorder: parent before children, spawn order"
+        );
+        for id in &spawned {
+            assert!(seen.contains(id), "spawned {id} missing from snapshot");
+        }
+
+        // Bad flat value and unknown task are named errors.
+        let resp = handle_get_task_tree(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(root_id.clone()),
+            Query(ListQuery {
+                flat: Some("yes".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["error"]["code"], "invalid_flat");
+        let resp = handle_get_task_tree(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path("task_nope".to_string()),
+            Query(ListQuery::default()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Children: direct only, spawn_seq pagination.
+        let resp = handle_list_task_children(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(root_id.clone()),
+            Query(ListQuery {
+                limit: Some(1),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["total"], 2);
+        assert_eq!(value["children"].as_array().unwrap().len(), 1);
+        assert_eq!(value["children"][0]["task"]["id"], json!(child_a));
+        assert_eq!(value["has_more"], true);
+        assert_eq!(value["review_queue"], json!([]));
+        let next = value["next_after_seq"].as_i64().unwrap();
+        let resp = handle_list_task_children(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(root_id.clone()),
+            Query(ListQuery {
+                after_seq: Some(next),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let (_, value) = body_json(resp).await;
+        assert_eq!(value["children"][0]["task"]["id"], json!(child_b));
+        assert_eq!(value["has_more"], false);
+
+        // Roots aggregates.
+        let resp = handle_list_roots(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Query(ListQuery::default()),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let roots = value["roots"].as_array().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0]["root"]["id"], json!(root_id));
+        assert_eq!(roots[0]["task_count"], 4);
+        assert_eq!(roots[0]["counts_by_status"]["queued"], 4);
+        assert_eq!(roots[0]["pending_approvals"], 0);
+        assert!(roots[0]["budget"]["allocated"].is_object());
+        assert!(roots[0]["budget"]["consumed"].is_object());
+    }
+
+    #[tokio::test]
+    async fn integration_marking_shape_replay_and_guards() {
+        let state = test_state(None);
+        let (root_id, child_a, _child_b, _grandchild) = seed_tree(&state);
+
+        // Integrating a non-verified child without
+        // accept_unverified is refused by name.
+        let resp = handle_mark_integration(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(child_a.clone()),
+            Some(Json(json!({"status": "integrated"}))),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("accept_unverified_required"),
+            "{value}"
+        );
+
+        // With accept + note it lands as an event; re-mark
+        // replays with no second event.
+        let resp = handle_mark_integration(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(child_a.clone()),
+            Some(Json(json!({
+                "status": "integrated",
+                "accept_unverified": true,
+                "note": "reviewed by hand",
+            }))),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["status"], "integrated");
+        assert_eq!(value["previous_status"], "pending");
+        assert_eq!(value["replayed"], false);
+        let event_seq = value["event_seq"].as_i64().unwrap();
+        let resp = handle_mark_integration(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(child_a.clone()),
+            Some(Json(json!({
+                "status": "integrated",
+                "accept_unverified": true,
+                "note": "reviewed by hand",
+            }))),
+        )
+        .await;
+        let (_, value) = body_json(resp).await;
+        assert_eq!(value["replayed"], true);
+        assert_eq!(value["event_seq"], Value::Null);
+
+        // The mark is in the tree snapshot at/after its seq,
+        // with http actor provenance on the event.
+        let resp = handle_get_task_tree(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(root_id.clone()),
+            Query(ListQuery::default()),
+        )
+        .await;
+        let (_, value) = body_json(resp).await;
+        assert!(value["snapshot_seq"].as_i64().unwrap() >= event_seq);
+        assert_eq!(
+            value["tree"]["children"][0]["task"]["integration_status"],
+            "integrated"
+        );
+        let marked = state
+            .kernel
+            .owner_store()
+            .events_after_root(0, &root_id, 1000)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == "child.integration_marked")
+            .unwrap();
+        assert_eq!(marked.seq, event_seq);
+        assert_eq!(marked.actor_kind, "http");
+
+        // Invalid status, unknown field, root target, and
+        // unknown task are named errors, never silent.
+        for (path, body, want) in [
+            (
+                child_a.clone(),
+                json!({"status": "merged"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                child_a.clone(),
+                json!({"status": "rejected", "force": true}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                root_id.clone(),
+                json!({"status": "rejected"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "task_nope".to_string(),
+                json!({"status": "rejected"}),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let resp = handle_mark_integration(
+                AxumState(state.clone()),
+                HeaderMap::new(),
+                Path(path),
+                Some(Json(body)),
+            )
+            .await;
+            assert_eq!(resp.status(), want);
+        }
+    }
+
+    #[tokio::test]
+    async fn tree_auth_shapes_and_sse_root_filter() {
+        let state = test_state(Some("test-token".to_string()));
+        let (root_id, child_a, _child_b, _grandchild) = seed_tree(&state);
+        // A second, unrelated root whose events must not leak
+        // into the first tree's stream.
+        let store = state.kernel.owner_store();
+        let mut req = kernel::CreateTaskRequest::new("other root prompt");
+        req.repo_path = Some("/tmp/repo".to_string());
+        let other = store.create_task(&req, None, None, None).unwrap();
+
+        // Unauthenticated: 401 with the existing shape on
+        // every tree surface; query token does not auth them.
+        for resp in [
+            handle_get_task_tree(
+                AxumState(state.clone()),
+                HeaderMap::new(),
+                Path(root_id.clone()),
+                Query(ListQuery {
+                    token: Some("test-token".to_string()),
+                    ..Default::default()
+                }),
+            )
+            .await,
+            handle_list_task_children(
+                AxumState(state.clone()),
+                HeaderMap::new(),
+                Path(root_id.clone()),
+                Query(ListQuery::default()),
+            )
+            .await,
+            handle_list_roots(
+                AxumState(state.clone()),
+                HeaderMap::new(),
+                Query(ListQuery::default()),
+            )
+            .await,
+            handle_mark_integration(
+                AxumState(state.clone()),
+                HeaderMap::new(),
+                Path(child_a.clone()),
+                Some(Json(json!({"status": "rejected"}))),
+            )
+            .await,
+        ] {
+            let (status, value) = body_json(resp).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(value["error"]["code"], "authentication_error");
+        }
+        // Bearer works.
+        let resp = handle_list_roots(
+            AxumState(state.clone()),
+            bearer("test-token"),
+            Query(ListQuery::default()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Unknown root filter: 404 before the stream opens.
+        let resp = handle_events_stream(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Query(ListQuery {
+                token: Some("test-token".to_string()),
+                root_task_id: Some("task_nope".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Filtered stream (addressed by child id, resolves to
+        // root): tree events in, other root's events out.
+        let resp = handle_events_stream(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Query(ListQuery {
+                token: Some("test-token".to_string()),
+                root_task_id: Some(child_a.clone()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let closer = {
+            let shutdown = state.stream_shutdown.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                shutdown.close();
+            })
+        };
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(5),
+            axum::body::to_bytes(resp.into_body(), usize::MAX),
+        )
+        .await
+        .expect("filtered stream ends on shutdown")
+        .unwrap();
+        closer.await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("child.spawned"), "{text}");
+        assert!(text.contains(&root_id), "{text}");
+        assert!(
+            !text.contains(&other.task.id),
+            "other tree leaked into filtered stream: {text}"
+        );
+
+        // Same filter on the plain events list.
+        let resp = handle_events(
+            AxumState(state.clone()),
+            bearer("test-token"),
+            Query(ListQuery {
+                root_task_id: Some(root_id.clone()),
+                limit: Some(1000),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["root_task_id"], json!(root_id));
+        assert!(value["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["task_id"] != json!(other.task.id)));
+    }
+
+    #[tokio::test]
+    async fn web_ui_ignores_unknown_tree_events_and_turns_deny_spawning() {
+        // Unknown/tree event kinds translate to nothing the
+        // ui must handle (its switch also default-ignores).
+        let state = test_state(None);
+        for kind in [
+            "child.spawned",
+            "child.handoff",
+            "budget.allocated",
+            "grant.inherited",
+            "child.wait_started",
+        ] {
+            let event = EventRow {
+                seq: 1,
+                id: "event_1".to_string(),
+                task_id: Some("task_1".to_string()),
+                run_id: Some("run_1".to_string()),
+                kind: kind.to_string(),
+                schema_version: 1,
+                actor_kind: "kernel".to_string(),
+                actor_id: None,
+                payload: json!({}),
+                created_at_ms: 0,
+            };
+            assert!(
+                translate_event(&state, &event).is_none(),
+                "{kind} must be ignored by the web ui"
+            );
+        }
+        // Web turns stay roots that cannot spawn until the ui
+        // renders trees (§6.4).
+        let ws = temp_workspace();
+        seed_session(&state, "sess-tree", ws).await;
+        let resp = handle_agent_turn_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"session_id": "sess-tree", "prompt": "hello"})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let task = state
+            .kernel
+            .owner_store()
+            .get_task(value["task_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.child_policy, "deny");
+        assert!(task.parent_task_id.is_none());
     }
 }

@@ -62,6 +62,17 @@ pub(crate) struct KernelInner {
     /// idempotency replay check + effect + record cannot
     /// interleave into a duplicate stdin write (M11).
     pub process_command_lock: tokio::sync::Mutex<()>,
+    /// Serializes child handoff writes (slice 2 §12.1): the
+    /// executor finish path and the scheduler handoff sweep
+    /// both call `write_child_handoff`, whose
+    /// check-then-create is not atomic in the store. One
+    /// kernel instance owns the state home, so an in-process
+    /// lock closes the duplicate-artifact/event race; a
+    /// crash between artifact create and the `child.handoff`
+    /// event is healed by the sweep, which also selects
+    /// artifact-without-event children, and
+    /// `record_child_handoff` is idempotent per artifact.
+    pub handoff_lock: Mutex<()>,
 }
 
 /// RAII in-flight command marker; see `inflight_commands`.
@@ -399,6 +410,7 @@ impl KernelBuilder {
                 shutdown_lock: tokio::sync::Mutex::new(()),
                 inflight_commands: std::sync::atomic::AtomicUsize::new(0),
                 process_command_lock: tokio::sync::Mutex::new(()),
+                handoff_lock: Mutex::new(()),
             }),
             clones: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
         })
@@ -653,8 +665,7 @@ impl Kernel {
                     crate::executor::cancel_cleanup(&inner, &run_ids).await;
                 });
                 {
-                    let mut active =
-                        self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
                     active.insert(
                         format!("cancel-cascade:{run_id}:{}", new_id("task")),
                         handle,
@@ -931,6 +942,33 @@ impl Kernel {
             .store
             .ensure_checkout_grant(scope, source, expires_at_ms)?;
         self.wake();
+        Ok(result)
+    }
+
+    /// Operator integration marking for a child diff
+    /// (slice 2 §11.1): an event + status only, never moves
+    /// code. Actor is derived from the calling surface by
+    /// the api layer, never client-asserted. Re-marking the
+    /// same status replays without a second event.
+    pub fn mark_integration(
+        &self,
+        child_task_id: &str,
+        status: IntegrationStatus,
+        actor: &str,
+        note: Option<&str>,
+        accept_unverified: bool,
+    ) -> std::result::Result<IntegrationMark, StoreError> {
+        let _command = self.ensure_open()?;
+        let result = self.inner.store.mark_integration(
+            child_task_id,
+            status,
+            actor,
+            note,
+            accept_unverified,
+        )?;
+        if !result.replayed {
+            self.wake();
+        }
         Ok(result)
     }
 

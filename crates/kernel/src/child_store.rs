@@ -2170,8 +2170,21 @@ impl KernelStore {
                 .unwrap_or(0)
             };
             let mut consumed = BudgetConsumption::default();
-            for reservation in self.budget_reservations_for_tree(&root.root_task_id)? {
-                consumed = consumed.saturating_add(&reservation.consumed);
+            let reservations = self.budget_reservations_for_tree(&root.root_task_id)?;
+            if reservations.is_empty() {
+                // Pre-v2 read-only DB (or a tree with no
+                // reservation rows yet): synthesize from each
+                // task's recorded usage instead of reporting a
+                // misleading zero aggregate.
+                for task in &tasks {
+                    if let Some(status) = self.budget_status(&task.id)? {
+                        consumed = consumed.saturating_add(&status.consumed);
+                    }
+                }
+            } else {
+                for reservation in reservations {
+                    consumed = consumed.saturating_add(&reservation.consumed);
+                }
             }
             summaries.push(RootSummary {
                 task_count: tasks.len() as i64,
@@ -2809,6 +2822,21 @@ impl KernelStore {
                     "artifact {handoff_artifact_id}"
                 )));
             }
+        }
+        // Idempotent per artifact: a crash between artifact
+        // create and this event, healed by the scheduler
+        // sweep, must not double-record when both paths run.
+        let existing_seq: Option<i64> = tx
+            .query_row(
+                "SELECT seq FROM events WHERE kind = 'child.handoff'
+                   AND json_extract(payload_json, '$.handoff_artifact_id') = ?1
+                 ORDER BY seq LIMIT 1",
+                params![handoff_artifact_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(seq) = existing_seq {
+            return Ok(seq);
         }
         let seq = self.append_event_tx(
             &tx,
