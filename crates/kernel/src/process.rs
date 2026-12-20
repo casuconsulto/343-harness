@@ -1,8 +1,24 @@
 //! Managed process runtime (spec §7.9): argv-first execution plus
 //! shell compatibility through one manager. Stdout/stderr drain
-//! concurrently to artifacts, environments are allowlisted,
-//! timeout/cancel kills the process tree, and previous-boot pids
-//! are never killed on unproven identity.
+//! concurrently, environments are allowlisted, timeout/cancel
+//! kills the process tree, and previous-boot pids are never
+//! killed on unproven identity.
+//!
+//! Output accounting (H15): each stream keeps a bounded head+tail
+//! window in memory and counts true total bytes. Artifacts carry
+//! head + explicit omission marker + tail when the stream exceeds
+//! the cap; metadata/events/model text report true totals and a
+//! truncated flag, never the capped length as the total.
+//!
+//! Grandchildren (H16): the monitor does not finalize on child
+//! exit alone. It waits for drain EOF with a bounded grace, then
+//! kills the process group if anything remains, and snapshots
+//! only after the drains settle, so late grandchild output lands
+//! in the artifact and the row is not `exited` while group
+//! members live. Residual: a grandchild that calls `setsid`
+//! leaves the process group and can still escape both the drain
+//! wait (if it also closes the pipes) and the group kill; closing
+//! that needs cgroup/Job-object containment, out of slice scope.
 
 use crate::model::now_ms;
 use crate::store::KernelStore;
@@ -11,7 +27,9 @@ use router::service::CancelToken;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Notify;
@@ -40,6 +58,35 @@ const ENV_ALLOWLIST: &[&str] = &[
     "TZ",
 ];
 
+/// Model-supplied env overrides that hijack the loader, shell, or
+/// PATH resolution are refused outright (review low: env override
+/// could set LD_PRELOAD/PATH past the allowlist).
+const ENV_OVERRIDE_DENY: &[&str] = &[
+    "PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "LD_DEBUG",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "SystemRoot",
+    "windir",
+    "COMSPEC",
+    "PATHEXT",
+    "SHELL",
+    "HOME",
+    "USERPROFILE",
+];
+
+pub fn env_override_denied(key: &str) -> bool {
+    ENV_OVERRIDE_DENY
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(key))
+        || key.to_ascii_uppercase().starts_with("LD_")
+        || key.to_ascii_uppercase().starts_with("DYLD_")
+}
+
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
     pub argv: Option<Vec<String>>,
@@ -64,20 +111,133 @@ pub struct ProcessOutcome {
     pub stdout_artifact_id: Option<String>,
     pub stderr_artifact_id: Option<String>,
     pub truncated: bool,
+    pub stdout_total_bytes: u64,
+    pub stderr_total_bytes: u64,
     pub killed: bool,
     pub timed_out: bool,
     pub cancelled: bool,
 }
 
+/// Bounded head+tail window over one stream with true totals.
+#[derive(Debug)]
+pub struct OutputBuffer {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    head_cap: usize,
+    tail_cap: usize,
+    total: u64,
+}
+
+impl OutputBuffer {
+    pub fn new(cap: usize) -> Self {
+        let head_cap = cap / 2;
+        Self {
+            head: Vec::new(),
+            tail: Vec::new(),
+            head_cap,
+            tail_cap: cap - head_cap,
+            total: 0,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) {
+        self.total += chunk.len() as u64;
+        if self.head.len() < self.head_cap {
+            let take = (self.head_cap - self.head.len()).min(chunk.len());
+            self.head.extend_from_slice(&chunk[..take]);
+        }
+        if self.tail_cap > 0 {
+            if chunk.len() >= self.tail_cap {
+                self.tail.clear();
+                self.tail
+                    .extend_from_slice(&chunk[chunk.len() - self.tail_cap..]);
+            } else {
+                self.tail.extend_from_slice(chunk);
+                if self.tail.len() > self.tail_cap {
+                    let excess = self.tail.len() - self.tail_cap;
+                    self.tail.drain(..excess);
+                }
+            }
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.total > (self.head_cap + self.tail_cap) as u64
+    }
+
+    pub fn omitted_bytes(&self) -> u64 {
+        self.total
+            .saturating_sub((self.head.len() + self.tail.len()) as u64)
+    }
+
+    /// Latest bytes (poll tail is the tail window, not near-cap
+    /// head bytes).
+    pub fn tail_string(&self, cap: usize) -> String {
+        let start = self.tail.len().saturating_sub(cap);
+        // When the whole stream fits the head, tail may be shorter
+        // than the stream; prefer the fuller reconstruction.
+        if !self.truncated() && (self.total as usize) <= cap {
+            return String::from_utf8_lossy(&self.snapshot()).to_string();
+        }
+        String::from_utf8_lossy(&self.tail[start..]).to_string()
+    }
+
+    /// Artifact/model snapshot: exact bytes when the stream fits
+    /// the cap; head + omission marker + tail when it does not.
+    pub fn snapshot(&self) -> Vec<u8> {
+        if !self.truncated() {
+            // head holds the first head_cap bytes; tail holds the
+            // last tail.len() bytes and may overlap the head.
+            let tail_start = self.total as usize - self.tail.len();
+            if tail_start >= self.head.len() {
+                let mut out = self.head.clone();
+                out.extend_from_slice(&self.tail);
+                return out;
+            }
+            let skip = self.head.len() - tail_start;
+            let mut out = self.head.clone();
+            out.extend_from_slice(&self.tail[skip.min(self.tail.len())..]);
+            return out;
+        }
+        let mut out = self.head.clone();
+        out.extend_from_slice(
+            format!(
+                "\n[output truncated: {} of {} bytes omitted; head and tail preserved]\n",
+                self.omitted_bytes(),
+                self.total
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&self.tail);
+        out
+    }
+}
+
 struct LiveProcess {
-    pid: u32,
+    /// 0 until the child is spawned; the live entry is registered
+    /// before spawn so a cancel/kill racing the spawn window finds
+    /// it and the kill is honored as soon as the pid lands (H9/M18).
+    pid: AtomicU32,
     stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
-    stdout_buf: Arc<Mutex<Vec<u8>>>,
-    stderr_buf: Arc<Mutex<Vec<u8>>>,
-    truncated: Arc<Mutex<bool>>,
+    stdout_buf: Arc<Mutex<OutputBuffer>>,
+    stderr_buf: Arc<Mutex<OutputBuffer>>,
     exit: Arc<Mutex<Option<Option<i32>>>>,
     done: Arc<Notify>,
-    killed: Arc<Mutex<bool>>,
+    killed: Arc<AtomicBool>,
+    keep_alive_after_run: bool,
+}
+
+impl LiveProcess {
+    fn exited(&self) -> bool {
+        self.exit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
 }
 
 #[derive(Clone)]
@@ -102,6 +262,12 @@ impl ProcessManager {
         &self.boot_id
     }
 
+    /// Number of live-registry entries (test/observability hook;
+    /// finalized processes evict, M17).
+    pub fn live_count(&self) -> usize {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     fn resolve_command(&self, spec: &SpawnSpec) -> Result<(String, Vec<String>, Option<String>)> {
         if let Some(argv) = &spec.argv {
             if argv.is_empty() {
@@ -121,6 +287,14 @@ impl ProcessManager {
 
     /// Spawn and register a managed process. Returns process id.
     pub async fn spawn(&self, task_id: &str, run_id: &str, spec: SpawnSpec) -> Result<String> {
+        for key in spec.env.keys() {
+            if env_override_denied(key) {
+                return Err(anyhow!(
+                    "env override '{}' is denied (loader/PATH hijack keys cannot be set by tool args)",
+                    key
+                ));
+            }
+        }
         let (bin, args, shell_kind) = self.resolve_command(&spec)?;
         let row = self.store.create_process(
             run_id,
@@ -135,6 +309,25 @@ impl ProcessManager {
             spec.required_for_completion,
             spec.keep_alive_after_run,
         )?;
+        // Register the live entry before spawning: a cancel landing
+        // in the spawn window finds the entry, sets `killed`, and
+        // the kill is applied the moment the pid exists instead of
+        // leaking an unregistered child (H9/M18).
+        let live = Arc::new(LiveProcess {
+            pid: AtomicU32::new(0),
+            stdin: Arc::new(tokio::sync::Mutex::new(None)),
+            stdout_buf: Arc::new(Mutex::new(OutputBuffer::new(self.output_cap))),
+            stderr_buf: Arc::new(Mutex::new(OutputBuffer::new(self.output_cap))),
+            exit: Arc::new(Mutex::new(None)),
+            done: Arc::new(Notify::new()),
+            killed: Arc::new(AtomicBool::new(false)),
+            keep_alive_after_run: spec.keep_alive_after_run,
+        });
+        self.live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(row.id.clone(), live.clone());
+
         let mut cmd = Command::new(&bin);
         cmd.args(&args)
             .current_dir(&spec.cwd)
@@ -162,6 +355,7 @@ impl ProcessManager {
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
+                self.evict(&row.id);
                 let _ = self.store.update_process(
                     &row.id,
                     task_id,
@@ -179,9 +373,10 @@ impl ProcessManager {
             }
         };
         let pid = child.id().unwrap_or(0);
-        let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take()));
+        live.pid.store(pid, Ordering::SeqCst);
+        *live.stdin.lock().await = child.stdin.take();
         if let Some(data) = &spec.stdin_data {
-            let stdin_clone = stdin.clone();
+            let stdin_clone = live.stdin.clone();
             let data = data.clone();
             tokio::spawn(async move {
                 let mut guard = stdin_clone.lock().await;
@@ -192,22 +387,11 @@ impl ProcessManager {
                 *guard = None;
             });
         }
-        let live = Arc::new(LiveProcess {
-            pid,
-            stdin,
-            stdout_buf: Arc::new(Mutex::new(Vec::new())),
-            stderr_buf: Arc::new(Mutex::new(Vec::new())),
-            truncated: Arc::new(Mutex::new(false)),
-            exit: Arc::new(Mutex::new(None)),
-            done: Arc::new(Notify::new()),
-            killed: Arc::new(Mutex::new(false)),
-        });
-        self.live
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(row.id.clone(), live.clone());
+        // Record pid/fingerprint durably; a failed update is
+        // propagated, not swallowed — an unrecorded live child is
+        // an orphan the store cannot account for (M18).
         let fingerprint = process_fingerprint(pid, &self.boot_id);
-        let _ = self.store.update_process(
+        if let Err(e) = self.store.update_process(
             &row.id,
             task_id,
             run_id,
@@ -227,70 +411,136 @@ impl ProcessManager {
                 "command": spec.shell_command,
                 "cwd": spec.cwd.display().to_string(),
                 "background": spec.background,
+                "required_for_completion": spec.required_for_completion,
+                "keep_alive_after_run": spec.keep_alive_after_run,
             }),
-        );
+        ) {
+            kill_tree(pid, true);
+            let _ = child.wait().await;
+            self.evict(&row.id);
+            let _ = self.store.update_process(
+                &row.id,
+                task_id,
+                run_id,
+                "failed",
+                Some(pid as i64),
+                Some(&fingerprint),
+                None,
+                None,
+                None,
+                Some("process.exited"),
+                json!({"process_id": row.id, "error": format!("spawn record failed: {e}")}),
+            );
+            return Err(anyhow!(
+                "recording spawned process {} failed: {}",
+                row.id,
+                e
+            ));
+        }
         // Concurrent drains: output size cannot deadlock the child.
+        let mut drains = Vec::new();
         if let Some(mut out) = child.stdout.take() {
             let buf = live.stdout_buf.clone();
-            let truncated = live.truncated.clone();
-            let cap = self.output_cap;
             let store = self.store.clone();
             let (tid, rid, pid_id) = (task_id.to_string(), run_id.to_string(), row.id.clone());
-            tokio::spawn(async move {
-                drain_stream(
-                    &mut out, buf, truncated, cap, &store, &tid, &rid, &pid_id, "stdout",
-                )
-                .await;
-            });
+            drains.push(tokio::spawn(async move {
+                drain_stream(&mut out, buf, &store, &tid, &rid, &pid_id, "stdout").await;
+            }));
         }
         if let Some(mut err) = child.stderr.take() {
             let buf = live.stderr_buf.clone();
-            let truncated = live.truncated.clone();
-            let cap = self.output_cap;
             let store = self.store.clone();
             let (tid, rid, pid_id) = (task_id.to_string(), run_id.to_string(), row.id.clone());
-            tokio::spawn(async move {
-                drain_stream(
-                    &mut err, buf, truncated, cap, &store, &tid, &rid, &pid_id, "stderr",
-                )
-                .await;
-            });
+            drains.push(tokio::spawn(async move {
+                drain_stream(&mut err, buf, &store, &tid, &rid, &pid_id, "stderr").await;
+            }));
         }
-        // Monitor: finalize row + artifacts on exit.
+        // A kill that raced the spawn window applies now.
+        if live.killed.load(Ordering::SeqCst) {
+            kill_tree(pid, false);
+        }
+        // Monitor: finalize row + artifacts on exit + group death.
         {
             let manager = self.clone();
             let live = live.clone();
             let (tid, rid, process_id) = (task_id.to_string(), run_id.to_string(), row.id.clone());
             tokio::spawn(async move {
-                manager.monitor(child, live, tid, rid, process_id).await;
+                manager
+                    .monitor(child, drains, live, tid, rid, process_id)
+                    .await;
             });
         }
         Ok(row.id)
     }
 
+    fn evict(&self, process_id: &str) {
+        self.live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(process_id);
+    }
+
     async fn monitor(
         &self,
         mut child: Child,
+        drains: Vec<tokio::task::JoinHandle<()>>,
         live: Arc<LiveProcess>,
         task_id: String,
         run_id: String,
         process_id: String,
     ) {
         let status = child.wait().await;
-        // Give drains a brief chance to flush final bytes.
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         let exit_code = status.ok().and_then(|s| s.code());
-        let killed = *live.killed.lock().unwrap_or_else(|e| e.into_inner());
-        let stdout_bytes = live
-            .stdout_buf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let stderr_bytes = live
-            .stderr_buf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let pid = live.pid.load(Ordering::SeqCst);
+        // H16: child exit is not process-group death. Give drains
+        // a bounded grace to reach EOF (final-burst flush), then
+        // kill the group if grandchildren remain, and only then
+        // snapshot. Keep-alive processes are exempt from the group
+        // kill: their daemon children are the point of the grant.
+        let mut drains = drains;
+        let grace_deadline = Instant::now() + Duration::from_millis(750);
+        while drains.iter().any(|d| !d.is_finished()) && Instant::now() < grace_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let drains_open = drains.iter().any(|d| !d.is_finished());
+        if !live.keep_alive_after_run && pid > 0 && (drains_open || group_alive(pid)) {
+            kill_tree(pid, false);
+            let term_deadline = Instant::now() + Duration::from_secs(1);
+            while drains.iter().any(|d| !d.is_finished()) && Instant::now() < term_deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if drains.iter().any(|d| !d.is_finished()) || group_alive(pid) {
+                kill_tree(pid, true);
+            }
+        }
+        // Final bounded drain wait; abort stragglers so a pipe held
+        // open forever cannot wedge finalization.
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        for drain in drains.iter_mut() {
+            let remaining = drain_deadline.saturating_duration_since(Instant::now());
+            if tokio::time::timeout(remaining, &mut *drain).await.is_err() {
+                drain.abort();
+            }
+        }
+        let killed = live.killed.load(Ordering::SeqCst);
+        let (stdout_bytes, stdout_total, stdout_truncated, stdout_omitted) = {
+            let buf = live.stdout_buf.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                buf.snapshot(),
+                buf.total(),
+                buf.truncated(),
+                buf.omitted_bytes(),
+            )
+        };
+        let (stderr_bytes, stderr_total, stderr_truncated, stderr_omitted) = {
+            let buf = live.stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                buf.snapshot(),
+                buf.total(),
+                buf.truncated(),
+                buf.omitted_bytes(),
+            )
+        };
         let stdout_artifact = self
             .store
             .create_artifact(
@@ -300,7 +550,12 @@ impl ProcessManager {
                 "text/plain",
                 &stdout_bytes,
                 Some(&format!("stdout of {}", process_id)),
-                json!({"process_id": process_id}),
+                json!({
+                    "process_id": process_id,
+                    "total_bytes": stdout_total,
+                    "truncated": stdout_truncated,
+                    "omitted_bytes": stdout_omitted,
+                }),
             )
             .ok()
             .map(|a| a.id);
@@ -313,12 +568,23 @@ impl ProcessManager {
                 "text/plain",
                 &stderr_bytes,
                 Some(&format!("stderr of {}", process_id)),
-                json!({"process_id": process_id}),
+                json!({
+                    "process_id": process_id,
+                    "total_bytes": stderr_total,
+                    "truncated": stderr_truncated,
+                    "omitted_bytes": stderr_omitted,
+                }),
             )
             .ok()
             .map(|a| a.id);
-        let final_status = if killed { "killed" } else { "exited" };
-        let _ = self.store.update_process(
+        // A natural exit (real exit code) during a kill grace is
+        // `exited`, not `killed` (review low).
+        let final_status = if killed && exit_code.is_none() {
+            "killed"
+        } else {
+            "exited"
+        };
+        let update = self.store.update_process(
             &process_id,
             &task_id,
             &run_id,
@@ -328,7 +594,7 @@ impl ProcessManager {
             exit_code.map(|c| c as i64),
             stdout_artifact.as_deref(),
             stderr_artifact.as_deref(),
-            Some(if killed {
+            Some(if final_status == "killed" {
                 "process.killed"
             } else {
                 "process.exited"
@@ -338,12 +604,37 @@ impl ProcessManager {
                 "exit_code": exit_code,
                 "stdout_artifact_id": stdout_artifact,
                 "stderr_artifact_id": stderr_artifact,
-                "stdout_bytes": stdout_bytes.len(),
-                "stderr_bytes": stderr_bytes.len(),
+                "stdout_bytes": stdout_total,
+                "stderr_bytes": stderr_total,
+                "stdout_truncated": stdout_truncated,
+                "stderr_truncated": stderr_truncated,
+                "killed": killed,
             }),
         );
+        if let Err(e) = update {
+            // Exited truth must not be silently lost (M18): retry
+            // once, then leave the row for recovery to mark unknown
+            // rather than claiming a finalize that did not land.
+            tracing::warn!("process {process_id} finalize update failed: {e}; retrying");
+            let _ = self.store.update_process(
+                &process_id,
+                &task_id,
+                &run_id,
+                final_status,
+                None,
+                None,
+                exit_code.map(|c| c as i64),
+                stdout_artifact.as_deref(),
+                stderr_artifact.as_deref(),
+                None,
+                json!({}),
+            );
+        }
         *live.exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit_code);
         live.done.notify_waiters();
+        // M17: evict on finalize; buffers are in artifacts now and
+        // waiters already holding the Arc keep their snapshot.
+        self.evict(&process_id);
     }
 
     fn live_process(&self, process_id: &str) -> Option<Arc<LiveProcess>> {
@@ -356,12 +647,7 @@ impl ProcessManager {
 
     pub fn is_live(&self, process_id: &str) -> bool {
         self.live_process(process_id)
-            .map(|live| {
-                live.exit
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_none()
-            })
+            .map(|live| !live.exited())
             .unwrap_or(false)
     }
 
@@ -369,33 +655,28 @@ impl ProcessManager {
     pub async fn wait(
         &self,
         process_id: &str,
-        timeout: Option<std::time::Duration>,
+        timeout: Option<Duration>,
         cancel: Option<CancelToken>,
     ) -> Result<ProcessOutcome> {
-        let live = self
-            .live_process(process_id)
-            .ok_or_else(|| anyhow!("process {} is not managed by this boot", process_id))?;
+        let live = match self.live_process(process_id) {
+            Some(live) => live,
+            None => {
+                // Already finalized and evicted: answer from the
+                // durable row + artifacts instead of erroring.
+                return self.outcome_from_store(process_id);
+            }
+        };
         let mut timed_out = false;
         let mut cancelled = false;
         let wait_done = async {
             loop {
-                if live
-                    .exit
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some()
-                {
+                if live.exited() {
                     return;
                 }
                 let notified = live.done.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if live
-                    .exit
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some()
-                {
+                if live.exited() {
                     return;
                 }
                 notified.await;
@@ -428,21 +709,10 @@ impl ProcessManager {
         }
         if timed_out || cancelled {
             let _ = self.kill(process_id).await;
-            // Bounded wait for the monitor to finalize.
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    if live
-                        .exit
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_some()
-                    {
-                        return;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-            })
-            .await;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !live.exited() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
         Ok(self.outcome(process_id, &live, timed_out, cancelled))
     }
@@ -455,28 +725,95 @@ impl ProcessManager {
         cancelled: bool,
     ) -> ProcessOutcome {
         let row = self.store.get_process(process_id).ok().flatten();
+        let (stdout, stdout_total, stdout_truncated) = {
+            let buf = live.stdout_buf.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                String::from_utf8_lossy(&buf.snapshot()).to_string(),
+                buf.total(),
+                buf.truncated(),
+            )
+        };
+        let (stderr, stderr_total, stderr_truncated) = {
+            let buf = live.stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                String::from_utf8_lossy(&buf.snapshot()).to_string(),
+                buf.total(),
+                buf.truncated(),
+            )
+        };
         ProcessOutcome {
             process_id: process_id.to_string(),
             exit_code: live
                 .exit
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .flatten(),
-            stdout: String::from_utf8_lossy(
-                &live.stdout_buf.lock().unwrap_or_else(|e| e.into_inner()),
-            )
-            .to_string(),
-            stderr: String::from_utf8_lossy(
-                &live.stderr_buf.lock().unwrap_or_else(|e| e.into_inner()),
-            )
-            .to_string(),
+                .flatten()
+                .or_else(|| row.as_ref().and_then(|r| r.exit_code).map(|c| c as i32)),
+            stdout,
+            stderr,
             stdout_artifact_id: row.as_ref().and_then(|r| r.stdout_artifact_id.clone()),
             stderr_artifact_id: row.as_ref().and_then(|r| r.stderr_artifact_id.clone()),
-            truncated: *live.truncated.lock().unwrap_or_else(|e| e.into_inner()),
-            killed: *live.killed.lock().unwrap_or_else(|e| e.into_inner()),
+            truncated: stdout_truncated || stderr_truncated,
+            stdout_total_bytes: stdout_total,
+            stderr_total_bytes: stderr_total,
+            killed: live.killed.load(Ordering::SeqCst),
             timed_out,
             cancelled,
         }
+    }
+
+    fn outcome_from_store(&self, process_id: &str) -> Result<ProcessOutcome> {
+        let row = self
+            .store
+            .get_process(process_id)?
+            .ok_or_else(|| anyhow!("process {} not found", process_id))?;
+        if matches!(row.status.as_str(), "starting" | "running") {
+            return Err(anyhow!(
+                "process {} is not managed by this boot",
+                process_id
+            ));
+        }
+        let read = |artifact_id: &Option<String>| -> (String, u64, bool) {
+            match artifact_id {
+                Some(id) => match self.store.read_artifact_bytes(id) {
+                    Ok(Some((artifact, bytes))) => {
+                        let meta: serde_json::Value =
+                            serde_json::from_str(&artifact.metadata_json).unwrap_or(json!({}));
+                        let total = meta
+                            .get("total_bytes")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(bytes.len() as u64);
+                        let truncated = meta
+                            .get("truncated")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        (
+                            String::from_utf8_lossy(&bytes).to_string(),
+                            total,
+                            truncated,
+                        )
+                    }
+                    _ => (String::new(), 0, false),
+                },
+                None => (String::new(), 0, false),
+            }
+        };
+        let (stdout, stdout_total, stdout_truncated) = read(&row.stdout_artifact_id);
+        let (stderr, stderr_total, stderr_truncated) = read(&row.stderr_artifact_id);
+        Ok(ProcessOutcome {
+            process_id: process_id.to_string(),
+            exit_code: row.exit_code.map(|c| c as i32),
+            stdout,
+            stderr,
+            stdout_artifact_id: row.stdout_artifact_id.clone(),
+            stderr_artifact_id: row.stderr_artifact_id.clone(),
+            truncated: stdout_truncated || stderr_truncated,
+            stdout_total_bytes: stdout_total,
+            stderr_total_bytes: stderr_total,
+            killed: row.status == "killed",
+            timed_out: false,
+            cancelled: false,
+        })
     }
 
     /// Poll current state without waiting.
@@ -486,18 +823,46 @@ impl ProcessManager {
             .get_process(process_id)?
             .ok_or_else(|| anyhow!("process {} not found", process_id))?;
         let live = self.live_process(process_id);
-        let (stdout_tail, stderr_tail) = match &live {
-            Some(live) => (
-                tail(
-                    &live.stdout_buf.lock().unwrap_or_else(|e| e.into_inner()),
-                    4096,
-                ),
-                tail(
-                    &live.stderr_buf.lock().unwrap_or_else(|e| e.into_inner()),
-                    4096,
-                ),
-            ),
-            None => (String::new(), String::new()),
+        let (stdout_tail, stderr_tail, stdout_total, stderr_total, truncated) = match &live {
+            Some(live) => {
+                let out = live.stdout_buf.lock().unwrap_or_else(|e| e.into_inner());
+                let err = live.stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    out.tail_string(4096),
+                    err.tail_string(4096),
+                    out.total(),
+                    err.total(),
+                    out.truncated() || err.truncated(),
+                )
+            }
+            None => {
+                // Evicted after finalize: tail from artifacts.
+                let tail_of = |artifact_id: &Option<String>| -> (String, u64, bool) {
+                    match artifact_id {
+                        Some(id) => match self.store.read_artifact_bytes(id) {
+                            Ok(Some((artifact, bytes))) => {
+                                let meta: serde_json::Value =
+                                    serde_json::from_str(&artifact.metadata_json)
+                                        .unwrap_or(json!({}));
+                                (
+                                    tail(&bytes, 4096),
+                                    meta.get("total_bytes")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(bytes.len() as u64),
+                                    meta.get("truncated")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false),
+                                )
+                            }
+                            _ => (String::new(), 0, false),
+                        },
+                        None => (String::new(), 0, false),
+                    }
+                };
+                let (o, ot, otr) = tail_of(&row.stdout_artifact_id);
+                let (e, et, etr) = tail_of(&row.stderr_artifact_id);
+                (o, e, ot, et, otr || etr)
+            }
         };
         Ok(json!({
             "process_id": row.id,
@@ -506,6 +871,9 @@ impl ProcessManager {
             "exit_code": row.exit_code,
             "stdout_tail": self.store.redactor().redact(&stdout_tail),
             "stderr_tail": self.store.redactor().redact(&stderr_tail),
+            "stdout_total_bytes": stdout_total,
+            "stderr_total_bytes": stderr_total,
+            "truncated": truncated,
             "stdout_artifact_id": row.stdout_artifact_id,
             "stderr_artifact_id": row.stderr_artifact_id,
             "managed_by_this_boot": live.is_some(),
@@ -530,6 +898,8 @@ impl ProcessManager {
     /// Kill the process tree. Idempotent for exited processes.
     /// Previous-boot / unknown processes are never killed by pid:
     /// identity cannot be proven after restart (spec §7.9).
+    /// Returns the verified final status when finalization lands
+    /// inside the bounded wait, else `killing`.
     pub async fn kill(&self, process_id: &str) -> Result<serde_json::Value> {
         let row = self
             .store
@@ -549,45 +919,66 @@ impl ProcessManager {
                 ));
             }
         };
-        *live.killed.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        kill_tree(live.pid, false);
-        // Grace period, then force.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
-            if live
-                .exit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some()
-            {
-                break;
+        live.killed.store(true, Ordering::SeqCst);
+        // Spawn window: pid may not have landed yet. Wait briefly
+        // for it; spawn() also checks `killed` right after spawn.
+        let mut pid = live.pid.load(Ordering::SeqCst);
+        let pid_deadline = Instant::now() + Duration::from_secs(2);
+        while pid == 0 && !live.exited() && Instant::now() < pid_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            pid = live.pid.load(Ordering::SeqCst);
+        }
+        if pid > 0 {
+            kill_tree(pid, false);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !live.exited() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if !live.exited() && pid > 0 {
+            kill_tree(pid, true);
+            let force_deadline = Instant::now() + Duration::from_secs(2);
+            while !live.exited() && Instant::now() < force_deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        if live
-            .exit
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none()
-        {
-            kill_tree(live.pid, true);
+        if live.exited() {
+            let status = self
+                .store
+                .get_process(process_id)
+                .ok()
+                .flatten()
+                .map(|r| r.status)
+                .unwrap_or_else(|| "killed".to_string());
+            return Ok(
+                json!({"process_id": process_id, "status": status, "pid": pid, "verified": true}),
+            );
         }
-        Ok(json!({"process_id": process_id, "status": "killing", "pid": live.pid}))
+        Ok(json!({"process_id": process_id, "status": "killing", "pid": pid, "verified": false}))
     }
 
-    /// Kill all live processes owned by a run (cancel path), except
-    /// keep-alive processes.
+    /// Kill all live processes owned by a run except keep-alive
+    /// ones, in parallel, awaiting bounded finalization (H7/H9:
+    /// terminal transitions happen after this returns, so a resume
+    /// cannot start while old processes still write).
     pub async fn kill_run_processes(&self, run_id: &str) {
-        if let Ok(processes) = self.store.processes_for_run(run_id) {
-            for process in processes {
-                if process.keep_alive_after_run {
-                    continue;
-                }
-                if matches!(process.status.as_str(), "starting" | "running") {
-                    let _ = self.kill(&process.id).await;
-                }
-            }
+        let ids: Vec<String> = match self.store.processes_for_run(run_id) {
+            Ok(processes) => processes
+                .into_iter()
+                .filter(|p| !p.keep_alive_after_run)
+                .filter(|p| matches!(p.status.as_str(), "starting" | "running"))
+                .map(|p| p.id)
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for id in ids {
+            let manager = self.clone();
+            set.spawn(async move {
+                let _ = manager.kill(&id).await;
+            });
         }
+        while set.join_next().await.is_some() {}
     }
 }
 
@@ -596,11 +987,12 @@ fn tail(bytes: &[u8], cap: usize) -> String {
     String::from_utf8_lossy(&bytes[start..]).to_string()
 }
 
+/// `process.output` events are rate-capped/coalesced (M17): at
+/// most one per stream per second, and only after 64KiB of new
+/// output; the finalize event always carries true totals.
 async fn drain_stream<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
-    buf: Arc<Mutex<Vec<u8>>>,
-    truncated: Arc<Mutex<bool>>,
-    cap: usize,
+    buf: Arc<Mutex<OutputBuffer>>,
     store: &KernelStore,
     task_id: &str,
     run_id: &str,
@@ -609,26 +1001,21 @@ async fn drain_stream<R: tokio::io::AsyncRead + Unpin>(
 ) {
     let mut chunk = [0u8; 8192];
     let mut since_event: usize = 0;
+    let mut last_event = Instant::now();
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
-                {
+                let total = {
                     let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.len() < cap {
-                        let take = (cap - guard.len()).min(n);
-                        guard.extend_from_slice(&chunk[..take]);
-                        if take < n {
-                            *truncated.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                        }
-                    } else {
-                        *truncated.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                    }
-                }
+                    guard.push(&chunk[..n]);
+                    guard.total()
+                };
                 since_event += n;
-                if since_event >= 65_536 {
+                if since_event >= 65_536 && last_event.elapsed() >= Duration::from_secs(1) {
                     since_event = 0;
-                    let total = buf.lock().unwrap_or_else(|e| e.into_inner()).len();
+                    last_event = Instant::now();
+                    let truncated = buf.lock().unwrap_or_else(|e| e.into_inner()).truncated();
                     let _ = store.append_event(
                         Some(task_id),
                         Some(run_id),
@@ -638,6 +1025,7 @@ async fn drain_stream<R: tokio::io::AsyncRead + Unpin>(
                             "process_id": process_id,
                             "stream": stream,
                             "bytes_total": total,
+                            "truncated": truncated,
                             "at_ms": now_ms(),
                         }),
                     );
@@ -664,6 +1052,23 @@ pub fn process_fingerprint(pid: u32, boot_id: &str) -> String {
     format!("{}:{}", boot_id, pid)
 }
 
+fn group_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // Signal 0 to the negative pid probes group existence.
+        std::process::Command::new("kill")
+            .args(["-0", "--", &format!("-{}", pid)])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 fn kill_tree(pid: u32, force: bool) {
     #[cfg(unix)]
     {
@@ -686,5 +1091,46 @@ fn kill_tree(pid: u32, force: bool) {
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (pid, force);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_buffer_head_tail_totals_honest() {
+        let mut buf = OutputBuffer::new(100);
+        buf.push(&vec![b'a'; 40]);
+        buf.push(&vec![b'b'; 40]);
+        assert_eq!(buf.total(), 80);
+        assert!(!buf.truncated());
+        assert_eq!(buf.snapshot().len(), 80);
+        buf.push(&vec![b'c'; 100]);
+        buf.push(b"TAIL-MARKER");
+        assert_eq!(buf.total(), 191);
+        assert!(buf.truncated());
+        let snap = String::from_utf8_lossy(&buf.snapshot()).to_string();
+        assert!(
+            snap.starts_with(&format!("{}{}", "a".repeat(40), "b".repeat(10))),
+            "{snap}"
+        );
+        assert!(snap.ends_with("TAIL-MARKER"), "{snap}");
+        assert!(snap.contains("91 of 191 bytes omitted"), "{snap}");
+        assert_eq!(buf.omitted_bytes(), 91);
+        assert!(buf.tail_string(20).ends_with("TAIL-MARKER"));
+    }
+
+    #[test]
+    fn env_override_hijack_keys_denied() {
+        for key in [
+            "LD_PRELOAD",
+            "ld_library_path",
+            "PATH",
+            "DYLD_INSERT_LIBRARIES",
+        ] {
+            assert!(env_override_denied(key), "{key}");
+        }
+        assert!(!env_override_denied("MY_FLAG"));
     }
 }

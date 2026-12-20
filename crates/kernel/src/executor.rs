@@ -2,6 +2,33 @@
 //! Waiting-approval runs park without consuming a scheduler slot;
 //! every message/tool/approval/process/verification transition is
 //! checkpointed and evented before the loop moves on.
+//!
+//! Defaults recorded for the slice-1 review fix batch:
+//! - Budgets are durable per task across runs: usage (steps,
+//!   tools, tokens, cost, wall) is seeded from the task's prior
+//!   runs on resume/retry and persisted at every checkpoint, so a
+//!   crash/resume cycle cannot reset spend against the cap.
+//! - The wall budget is enforced in flight: inference gets a
+//!   deadline from remaining wall, and process/verification
+//!   timeouts are capped at remaining wall.
+//! - Approval park time does NOT count against the wall budget:
+//!   the wall clock pauses while parked for a human decision.
+//! - Verification in read-only mode requires approval or an
+//!   explicit task-declared grant; write-risk verification is
+//!   never a silent bypass in any mode.
+//! - Agent-proposed verification is recorded as a proposal
+//!   event/artifact and never replaces required verification.
+//! - `keep_alive_after_run` requires approval/grant, else forced
+//!   false. `process_control kill` of the run's own background
+//!   process is allowed without human approval; killing another
+//!   run's process stays gated (and denied at dispatch).
+//! - Workspace MCP servers are never loaded/spawned by kernel
+//!   runs by default, in any mode including read-only (B1). Only
+//!   an explicit grant naming server+command+args may spawn one,
+//!   and the registry has no filtered loader yet, so kernel runs
+//!   currently spawn none; an agent-planted
+//!   `.agents/mcp_config.json` in a worktree cannot execute on
+//!   resume.
 
 use crate::kernel::KernelInner;
 use crate::model::*;
@@ -17,13 +44,43 @@ use router::service::{
     CancelToken, InferencePriority, InferenceRequest, InferenceTurnKind, RoutingConstraints,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tools::definition::{ToolContext, ToolExecutionResult};
 
+/// Effective config with validation the model lane should also
+/// enforce at parse time (review low): a zero concurrency cap
+/// would queue forever with health ok, and lease <= heartbeat
+/// expires live executors.
+fn effective_max_concurrent(inner: &KernelInner) -> usize {
+    inner.config.max_concurrent_runs.max(1)
+}
+
+fn effective_lease_secs(inner: &KernelInner) -> u64 {
+    let heartbeat = inner.config.heartbeat_secs.max(1);
+    if inner.config.lease_secs <= heartbeat {
+        heartbeat.saturating_mul(3)
+    } else {
+        inner.config.lease_secs
+    }
+}
+
 pub async fn scheduler_loop(inner: Arc<KernelInner>) {
+    if inner.config.max_concurrent_runs == 0
+        || inner.config.lease_secs <= inner.config.heartbeat_secs.max(1)
+    {
+        tracing::warn!(
+            "kernel config invalid (max_concurrent_runs={}, lease_secs={}, heartbeat_secs={}); using effective max_concurrent={} lease_secs={}",
+            inner.config.max_concurrent_runs,
+            inner.config.lease_secs,
+            inner.config.heartbeat_secs,
+            effective_max_concurrent(&inner),
+            effective_lease_secs(&inner)
+        );
+    }
     loop {
         // Reap finished executors.
         {
@@ -61,13 +118,13 @@ pub async fn scheduler_loop(inner: Arc<KernelInner>) {
         // do not count against capacity.
         loop {
             let active_count = inner.store.active_run_count().unwrap_or(0);
-            if active_count as usize >= inner.config.max_concurrent_runs {
+            if active_count as usize >= effective_max_concurrent(&inner) {
                 break;
             }
             match inner.store.claim_next_run(
                 &format!("worker-{}", inner.boot_id),
                 &inner.boot_id,
-                (inner.config.lease_secs * 1000) as i64,
+                (effective_lease_secs(&inner) * 1000) as i64,
                 inner.config.max_concurrent_writing_runs_per_repo,
             ) {
                 Ok(Some(run)) => spawn_executor(&inner, run),
@@ -85,6 +142,32 @@ pub async fn scheduler_loop(inner: Arc<KernelInner>) {
     }
 }
 
+/// Abort-on-drop guard: shutdown aborting the outer executor
+/// task must not detach the inner executor or its heartbeat
+/// (H8). Dropping the guard aborts the wrapped task.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Run a future in a child task so a panic surfaces as a
+/// JoinError the caller can turn into needs_attention instead of
+/// unwinding past cleanup (H8).
+async fn guarded<F>(fut: F) -> std::result::Result<F::Output, String>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let mut guard = AbortOnDrop(tokio::spawn(fut));
+    match (&mut guard.0).await {
+        Ok(output) => Ok(output),
+        Err(e) if e.is_panic() => Err(format!("executor panicked: {e}")),
+        Err(e) => Err(format!("executor task failed: {e}")),
+    }
+}
+
 fn spawn_executor(inner: &Arc<KernelInner>, run: RunRow) {
     let mut active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
     if active.contains_key(&run.id) {
@@ -94,15 +177,26 @@ fn spawn_executor(inner: &Arc<KernelInner>, run: RunRow) {
     let run_id = run.id.clone();
     let active_key = run_id.clone();
     let handle = tokio::spawn(async move {
-        if let Err(e) = execute_run(inner_clone.clone(), run).await {
-            tracing::warn!("run {run_id} executor error: {e:#}");
+        let inner_for_run = inner_clone.clone();
+        let outcome = guarded(async move { execute_run(inner_for_run, run).await }).await;
+        let failure = match outcome {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(format!("executor error: {e:#}")),
+            Err(panic) => Some(panic),
+        };
+        if let Some(detail) = failure {
+            tracing::warn!("run {run_id} {detail}");
+            // Kill non-keep-alive processes before the terminal
+            // transition so nothing writes after needs_attention.
+            inner_clone.processes.kill_run_processes(&run_id).await;
             let _ = inner_clone.store.transition_run(
                 &run_id,
                 "needs_attention",
                 "kernel",
-                &format!("executor error: {e:#}"),
-                json!({}),
+                &detail,
+                json!({"failure_kind": "executor_error", "resumable": true}),
             );
+            inner_clone.notify.notify_waiters();
         }
         inner_clone
             .cancels
@@ -111,6 +205,43 @@ fn spawn_executor(inner: &Arc<KernelInner>, run: RunRow) {
             .remove(&run_id);
     });
     active.insert(active_key, handle);
+}
+
+/// Wall-budget clock. Approval park time is excluded: `pause`
+/// banks the elapsed segment, `resume` starts a new one.
+#[derive(Clone)]
+struct WallClock {
+    accumulated: Duration,
+    segment_start: Option<Instant>,
+}
+
+impl WallClock {
+    fn new(seeded_secs: u64) -> Self {
+        Self {
+            accumulated: Duration::from_secs(seeded_secs),
+            segment_start: Some(Instant::now()),
+        }
+    }
+    fn used(&self) -> Duration {
+        self.accumulated
+            + self
+                .segment_start
+                .map(|t| t.elapsed())
+                .unwrap_or(Duration::ZERO)
+    }
+    fn pause(&mut self) {
+        if let Some(start) = self.segment_start.take() {
+            self.accumulated += start.elapsed();
+        }
+    }
+    fn resume(&mut self) {
+        if self.segment_start.is_none() {
+            self.segment_start = Some(Instant::now());
+        }
+    }
+    fn remaining(&self, budget: &Budget) -> Duration {
+        Duration::from_secs(budget.max_wall_secs).saturating_sub(self.used())
+    }
 }
 
 struct RunContext {
@@ -122,8 +253,10 @@ struct RunContext {
     mode: WorkspaceMode,
     session: CanonicalSession,
     usage: Usage,
-    started: Instant,
+    wall: WallClock,
     last_message_seq: i64,
+    delivered_message_seqs: HashSet<i64>,
+    checkpoint_error: Option<String>,
 }
 
 #[derive(Default, Clone)]
@@ -133,6 +266,7 @@ struct Usage {
     input_tokens: u64,
     output_tokens: u64,
     estimated_cost_usd: f64,
+    wall_secs: u64,
 }
 
 impl Usage {
@@ -143,8 +277,72 @@ impl Usage {
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "estimated_cost_usd": self.estimated_cost_usd,
+            "wall_secs": self.wall_secs,
+            "scope": "task_cumulative",
         })
     }
+
+    fn from_json(text: &str) -> Option<Usage> {
+        let v: Value = serde_json::from_str(text).ok()?;
+        if !v.is_object() {
+            return None;
+        }
+        Some(Usage {
+            model_steps: v.get("model_steps").and_then(|x| x.as_u64()).unwrap_or(0),
+            tool_calls: v.get("tool_calls").and_then(|x| x.as_u64()).unwrap_or(0),
+            input_tokens: v.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+            output_tokens: v.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+            estimated_cost_usd: v
+                .get("estimated_cost_usd")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0),
+            wall_secs: v.get("wall_secs").and_then(|x| x.as_u64()).unwrap_or(0),
+        })
+    }
+
+    fn is_zero(&self) -> bool {
+        self.model_steps == 0
+            && self.tool_calls == 0
+            && self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.wall_secs == 0
+    }
+}
+
+/// Seed cumulative usage for a task from its prior runs (H14:
+/// budgets are durable per task across runs; resume/retry never
+/// resets spend). The latest prior run carrying usage wins, since
+/// each run's stored usage is already task-cumulative.
+fn seed_usage(inner: &KernelInner, task_id: &str, current_run_id: &str) -> Usage {
+    let runs = inner.store.runs_for_task(task_id).unwrap_or_default();
+    let mut best: Option<(i64, Usage)> = None;
+    for run in runs {
+        if run.id == current_run_id {
+            continue;
+        }
+        if let Some(usage) = Usage::from_json(&run.usage_json) {
+            if usage.is_zero() {
+                continue;
+            }
+            if best
+                .as_ref()
+                .map(|(attempt, _)| run.attempt_index >= *attempt)
+                .unwrap_or(true)
+            {
+                best = Some((run.attempt_index, usage));
+            }
+        }
+    }
+    // The current run's own stored usage (same-run restart after
+    // a checkpoint) also counts.
+    if let Ok(Some(current)) = inner.store.get_run(current_run_id) {
+        if let Some(usage) = Usage::from_json(&current.usage_json) {
+            if !usage.is_zero() {
+                return usage;
+            }
+        }
+    }
+    best.map(|(_, usage)| usage).unwrap_or_default()
 }
 
 async fn execute_run(inner: Arc<KernelInner>, run: RunRow) -> Result<()> {
@@ -162,22 +360,71 @@ async fn execute_run(inner: Arc<KernelInner>, run: RunRow) -> Result<()> {
         cancel.cancel();
     }
     // Heartbeat for the life of the executor, including approval
-    // parks and inference/process waits.
-    let heartbeat = {
+    // parks and inference/process waits. The abort guard drops
+    // with this frame on every path — normal return, error,
+    // panic unwind, or shutdown abort — so the heartbeat can
+    // never detach and extend the lease forever (H8).
+    let _heartbeat = {
         let store = store.clone();
         let run_id = run.id.clone();
-        let lease_ms = (inner.config.lease_secs * 1000) as i64;
+        let boot_id = inner.boot_id.clone();
+        let lease_ms = (effective_lease_secs(&inner) * 1000) as i64;
         let interval = Duration::from_secs(inner.config.heartbeat_secs.max(1));
-        tokio::spawn(async move {
+        AbortOnDrop(tokio::spawn(async move {
             loop {
-                let _ = store.heartbeat(&run_id, lease_ms);
+                // Conditioned heartbeat (executor-side until the
+                // store grows a boot/worker/status-conditioned
+                // update): only extend the lease while this boot
+                // owns the run in a live status. Waiting-approval
+                // runs attached after a restart carry the old
+                // boot id until claimed; the attached executor is
+                // their owner, so that status is exempt from the
+                // boot check but not the terminal check.
+                // Store-conditioned heartbeat (boot + active
+                // status). Waiting-approval runs attached after a
+                // restart still carry the old boot id (no store
+                // adopt API yet — integration need); for that one
+                // status, fall back to an executor-side check so
+                // health does not show a stale heartbeat. Lease
+                // expiry never applies to waiting_approval, so
+                // this cannot resurrect a zombie executor.
+                let landed = store
+                    .heartbeat_for(&run_id, &boot_id, lease_ms)
+                    .unwrap_or(false);
+                if !landed {
+                    let waiting = store
+                        .get_run(&run_id)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.status == "waiting_approval")
+                        .unwrap_or(false);
+                    if waiting {
+                        let _ = store.heartbeat(&run_id, lease_ms);
+                    }
+                }
                 tokio::time::sleep(interval).await;
             }
-        })
+        }))
     };
-    let result = execute_run_inner(inner.clone(), task, run, cancel).await;
-    heartbeat.abort();
-    result
+    execute_run_inner(inner.clone(), task, run, cancel).await
+}
+
+/// Capability grant that pins a path covering `workspace`.
+/// Capability-only grants with no path do not authorize writing
+/// in a checkout (H2 executor-side fail-closed).
+fn has_capability_at(grants: &[GrantRow], cap: &str, workspace: &Path) -> bool {
+    grants.iter().any(|g| {
+        g.is_active(now_ms())
+            && g.scope.capability.as_deref() == Some(cap)
+            && g.scope
+                .path
+                .as_deref()
+                .map(|path| {
+                    let grant_path = Path::new(path);
+                    workspace == grant_path || workspace.starts_with(grant_path)
+                })
+                .unwrap_or(false)
+    })
 }
 
 async fn execute_run_inner(
@@ -190,22 +437,57 @@ async fn execute_run_inner(
     let mode = WorkspaceMode::parse(&task.workspace_mode).unwrap_or_default();
     let repo_path = task.repo_path.clone().unwrap_or_default();
 
+    // Cancel that landed before this executor attached (incl.
+    // while queued/parked on a previous boot): kill this run's
+    // processes and transition, never start work (H9).
+    let fresh_cancel = store
+        .get_run(&run.id)
+        .ok()
+        .flatten()
+        .map(|r| r.cancel_requested)
+        .unwrap_or(run.cancel_requested);
+    if fresh_cancel || cancel.is_cancelled() {
+        return finish_cancelled(&inner, &task, &run, None).await;
+    }
+
     // ---- workspace preparation ----
     let grants = store.grants_for(&task.id, &run.id).unwrap_or_default();
-    let has_capability = |cap: &str| {
-        grants
-            .iter()
-            .any(|g| g.is_active(now_ms()) && g.scope.capability.as_deref() == Some(cap))
-    };
+    let repo_canonical = PathBuf::from(&repo_path)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(&repo_path));
     let prepared = match mode {
         WorkspaceMode::Worktree => {
             if worktree::is_git_work_tree(Path::new(&repo_path)) {
+                // Record intended path/branch before git runs so a
+                // crash after `worktree add` is adoptable (H12).
+                if run.worktree_path.is_none() {
+                    if let Ok((intended_path, intended_branch)) = worktree::intended_worktree(
+                        store.home(),
+                        Path::new(&repo_path),
+                        &task.id,
+                        &run.id,
+                    ) {
+                        let _ = store.update_run_fields(
+                            &run.id,
+                            Some(&intended_path.display().to_string()),
+                            Some(&intended_path.display().to_string()),
+                            Some(&intended_branch),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                }
                 match worktree::prepare_worktree(
                     store.home(),
                     Path::new(&repo_path),
                     &task.id,
                     &run.id,
                     task.base_ref.as_deref(),
+                    // Pinned at creation; never re-resolve base_ref.
+                    run.base_commit.as_deref().or(task.base_commit.as_deref()),
                     run.worktree_path.as_deref(),
                     run.branch_name.as_deref(),
                 ) {
@@ -217,15 +499,16 @@ async fn execute_run_inner(
                             &run,
                             "workspace_preparation",
                             &format!("{e:#}"),
-                        );
+                        )
+                        .await;
                     }
                 }
-            } else if has_capability("shared_workspace_write") {
+            } else if has_capability_at(&grants, "shared_workspace_write", &repo_canonical) {
                 worktree::PreparedWorkspace {
                     workspace_path: PathBuf::from(&repo_path),
                     worktree_path: None,
                     branch_name: None,
-                    base_commit: None,
+                    base_commit: task.base_commit.clone(),
                     dirty_source: false,
                     has_submodules: false,
                     has_lfs: false,
@@ -237,14 +520,13 @@ async fn execute_run_inner(
                     &task,
                     &run,
                     "workspace_preparation",
-                    "repo is not a git work tree and no shared_workspace_write grant exists",
-                );
+                    "repo is not a git work tree and no path-pinned shared_workspace_write grant exists",
+                )
+                .await;
             }
         }
         WorkspaceMode::ReadOnlyShared => {
-            let workspace = PathBuf::from(&repo_path)
-                .canonicalize()
-                .unwrap_or_else(|_| PathBuf::from(&repo_path));
+            let workspace = repo_canonical.clone();
             worktree::PreparedWorkspace {
                 workspace_path: workspace,
                 worktree_path: None,
@@ -257,20 +539,14 @@ async fn execute_run_inner(
             }
         }
         WorkspaceMode::ExistingCheckout => {
-            // Explicit approval or grant required before writing in
-            // the user's checkout (spec §7.6).
-            if !has_capability("existing_checkout_write")
-                && !has_capability("shared_workspace_write")
+            // Explicit approval or path-pinned grant required
+            // before writing in the user's checkout (spec §7.6).
+            if !has_capability_at(&grants, "existing_checkout_write", &repo_canonical)
+                && !has_capability_at(&grants, "shared_workspace_write", &repo_canonical)
             {
                 let scope = GrantScope {
                     capability: Some("existing_checkout_write".to_string()),
-                    path: Some(
-                        PathBuf::from(&repo_path)
-                            .canonicalize()
-                            .unwrap_or_else(|_| PathBuf::from(&repo_path))
-                            .display()
-                            .to_string(),
-                    ),
+                    path: Some(repo_canonical.display().to_string()),
                     ..Default::default()
                 };
                 match request_approval_and_park(
@@ -283,21 +559,22 @@ async fn execute_run_inner(
                     json!({"repo_path": repo_path}),
                     &scope,
                     &cancel,
+                    None,
+                    false,
                 )
                 .await?
                 {
                     ApprovalOutcome::Approved => {}
                     ApprovalOutcome::Denied(reason) => {
-                        return finish_attention(&inner, &task, &run, "approval_denied", &reason);
+                        return finish_attention(&inner, &task, &run, "approval_denied", &reason)
+                            .await;
                     }
                     ApprovalOutcome::Cancelled => {
-                        return finish_cancelled(&inner, &task, &run, None);
+                        return finish_cancelled(&inner, &task, &run, None).await;
                     }
                 }
             }
-            let workspace = PathBuf::from(&repo_path)
-                .canonicalize()
-                .unwrap_or_else(|_| PathBuf::from(&repo_path));
+            let workspace = repo_canonical.clone();
             worktree::PreparedWorkspace {
                 workspace_path: workspace,
                 worktree_path: None,
@@ -313,11 +590,7 @@ async fn execute_run_inner(
     let workspace = prepared.workspace_path.clone();
     let _ = store.update_run_fields(
         &run.id,
-        prepared
-            .worktree_path
-            .as_deref()
-            .map(|p| p.to_str())
-            .flatten(),
+        prepared.worktree_path.as_deref().and_then(|p| p.to_str()),
         Some(&workspace.display().to_string()),
         prepared.branch_name.as_deref(),
         prepared.base_commit.as_deref(),
@@ -344,19 +617,29 @@ async fn execute_run_inner(
             "workspace_mode": mode.as_str(),
         }),
     );
-    if store
-        .get_run(&run.id)?
-        .map(|r| r.status != "waiting_approval")
-        .unwrap_or(false)
-    {
-        let _ = store.transition_run(
-            &run.id,
-            "running",
-            "kernel",
-            "workspace prepared",
-            json!({}),
-        );
+    // H10: transition to running unconditionally after prep,
+    // guarding only terminal/cancelled. The existing-checkout
+    // approval park leaves status waiting_approval; the run must
+    // count as active for its whole execution.
+    let current_status = store
+        .get_run(&run.id)
+        .ok()
+        .flatten()
+        .map(|r| r.status)
+        .unwrap_or_else(|| run.status.clone());
+    if crate::model::run_is_terminal(&current_status) {
+        return Ok(());
     }
+    if cancel.is_cancelled() || cancel_requested_run(&inner, &run.id) {
+        return finish_cancelled(&inner, &task, &run, None).await;
+    }
+    let _ = store.transition_run(
+        &run.id,
+        "running",
+        "kernel",
+        "workspace prepared",
+        json!({}),
+    );
     let _ = store.append_event(
         Some(&task.id),
         Some(&run.id),
@@ -365,39 +648,96 @@ async fn execute_run_inner(
         json!({"attempt_index": run.attempt_index}),
     );
 
+    // Durable per-task usage seed (H14).
+    let usage = seed_usage(&inner, &task.id, &run.id);
+    let wall = WallClock::new(usage.wall_secs);
+
     // ---- session checkpoint ----
-    let checkpoint = store.load_checkpoint(&run.id)?;
+    let checkpoint = match store.load_checkpoint(&run.id) {
+        Ok(checkpoint) => checkpoint,
+        Err(e) => {
+            return finish_attention(
+                &inner,
+                &task,
+                &run,
+                "checkpoint_integrity",
+                &format!("checkpoint failed integrity verification: {e}"),
+            )
+            .await;
+        }
+    };
     let (mut session, fresh) = match checkpoint {
         Some(json_text) => {
-            let parsed: std::result::Result<CanonicalSession, _> = serde_json::from_str(&json_text);
-            match parsed {
+            // M16: verify integrity against the latest checkpoint
+            // event for this run when one exists; a mismatch or
+            // unparseable checkpoint is needs_attention by name,
+            // never a silent fresh session.
+            if let Some(expected_sha) = latest_checkpoint_sha(&inner, &run.id) {
+                let actual_sha = crate::sha256::sha256_hex(json_text.as_bytes());
+                if actual_sha != expected_sha {
+                    return finish_attention(
+                        &inner,
+                        &task,
+                        &run,
+                        "checkpoint_integrity",
+                        "checkpoint session_sha256 mismatch; refusing to start from a corrupt checkpoint",
+                    )
+                    .await;
+                }
+            }
+            match serde_json::from_str::<CanonicalSession>(&json_text) {
                 Ok(mut session) => {
                     session.workspace_root = workspace.clone();
                     (session, false)
                 }
-                Err(_) => (new_session(&task, &run, &workspace), true),
+                Err(e) => {
+                    return finish_attention(
+                        &inner,
+                        &task,
+                        &run,
+                        "checkpoint_integrity",
+                        &format!("checkpoint is unparseable: {e}"),
+                    )
+                    .await;
+                }
             }
         }
         None => (new_session(&task, &run, &workspace), true),
     };
-    let prompt_already_present = session
+    // M12: explicit prompt-appended marker (deterministic message
+    // id), not content comparison — an identical prompt on a new
+    // turn/run is appended again; a resume copy carrying the
+    // source run's marker is not duplicated.
+    let prompt_marker = format!("usr_prompt_{}", run.id);
+    let has_this_prompt = session.messages.iter().any(|m| m.id == prompt_marker);
+    let has_any_prompt_marker = session
         .messages
         .iter()
-        .rev()
-        .find(|m| m.role == Role::User)
-        .map(|m| m.content == task.prompt)
-        .unwrap_or(false);
-    if fresh || !prompt_already_present {
-        if run.resumed_from_run_id.is_none() || fresh {
-            session.messages.push(user_message(&task.prompt));
-            let _ = store.append_event(
-                Some(&task.id),
-                Some(&run.id),
-                "message.user",
-                "human",
-                json!({"content": truncate(&task.prompt, 8000), "queued": false}),
-            );
-        }
+        .any(|m| m.id.starts_with("usr_prompt_"));
+    let should_append_prompt = if has_this_prompt {
+        false
+    } else if run.resumed_from_run_id.is_some() && !fresh {
+        // Resume: only append if no marker and content absent
+        // (legacy checkpoints without markers).
+        !has_any_prompt_marker
+            && !session
+                .messages
+                .iter()
+                .any(|m| m.role == Role::User && m.content == task.prompt)
+    } else {
+        true
+    };
+    if should_append_prompt {
+        let mut message = user_message(&task.prompt);
+        message.id = prompt_marker;
+        session.messages.push(message);
+        let _ = store.append_event(
+            Some(&task.id),
+            Some(&run.id),
+            "message.user",
+            "human",
+            json!({"content": truncate(&task.prompt, 8000), "queued": false}),
+        );
     }
     if let Some(from_run) = &run.resumed_from_run_id {
         // Surface unknown outcomes from the previous run; never
@@ -434,7 +774,50 @@ async fn execute_run_inner(
         }
         session.messages.push(user_message(&note));
     }
-    checkpoint_session(&inner, &task, &run, &session);
+
+    // H7: a required process whose outcome is unknown after a
+    // restart blocks the model loop with needs_attention; it can
+    // never finish succeeded_verified on a note.
+    let mut process_sources = vec![run.id.clone()];
+    if let Some(from_run) = &run.resumed_from_run_id {
+        process_sources.push(from_run.clone());
+    }
+    for source in &process_sources {
+        for process in store.processes_for_run(source).unwrap_or_default() {
+            if process.required_for_completion
+                && matches!(process.status.as_str(), "interrupted_unknown" | "starting")
+                && !inner.processes.is_live(&process.id)
+            {
+                return finish_attention(
+                    &inner,
+                    &task,
+                    &run,
+                    "required_process_unknown",
+                    &format!(
+                        "required process {} has unknown outcome after restart; inspect before resuming",
+                        process.id
+                    ),
+                )
+                .await;
+            }
+        }
+        // M10: verification rows never left running across resume.
+        if source != &run.id {
+            for verification in store.verifications_for_run(source).unwrap_or_default() {
+                if verification.status == "running" {
+                    let _ = store.finish_verification(
+                        &verification.id,
+                        &task.id,
+                        source,
+                        "infrastructure_error",
+                        verification.process_id.as_deref(),
+                        None,
+                        "verification interrupted by restart; finalized on resume",
+                    );
+                }
+            }
+        }
+    }
 
     let mut ctx = RunContext {
         inner: inner.clone(),
@@ -444,27 +827,210 @@ async fn execute_run_inner(
         workspace: workspace.clone(),
         mode,
         session,
-        usage: Usage::default(),
-        started: Instant::now(),
-        last_message_seq: store.latest_event_seq().unwrap_or(0),
+        usage,
+        wall,
+        // M6: drain from the beginning of the task's event log,
+        // not from latest-at-creation, so messages queued while
+        // queued/preparing/parked or posted to a prior run are
+        // delivered (delivered seqs are tracked durably).
+        last_message_seq: 0,
+        delivered_message_seqs: load_delivered_message_seqs(&inner, &task.id),
+        checkpoint_error: None,
     };
+    checkpoint_ctx(&mut ctx)?;
 
-    // Registry for this run (builtins + MCP discovery in workspace).
-    let mut registry = (inner.registry_factory)(&workspace);
-    registry.load_mcp_servers(&workspace).await;
+    // Registry for this run: builtins only. Workspace MCP config
+    // is never loaded/spawned by kernel runs (B1) — see module
+    // docs. Note its presence for observability.
+    let registry = (inner.registry_factory)(&workspace);
+    for config_rel in [".agents/mcp_config.json", ".gemini/mcp_config.json"] {
+        if workspace.join(config_rel).exists() {
+            let _ = store.append_event(
+                Some(&task.id),
+                Some(&run.id),
+                "run.mcp_config_not_loaded",
+                "kernel",
+                json!({
+                    "path": config_rel,
+                    "reason": "workspace MCP servers require an explicit grant naming server+command+args; none is honored by kernel runs yet",
+                }),
+            );
+        }
+    }
 
     // Handle a tool call left awaiting approval across a restart.
     if let Some(outcome) = handle_pending_tool_call(&mut ctx, &registry).await? {
         match outcome {
-            LoopOutcome::Cancelled => return finish_cancelled_ctx(&mut ctx),
-            LoopOutcome::Attention(kind, detail) => {
-                return finish_attention_ctx(&mut ctx, &kind, &detail)
-            }
+            LoopOutcome::Cancelled => return finish_cancelled_ctx(&mut ctx).await,
             LoopOutcome::Continue => {}
         }
     }
 
+    // H6: reconcile session tool_calls against durable rows
+    // before the model loop; never send unmatched tool calls.
+    let reconciled = reconcile_session_tool_results(&mut ctx);
+    if reconciled > 0 {
+        let _ = store.append_event(
+            Some(&task.id),
+            Some(&run.id),
+            "tool.results_reconciled",
+            "kernel",
+            json!({"synthesized": reconciled}),
+        );
+        checkpoint_ctx(&mut ctx)?;
+    }
+
     run_agent_loop(&mut ctx, &registry).await
+}
+
+fn cancel_requested_run(inner: &KernelInner, run_id: &str) -> bool {
+    inner
+        .store
+        .get_run(run_id)
+        .ok()
+        .flatten()
+        .map(|r| r.cancel_requested)
+        .unwrap_or(false)
+}
+
+fn latest_checkpoint_sha(inner: &KernelInner, run_id: &str) -> Option<String> {
+    let events = inner.store.events_after(0, Some(run_id), 5000).ok()?;
+    events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "run.checkpointed")
+        .and_then(|e| {
+            e.payload
+                .get("session_sha256")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+}
+
+fn load_delivered_message_seqs(inner: &KernelInner, task_id: &str) -> HashSet<i64> {
+    let mut delivered = HashSet::new();
+    let mut after = 0i64;
+    loop {
+        let events = match inner.store.events_after(after, None, 1000) {
+            Ok(events) if !events.is_empty() => events,
+            _ => break,
+        };
+        for event in &events {
+            after = event.seq;
+            if event.task_id.as_deref() == Some(task_id) && event.kind == "message.delivered" {
+                if let Some(seq) = event.payload.get("source_seq").and_then(|v| v.as_i64()) {
+                    delivered.insert(seq);
+                }
+            }
+        }
+        if events.len() < 1000 {
+            break;
+        }
+    }
+    delivered
+}
+
+/// H6 reconciliation, pure over messages + durable row lookup so
+/// the crash-after-tool-success shape is unit-testable. Returns
+/// (messages, synthesized count). Synthesized results are
+/// inserted immediately after their assistant message.
+fn reconcile_messages(
+    messages: Vec<CanonicalMessage>,
+    lookup: &dyn Fn(&str) -> Option<(String, Option<String>)>,
+) -> (Vec<CanonicalMessage>, usize) {
+    let existing: HashSet<String> = messages
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .filter_map(|m| m.tool_call_id.clone())
+        .collect();
+    let mut out: Vec<CanonicalMessage> = Vec::with_capacity(messages.len());
+    let mut seen_tool_results: HashSet<String> = HashSet::new();
+    let mut synthesized = 0usize;
+    for message in messages {
+        if message.role == Role::Tool {
+            if let Some(id) = &message.tool_call_id {
+                if !seen_tool_results.insert(id.clone()) {
+                    continue; // duplicate tool result: keep first
+                }
+            }
+            out.push(message);
+            continue;
+        }
+        let calls = message.tool_calls.clone();
+        out.push(message);
+        for call in calls {
+            if existing.contains(&call.id) {
+                continue;
+            }
+            let content = match lookup(&call.id) {
+                Some((status, output))
+                    if matches!(status.as_str(), "succeeded" | "failed" | "denied") =>
+                {
+                    output.unwrap_or_else(|| {
+                        format!(
+                            "[tool '{}' {} before the interruption; stored result was empty]",
+                            call.name, status
+                        )
+                    })
+                }
+                Some((status, _)) => format!(
+                    "[interrupted_unknown: tool '{}' was {} when the run was interrupted; its outcome is unknown and it was NOT replayed. Verify its effects in the workspace before repeating it.]",
+                    call.name, status
+                ),
+                None => format!(
+                    "[interrupted_unknown: tool '{}' has no durable record; it may not have executed and was NOT replayed. Verify its effects in the workspace before repeating it.]",
+                    call.name
+                ),
+            };
+            synthesized += 1;
+            seen_tool_results.insert(call.id.clone());
+            out.push(tool_message(&call.id, &content));
+        }
+    }
+    (out, synthesized)
+}
+
+fn reconcile_session_tool_results(ctx: &mut RunContext) -> usize {
+    // Durable rows for this run and every prior run of the task.
+    let mut rows: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut run_ids = vec![ctx.run.id.clone()];
+    if let Ok(runs) = ctx.inner.store.runs_for_task(&ctx.task.id) {
+        for run in runs {
+            if run.id != ctx.run.id {
+                run_ids.push(run.id);
+            }
+        }
+    }
+    for run_id in run_ids {
+        for row in ctx
+            .inner
+            .store
+            .tool_calls_for_run(&run_id)
+            .unwrap_or_default()
+        {
+            if row.status == "awaiting_approval" && run_id == ctx.run.id {
+                // Handled by handle_pending_tool_call before this.
+                continue;
+            }
+            let output = row.result_json.as_deref().and_then(|text| {
+                let value: Value = serde_json::from_str(text).ok()?;
+                value
+                    .get("output")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            });
+            if let Some(provider_id) = &row.provider_tool_call_id {
+                rows.entry(provider_id.clone())
+                    .or_insert_with(|| (row.status.clone(), output.clone()));
+            }
+            rows.entry(row.id.clone())
+                .or_insert_with(|| (row.status.clone(), output));
+        }
+    }
+    let messages = std::mem::take(&mut ctx.session.messages);
+    let (messages, synthesized) = reconcile_messages(messages, &|id| rows.get(id).cloned());
+    ctx.session.messages = messages;
+    synthesized
 }
 
 fn new_session(task: &TaskRow, run: &RunRow, workspace: &Path) -> CanonicalSession {
@@ -508,14 +1074,51 @@ pub fn user_message(content: &str) -> CanonicalMessage {
     }
 }
 
+/// Checkpoint + persist cumulative usage (H14: mid-run usage is
+/// visible and survives crash). Save failures are returned, not
+/// swallowed (M16).
 fn checkpoint_session(
     inner: &Arc<KernelInner>,
     task: &TaskRow,
     run: &RunRow,
     session: &CanonicalSession,
-) {
-    if let Ok(json_text) = serde_json::to_string(session) {
-        let _ = inner.store.save_checkpoint(&run.id, &task.id, &json_text);
+    usage: Option<&Usage>,
+) -> Result<()> {
+    let json_text = serde_json::to_string(session)?;
+    inner.store.save_checkpoint(&run.id, &task.id, &json_text)?;
+    if let Some(usage) = usage {
+        inner.store.update_run_fields(
+            &run.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&usage.to_json().to_string()),
+        )?;
+    }
+    Ok(())
+}
+
+fn checkpoint_ctx(ctx: &mut RunContext) -> Result<()> {
+    ctx.usage.wall_secs = ctx.wall.used().as_secs();
+    let usage = ctx.usage.clone();
+    match checkpoint_session(&ctx.inner, &ctx.task, &ctx.run, &ctx.session, Some(&usage)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            ctx.checkpoint_error = Some(format!("{e:#}"));
+            Err(e)
+        }
+    }
+}
+
+/// Best-effort checkpoint for sync paths; failure is recorded on
+/// the context and surfaced by the loop as needs_attention.
+fn checkpoint_ctx_best_effort(ctx: &mut RunContext) {
+    if let Err(e) = checkpoint_ctx(ctx) {
+        tracing::warn!("run {} checkpoint failed: {e:#}", ctx.run.id);
     }
 }
 
@@ -539,7 +1142,6 @@ enum ApprovalOutcome {
 enum LoopOutcome {
     Continue,
     Cancelled,
-    Attention(String, String),
 }
 
 /// Persist approval, park without holding locks, wait for decision.
@@ -554,17 +1156,26 @@ async fn request_approval_and_park(
     detail: Value,
     scope: &GrantScope,
     cancel: &CancelToken,
+    wall: Option<&mut WallClock>,
+    force_fresh: bool,
 ) -> Result<ApprovalOutcome> {
     let store = &inner.store;
-    // Reuse an existing pending approval for this tool call (restart).
-    let existing = tool_call_id.and_then(|tc| {
-        store
-            .get_tool_call(tc)
-            .ok()
-            .flatten()
-            .and_then(|row| row.approval_id)
-            .and_then(|aid| store.get_approval(&aid).ok().flatten())
-    });
+    // Reuse an existing approval for this tool call (restart:
+    // pending stays answerable, approved-before-crash executes
+    // once). A recheck re-park forces a fresh approval so the
+    // changed target is actually decided by a human (H4).
+    let existing = if force_fresh {
+        None
+    } else {
+        tool_call_id.and_then(|tc| {
+            store
+                .get_tool_call(tc)
+                .ok()
+                .flatten()
+                .and_then(|row| row.approval_id)
+                .and_then(|aid| store.get_approval(&aid).ok().flatten())
+        })
+    };
     let approval = match existing {
         Some(a) => a,
         None => {
@@ -600,17 +1211,68 @@ async fn request_approval_and_park(
         "approval required",
         json!({"approval_id": approval.id}),
     );
-    park_for_approval(inner, &approval.id, cancel).await
+    // Approval park time does not count against the wall budget.
+    let mut wall = wall;
+    if let Some(wall) = wall.as_deref_mut() {
+        wall.pause();
+    }
+    let outcome = park_for_approval(inner, &run.id, &approval.id, cancel).await;
+    if let Some(wall) = wall.as_deref_mut() {
+        wall.resume();
+    }
+    outcome
+}
+
+/// M14: approval-burst re-entry. A waiting_approval run does not
+/// hold a writing slot; before transitioning back to running it
+/// must re-acquire one, or a burst of approvals exceeds the
+/// per-repo / exclusive-workspace writing caps. Parks (status
+/// stays waiting_approval) until a slot frees or cancel lands.
+async fn wait_for_writing_slot(ctx: &RunContext) {
+    let max = ctx.inner.config.max_concurrent_writing_runs_per_repo.max(1);
+    let mut announced = false;
+    loop {
+        if ctx.cancel.is_cancelled() || cancel_requested(ctx) {
+            return;
+        }
+        match ctx.inner.store.writing_slot_available(&ctx.run.id, max) {
+            Ok(true) => return,
+            Ok(false) => {
+                if !announced {
+                    announced = true;
+                    let _ = ctx.inner.store.append_event(
+                        Some(&ctx.task.id),
+                        Some(&ctx.run.id),
+                        "run.writing_slot_wait",
+                        "kernel",
+                        json!({"max_concurrent_writing_runs_per_repo": max}),
+                    );
+                }
+            }
+            Err(_) => return,
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 async fn park_for_approval(
     inner: &Arc<KernelInner>,
+    run_id: &str,
     approval_id: &str,
     cancel: &CancelToken,
 ) -> Result<ApprovalOutcome> {
     loop {
         if cancel.is_cancelled() {
             return Ok(ApprovalOutcome::Cancelled);
+        }
+        // H9: poll the durable cancel flag, not only the
+        // in-memory token — a cancel that landed before this
+        // executor inserted its token (or on another boot) must
+        // still end the park.
+        if let Ok(Some(run)) = inner.store.get_run(run_id) {
+            if run.cancel_requested || crate::model::run_is_terminal(&run.status) {
+                return Ok(ApprovalOutcome::Cancelled);
+            }
         }
         let approval = inner
             .store
@@ -671,7 +1333,12 @@ async fn handle_pending_tool_call(
             .approval_id
             .as_deref()
             .and_then(|aid| ctx.inner.store.get_approval(aid).ok().flatten())
-            .and_then(|a| serde_json::from_str(&a.requested_scope_json).ok())
+            .and_then(|a| {
+                a.decided_scope_json
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str(text).ok())
+                    .or_else(|| serde_json::from_str(&a.requested_scope_json).ok())
+            })
             .unwrap_or_default();
         let outcome = request_approval_and_park(
             &ctx.inner,
@@ -682,9 +1349,12 @@ async fn handle_pending_tool_call(
             &format!("{} (resumed approval)", tc.tool_name),
             json!({"tool_name": tc.tool_name, "arguments": args}),
             &scope,
-            &ctx.cancel,
+            &ctx.cancel.clone(),
+            Some(&mut ctx.wall),
+            false,
         )
         .await?;
+        wait_for_writing_slot(ctx).await;
         let _ = ctx.inner.store.transition_run(
             &ctx.run.id,
             "running",
@@ -694,7 +1364,18 @@ async fn handle_pending_tool_call(
         );
         match outcome {
             ApprovalOutcome::Approved => {
-                execute_tool_call(ctx, registry, &tc, &args).await?;
+                match execute_with_recheck(
+                    ctx,
+                    registry,
+                    &tc,
+                    &args,
+                    Authorization::Approved(scope),
+                )
+                .await?
+                {
+                    LoopOutcome::Continue => {}
+                    other => return Ok(Some(other)),
+                }
             }
             ApprovalOutcome::Denied(reason) => {
                 deny_tool_call(ctx, &tc, &reason);
@@ -724,7 +1405,7 @@ fn deny_tool_call(ctx: &mut RunContext, tc: &ToolCallRow, reason: &str) {
         tc.provider_tool_call_id.as_deref().unwrap_or(&tc.id),
         &result.output,
     ));
-    checkpoint_session(&ctx.inner, &ctx.task, &ctx.run, &ctx.session);
+    checkpoint_ctx_best_effort(ctx);
 }
 
 fn tool_message(tool_call_id: &str, content: &str) -> CanonicalMessage {
@@ -741,11 +1422,22 @@ fn tool_message(tool_call_id: &str, content: &str) -> CanonicalMessage {
 }
 
 fn budget_for(task: &TaskRow) -> Budget {
-    serde_json::from_str(&task.budget_json).unwrap_or_default()
+    // Validated strictly at loop start (validate_task_config);
+    // corrupt stored json never silently becomes defaults there.
+    parse_budget_json(&task.budget_json).unwrap_or_default()
+}
+
+/// M9: corrupt stored budget/verification/routing json fails
+/// preparation loudly instead of silently downgrading.
+fn validate_task_config(task: &TaskRow) -> std::result::Result<(), String> {
+    parse_budget_json(&task.budget_json)?;
+    parse_verification_json(&task.verification_json)?;
+    parse_routing_json(&task.routing_json)?;
+    Ok(())
 }
 
 fn routing_constraints(task: &TaskRow, budget: &Budget, usage: &Usage) -> RoutingConstraints {
-    let routing: Value = serde_json::from_str(&task.routing_json).unwrap_or(json!({}));
+    let routing: Value = parse_routing_json(&task.routing_json).unwrap_or_else(|_| json!({}));
     let mut constraints = RoutingConstraints {
         requires_tools: true,
         priority: InferencePriority::Dev,
@@ -776,6 +1468,36 @@ fn routing_constraints(task: &TaskRow, budget: &Budget, usage: &Usage) -> Routin
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
     constraints.local_first = routing.get("local_first").and_then(|v| v.as_bool());
+    let string_list = |key: &str| -> Vec<String> {
+        routing
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    constraints.allowed_entries = string_list("allowed_entries");
+    constraints.denied_entries = string_list("denied_entries");
+    constraints.requires_vision = routing
+        .get("requires_vision")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    constraints.minimum_context_tokens = routing
+        .get("minimum_context_tokens")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    constraints.max_attempts = routing
+        .get("max_attempts")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    constraints.requested_model = routing
+        .get("requested_model")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     let routing_cap = routing
         .get("max_estimated_cost_usd")
         .and_then(|v| v.as_f64());
@@ -805,6 +1527,7 @@ fn tool_definitions(registry: &tools::registry::ToolRegistry) -> Vec<ToolDefinit
                     "timeout_secs": {"type": "integer"},
                     "background": {"type": "boolean"},
                     "required_for_completion": {"type": "boolean"},
+                    "keep_alive_after_run": {"type": "boolean"},
                     "stdin": {"type": "string"}
                 },
                 "required": ["argv"]
@@ -829,31 +1552,84 @@ fn tool_definitions(registry: &tools::registry::ToolRegistry) -> Vec<ToolDefinit
             }),
         });
     }
+    if !defs.iter().any(|d| d.name == "propose_verification") {
+        defs.push(ToolDefinition {
+            name: "propose_verification".to_string(),
+            description: "Record a proposed verification command as an event/artifact. It is NOT executed and never replaces task-required verification.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "argv": {"type": "array", "items": {"type": "string"}},
+                    "shell": {"type": "string"},
+                    "rationale": {"type": "string"}
+                },
+                "required": ["name"]
+            }),
+        });
+    }
     defs.sort_by(|a, b| a.name.cmp(&b.name));
     defs
+}
+
+/// Verification verdict (M10): optional failures/infra errors are
+/// mentioned, never needs_attention for the whole run, and
+/// succeeded_verified requires required verification to pass
+/// (or, with no required specs, an optional pass and no optional
+/// failure).
+fn verification_verdict(
+    any_required: bool,
+    required_failures: usize,
+    required_infra: bool,
+    optional_failures: usize,
+    optional_infra: usize,
+    optional_passes: usize,
+) -> &'static str {
+    if required_infra {
+        return "needs_attention";
+    }
+    if required_failures > 0 {
+        return "failed_verification";
+    }
+    if any_required {
+        return "succeeded_verified";
+    }
+    if optional_passes > 0 && optional_failures == 0 && optional_infra == 0 {
+        return "succeeded_verified";
+    }
+    "succeeded_unverified"
 }
 
 async fn run_agent_loop(
     ctx: &mut RunContext,
     registry: &tools::registry::ToolRegistry,
 ) -> Result<()> {
+    if let Err(error) = validate_task_config(&ctx.task) {
+        return finish_attention_ctx(ctx, "corrupt_task_config", &error).await;
+    }
     let budget = budget_for(&ctx.task);
     let verification_specs: Vec<VerificationSpec> =
-        serde_json::from_str(&ctx.task.verification_json).unwrap_or_default();
+        parse_verification_json(&ctx.task.verification_json).unwrap_or_default();
     let mut repair_loops_used = 0usize;
-    let mut final_summary = String::new();
+    let mut final_summary: String;
 
     'outer: loop {
         // ---- model/tool loop until agent claims completion ----
         loop {
             if ctx.cancel.is_cancelled() || cancel_requested(ctx) {
-                return finish_cancelled_ctx(ctx);
+                return finish_cancelled_ctx(ctx).await;
+            }
+            if let Some(error) = ctx.checkpoint_error.take() {
+                return finish_attention_ctx(ctx, "checkpoint_failed", &error).await;
             }
             drain_queued_messages(ctx);
             if let Some(reason) = budget_exhausted(ctx, &budget) {
-                return finish_attention_ctx(ctx, "budget_exhausted", &reason);
+                return finish_attention_ctx(ctx, "budget_exhausted", &reason).await;
             }
             ctx.usage.model_steps += 1;
+            // Persist usage before the spend so a crash mid-step
+            // still shows (and seeds) it.
+            persist_usage(ctx);
             let mut inference = InferenceRequest::new(
                 ctx.task.source_kind.clone(),
                 ctx.session.system_prompt.clone(),
@@ -865,6 +1641,8 @@ async fn run_agent_loop(
             inference.tools = tool_definitions(registry);
             inference.cancel = ctx.cancel.clone();
             inference.constraints = routing_constraints(&ctx.task, &budget, &ctx.usage);
+            // H14: inference deadline from remaining wall budget.
+            inference.deadline = Some(Instant::now() + ctx.wall.remaining(&budget));
             let request_id = inference.request_id.clone();
             let _ = ctx.inner.store.append_event(
                 Some(&ctx.task.id),
@@ -886,10 +1664,21 @@ async fn run_agent_loop(
                         "router",
                         json!({"request_id": request_id, "message": truncate(&e.message, 1000), "cancelled": e.cancelled}),
                     );
-                    if e.cancelled || ctx.cancel.is_cancelled() {
-                        return finish_cancelled_ctx(ctx);
+                    if e.cancelled || ctx.cancel.is_cancelled() || cancel_requested(ctx) {
+                        return finish_cancelled_ctx(ctx).await;
                     }
-                    return finish_failed_ctx(ctx, "routing", &truncate(&e.message, 2000));
+                    if ctx.wall.remaining(&budget).is_zero() {
+                        return finish_attention_ctx(
+                            ctx,
+                            "budget_exhausted",
+                            &format!(
+                                "wall budget {}s exhausted during inference",
+                                budget.max_wall_secs
+                            ),
+                        )
+                        .await;
+                    }
+                    return finish_failed_ctx(ctx, "routing", &truncate(&e.message, 2000)).await;
                 }
             };
             for attempt in &routed.attempts {
@@ -902,6 +1691,7 @@ async fn run_agent_loop(
             }
             ctx.usage.input_tokens += routed.prompt_tokens;
             ctx.usage.output_tokens += routed.completion_tokens;
+            persist_usage(ctx);
             if let Some(compaction) = &routed.compaction {
                 let _ = ctx.inner.store.append_event(
                     Some(&ctx.task.id),
@@ -915,6 +1705,33 @@ async fn run_agent_loop(
                         "estimated_tokens_after": compaction.estimated_tokens_after,
                     }),
                 );
+                // M16: apply a derived form to the session so the
+                // next step does not re-compact the full history.
+                // The router does not return its derived messages
+                // yet (integration need), so derive locally to
+                // the same token target.
+                let (derived, local_record) = router::compactor::compact_messages_to_target(
+                    &ctx.session.system_prompt,
+                    &ctx.session.messages,
+                    compaction.estimated_tokens_before.max(1),
+                    Some(compaction.estimated_tokens_after.max(1)),
+                    &router::config::RoutingConfig::default(),
+                    None,
+                )
+                .await;
+                if local_record.is_some() && derived.len() < ctx.session.messages.len() {
+                    ctx.session.messages = derived;
+                    let _ = ctx.inner.store.append_event(
+                        Some(&ctx.task.id),
+                        Some(&ctx.run.id),
+                        "context.compaction_applied",
+                        "kernel",
+                        json!({
+                            "derived_message_count": ctx.session.messages.len(),
+                            "estimated_tokens_after": compaction.estimated_tokens_after,
+                        }),
+                    );
+                }
             }
             let _ = ctx.inner.store.append_event(
                 Some(&ctx.task.id),
@@ -953,7 +1770,7 @@ async fn run_agent_loop(
                     "tool_calls": completion.tool_calls.iter().map(|tc| json!({"id": tc.id, "name": tc.name})).collect::<Vec<_>>(),
                 }),
             );
-            checkpoint_session(&ctx.inner, &ctx.task, &ctx.run, &ctx.session);
+            checkpoint_ctx(ctx)?;
 
             if completion.tool_calls.is_empty() {
                 final_summary = completion.content.clone();
@@ -961,24 +1778,44 @@ async fn run_agent_loop(
             }
             for tc in &completion.tool_calls {
                 if ctx.cancel.is_cancelled() || cancel_requested(ctx) {
-                    return finish_cancelled_ctx(ctx);
+                    return finish_cancelled_ctx(ctx).await;
                 }
                 if ctx.usage.tool_calls >= budget.max_tool_calls {
                     return finish_attention_ctx(
                         ctx,
                         "budget_exhausted",
                         &format!("tool call budget {} exhausted", budget.max_tool_calls),
-                    );
+                    )
+                    .await;
                 }
                 ctx.usage.tool_calls += 1;
+                persist_usage(ctx);
                 match handle_tool_call(ctx, registry, tc).await? {
                     LoopOutcome::Continue => {}
-                    LoopOutcome::Cancelled => return finish_cancelled_ctx(ctx),
-                    LoopOutcome::Attention(kind, detail) => {
-                        return finish_attention_ctx(ctx, &kind, &detail)
-                    }
+                    LoopOutcome::Cancelled => return finish_cancelled_ctx(ctx).await,
                 }
             }
+        }
+
+        // M6 final drain: messages queued during the final
+        // inference get a next step instead of being lost.
+        if drain_queued_messages(ctx) > 0 {
+            if budget_exhausted(ctx, &budget).is_none() {
+                checkpoint_ctx(ctx)?;
+                continue 'outer;
+            }
+            final_summary.push_str(
+                "\n\n(note: queued human messages arrived during the final step but the budget is exhausted; they remain in the event log)",
+            );
+        }
+
+        // H7: required background processes gate completion.
+        match settle_required_processes(ctx, &budget).await {
+            RequiredOutcome::Ok => {}
+            RequiredOutcome::Attention(kind, detail) => {
+                return finish_attention_ctx(ctx, &kind, &detail).await;
+            }
+            RequiredOutcome::Cancelled => return finish_cancelled_ctx(ctx).await,
         }
 
         // ---- verification ----
@@ -988,7 +1825,7 @@ async fn run_agent_loop(
             } else {
                 format!("{}\n\n(verification was not declared)", final_summary)
             };
-            return finish_terminal(ctx, "succeeded_unverified", &summary);
+            return finish_terminal(ctx, "succeeded_unverified", &summary).await;
         }
         let _ = ctx.inner.store.transition_run(
             &ctx.run.id,
@@ -998,54 +1835,239 @@ async fn run_agent_loop(
             json!({}),
         );
         let mut required_failures: Vec<String> = Vec::new();
-        let mut infra_failure: Option<String> = None;
+        let mut required_infra: Option<String> = None;
+        let mut optional_notes: Vec<String> = Vec::new();
+        let mut optional_failures = 0usize;
+        let mut optional_infra = 0usize;
+        let mut optional_passes = 0usize;
         for spec in &verification_specs {
-            match run_verification(ctx, spec).await {
+            match run_verification(ctx, spec, &budget).await {
                 Ok((passed, summary)) => {
-                    if !passed && spec.required {
+                    if passed {
+                        if !spec.required {
+                            optional_passes += 1;
+                        }
+                    } else if spec.required {
                         required_failures.push(format!("{}: {}", spec.name, summary));
+                    } else {
+                        optional_failures += 1;
+                        optional_notes
+                            .push(format!("optional verification '{}' failed", spec.name));
                     }
                 }
                 Err(e) => {
-                    infra_failure = Some(format!("{}: {:#}", spec.name, e));
+                    if spec.required {
+                        required_infra = Some(format!("{}: {:#}", spec.name, e));
+                    } else {
+                        optional_infra += 1;
+                        optional_notes.push(format!(
+                            "optional verification '{}' could not run: {:#}",
+                            spec.name, e
+                        ));
+                    }
                 }
             }
             if ctx.cancel.is_cancelled() || cancel_requested(ctx) {
-                return finish_cancelled_ctx(ctx);
+                return finish_cancelled_ctx(ctx).await;
             }
         }
-        if let Some(detail) = infra_failure {
-            return finish_attention_ctx(ctx, "verification_infrastructure", &detail);
-        }
-        if required_failures.is_empty() {
-            return finish_terminal(ctx, "succeeded_verified", &final_summary);
-        }
-        if repair_loops_used < ctx.inner.config.verification_repair_loops {
-            repair_loops_used += 1;
+        // Messages queued during verification also get a step.
+        if drain_queued_messages(ctx) > 0 && budget_exhausted(ctx, &budget).is_none() {
             let _ = ctx.inner.store.transition_run(
                 &ctx.run.id,
                 "running",
                 "kernel",
-                "verification repair loop",
+                "queued message during verification",
                 json!({}),
             );
-            ctx.session.messages.push(user_message(&format!(
-                "Required verification failed. Fix the problem and finish again.\n{}",
-                required_failures.join("\n")
-            )));
-            checkpoint_session(&ctx.inner, &ctx.task, &ctx.run, &ctx.session);
+            checkpoint_ctx(ctx)?;
             continue 'outer;
         }
-        return finish_terminal(
-            ctx,
-            "failed_verification",
-            &format!(
-                "{}\n\nRequired verification failed: {}",
-                final_summary,
-                required_failures.join("; ")
-            ),
+        let verdict = verification_verdict(
+            verification_specs.iter().any(|s| s.required),
+            required_failures.len(),
+            required_infra.is_some(),
+            optional_failures,
+            optional_infra,
+            optional_passes,
         );
+        let optional_suffix = if optional_notes.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n({})", optional_notes.join("; "))
+        };
+        match verdict {
+            "needs_attention" => {
+                return finish_attention_ctx(
+                    ctx,
+                    "verification_infrastructure",
+                    &required_infra.unwrap_or_default(),
+                )
+                .await;
+            }
+            "failed_verification" => {
+                if repair_loops_used < ctx.inner.config.verification_repair_loops {
+                    repair_loops_used += 1;
+                    let _ = ctx.inner.store.transition_run(
+                        &ctx.run.id,
+                        "running",
+                        "kernel",
+                        "verification repair loop",
+                        json!({}),
+                    );
+                    ctx.session.messages.push(user_message(&format!(
+                        "Required verification failed. Fix the problem and finish again.\n{}",
+                        required_failures.join("\n")
+                    )));
+                    checkpoint_ctx(ctx)?;
+                    continue 'outer;
+                }
+                return finish_terminal(
+                    ctx,
+                    "failed_verification",
+                    &format!(
+                        "{}\n\nRequired verification failed: {}{}",
+                        final_summary,
+                        required_failures.join("; "),
+                        optional_suffix
+                    ),
+                )
+                .await;
+            }
+            status => {
+                return finish_terminal(
+                    ctx,
+                    status,
+                    &format!("{}{}", final_summary, optional_suffix),
+                )
+                .await;
+            }
+        }
     }
+}
+
+enum RequiredOutcome {
+    Ok,
+    Attention(String, String),
+    Cancelled,
+}
+
+/// H7: required processes still running at claimed completion
+/// are waited on, bounded by remaining wall (cap 120s); still
+/// running, failed, killed, or unknown required processes block
+/// success with needs_attention.
+async fn settle_required_processes(ctx: &mut RunContext, budget: &Budget) -> RequiredOutcome {
+    let required: Vec<ProcessRow> = ctx
+        .inner
+        .store
+        .processes_for_run(&ctx.run.id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.required_for_completion)
+        .collect();
+    for process in required {
+        match process.status.as_str() {
+            "exited" => {
+                if process.exit_code != Some(0) {
+                    return RequiredOutcome::Attention(
+                        "required_process_failed".to_string(),
+                        format!(
+                            "required process {} exited with code {:?}",
+                            process.id, process.exit_code
+                        ),
+                    );
+                }
+            }
+            "killed" | "failed" | "interrupted_unknown" => {
+                return RequiredOutcome::Attention(
+                    "required_process_failed".to_string(),
+                    format!(
+                        "required process {} ended as {}",
+                        process.id, process.status
+                    ),
+                );
+            }
+            "starting" | "running" => {
+                if !ctx.inner.processes.is_live(&process.id) {
+                    return RequiredOutcome::Attention(
+                        "required_process_unknown".to_string(),
+                        format!(
+                            "required process {} is {} but not managed by this boot",
+                            process.id, process.status
+                        ),
+                    );
+                }
+                let wait = ctx.wall.remaining(budget).min(Duration::from_secs(120));
+                if wait.is_zero() {
+                    return RequiredOutcome::Attention(
+                        "required_process_running".to_string(),
+                        format!(
+                            "required process {} still running and wall budget exhausted",
+                            process.id
+                        ),
+                    );
+                }
+                // Poll, do not wait(): wait kills on timeout, and
+                // a required process must survive into
+                // needs_attention for inspection/resume.
+                let deadline = Instant::now() + wait;
+                loop {
+                    if ctx.cancel.is_cancelled() || cancel_requested(ctx) {
+                        return RequiredOutcome::Cancelled;
+                    }
+                    let row = ctx.inner.store.get_process(&process.id).ok().flatten();
+                    let status = row.as_ref().map(|r| r.status.clone());
+                    let exit_code = row.as_ref().and_then(|r| r.exit_code);
+                    match status.as_deref() {
+                        Some("exited") => {
+                            if exit_code != Some(0) {
+                                return RequiredOutcome::Attention(
+                                    "required_process_failed".to_string(),
+                                    format!("required process {} exited nonzero", process.id),
+                                );
+                            }
+                            break;
+                        }
+                        Some(status @ ("killed" | "failed" | "interrupted_unknown")) => {
+                            let status = status.to_string();
+                            return RequiredOutcome::Attention(
+                                "required_process_failed".to_string(),
+                                format!("required process {} ended as {}", process.id, status),
+                            );
+                        }
+                        _ => {}
+                    }
+                    if Instant::now() >= deadline {
+                        return RequiredOutcome::Attention(
+                            "required_process_running".to_string(),
+                            format!(
+                                "required process {} still running after bounded wait",
+                                process.id
+                            ),
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+            _ => {}
+        }
+    }
+    RequiredOutcome::Ok
+}
+
+fn persist_usage(ctx: &mut RunContext) {
+    ctx.usage.wall_secs = ctx.wall.used().as_secs();
+    let _ = ctx.inner.store.update_run_fields(
+        &ctx.run.id,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&ctx.usage.to_json().to_string()),
+    );
 }
 
 fn record_attempt(ctx: &RunContext, request_id: &str, attempt: &router::service::InferenceAttempt) {
@@ -1080,23 +2102,56 @@ fn cancel_requested(ctx: &RunContext) -> bool {
         .unwrap_or(false)
 }
 
-fn drain_queued_messages(ctx: &mut RunContext) {
-    if let Ok(events) = ctx
-        .inner
-        .store
-        .events_after(ctx.last_message_seq, Some(&ctx.run.id), 200)
-    {
+/// Drain queued human messages for the task (M6): posted while
+/// queued/preparing/parked, posted to a prior run, or during the
+/// final inference — all delivered exactly once, tracked by
+/// durable `message.delivered` events carrying the source seq.
+fn drain_queued_messages(ctx: &mut RunContext) -> usize {
+    let mut delivered_now = 0usize;
+    loop {
+        let events = match ctx
+            .inner
+            .store
+            .events_after(ctx.last_message_seq, None, 500)
+        {
+            Ok(events) if !events.is_empty() => events,
+            _ => break,
+        };
+        let batch_len = events.len();
         for event in events {
             ctx.last_message_seq = event.seq;
+            if event.task_id.as_deref() != Some(ctx.task.id.as_str()) {
+                continue;
+            }
+            if event.kind == "message.delivered" {
+                if let Some(seq) = event.payload.get("source_seq").and_then(|v| v.as_i64()) {
+                    ctx.delivered_message_seqs.insert(seq);
+                }
+                continue;
+            }
             if event.kind == "message.user"
                 && event.payload.get("queued").and_then(|v| v.as_bool()) == Some(true)
+                && !ctx.delivered_message_seqs.contains(&event.seq)
             {
                 if let Some(content) = event.payload.get("content").and_then(|v| v.as_str()) {
                     ctx.session.messages.push(user_message(content));
+                    ctx.delivered_message_seqs.insert(event.seq);
+                    delivered_now += 1;
+                    let _ = ctx.inner.store.append_event(
+                        Some(&ctx.task.id),
+                        Some(&ctx.run.id),
+                        "message.delivered",
+                        "kernel",
+                        json!({"source_seq": event.seq}),
+                    );
                 }
             }
         }
+        if batch_len < 500 {
+            break;
+        }
     }
+    delivered_now
 }
 
 fn budget_exhausted(ctx: &RunContext, budget: &Budget) -> Option<String> {
@@ -1106,7 +2161,7 @@ fn budget_exhausted(ctx: &RunContext, budget: &Budget) -> Option<String> {
             budget.max_model_steps
         ));
     }
-    if ctx.started.elapsed().as_secs() >= budget.max_wall_secs {
+    if ctx.wall.used().as_secs() >= budget.max_wall_secs {
         return Some(format!("wall budget {}s exhausted", budget.max_wall_secs));
     }
     if let Some(cap) = budget.max_estimated_cost_usd {
@@ -1130,26 +2185,181 @@ fn budget_exhausted(ctx: &RunContext, budget: &Budget) -> Option<String> {
     None
 }
 
+/// How a tool call was authorized, carried to execute-time
+/// recheck (H4): an approved/grant-covered call may only execute
+/// the target that was approved; a changed target re-parks.
+#[derive(Clone)]
+enum Authorization {
+    Allow,
+    Approved(GrantScope),
+    GrantCovered(GrantScope),
+}
+
+impl Authorization {
+    fn scope(&self) -> Option<&GrantScope> {
+        match self {
+            Authorization::Allow => None,
+            Authorization::Approved(scope) | Authorization::GrantCovered(scope) => Some(scope),
+        }
+    }
+}
+
+/// Does an approved scope cover a freshly classified scope?
+/// Executor-side fail-closed subset check (H2/H4): tool and risk
+/// must match exactly, capability must match exactly, and a
+/// path in the new scope must be pinned by the approved path.
+fn scope_covers(approved: &GrantScope, requested: &GrantScope) -> bool {
+    if approved.tool_name != requested.tool_name {
+        return false;
+    }
+    if approved.risk_class != requested.risk_class {
+        return false;
+    }
+    if approved.capability != requested.capability {
+        return false;
+    }
+    if requested.command_hash.is_some() && approved.command_hash != requested.command_hash {
+        return false;
+    }
+    match (&approved.path, &requested.path) {
+        (_, None) => true,
+        (Some(approved_path), Some(requested_path)) => {
+            let approved_path = Path::new(approved_path);
+            let requested_path = Path::new(requested_path);
+            requested_path == approved_path || requested_path.starts_with(approved_path)
+        }
+        (None, Some(_)) => false,
+    }
+}
+
+/// Executor-side classification layered over policy::classify:
+/// secret-like writes, MCP config writes, keep-alive, own-process
+/// kill, and propose_verification recording.
+fn classify_tool(
+    ctx: &RunContext,
+    registry: &tools::registry::ToolRegistry,
+    tool_name: &str,
+    args: &Value,
+) -> PolicyDecision {
+    if tool_name == "propose_verification" {
+        // Recording only; never executes (M10).
+        return PolicyDecision::Allow;
+    }
+    if tool_name == "process_control" && args.get("action").and_then(|v| v.as_str()) == Some("kill")
+    {
+        // Killing the run's own background process is allowed
+        // without human approval; another run's stays gated.
+        let own = args
+            .get("process_id")
+            .and_then(|v| v.as_str())
+            .and_then(|id| ctx.inner.store.get_process(id).ok().flatten())
+            .map(|row| row.run_id == ctx.run.id)
+            .unwrap_or(false);
+        if own {
+            return PolicyDecision::Allow;
+        }
+    }
+    if matches!(tool_name, "write_file" | "patch_file") {
+        if let Some(raw) = args.get("path").and_then(|v| v.as_str()) {
+            let resolved = policy::resolve_tool_path(&ctx.workspace, raw);
+            let rel = resolved
+                .strip_prefix(&ctx.workspace)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| raw.to_string());
+            let normalized = rel.replace('\\', "/");
+            if normalized == ".agents/mcp_config.json" || normalized == ".gemini/mcp_config.json" {
+                return PolicyDecision::NeedsApproval {
+                    summary: format!("write MCP config {}", raw),
+                    risk_class: "mcp_config_write".to_string(),
+                    scope: GrantScope {
+                        tool_name: Some(tool_name.to_string()),
+                        risk_class: Some("mcp_config_write".to_string()),
+                        path: Some(resolved.display().to_string()),
+                        capability: Some("mcp_config_write".to_string()),
+                        ..Default::default()
+                    },
+                };
+            }
+            if crate::redact::is_secret_like_path(raw)
+                || crate::redact::is_secret_like_path(&resolved.to_string_lossy())
+            {
+                if ctx.mode == WorkspaceMode::ReadOnlyShared {
+                    return PolicyDecision::Deny(
+                        "write tools are denied in read_only_shared mode".to_string(),
+                    );
+                }
+                return PolicyDecision::NeedsApproval {
+                    summary: format!("{} secret-like path {}", tool_name, raw),
+                    risk_class: "secret_write".to_string(),
+                    scope: GrantScope {
+                        tool_name: Some(tool_name.to_string()),
+                        risk_class: Some("secret_write".to_string()),
+                        path: Some(resolved.display().to_string()),
+                        capability: Some("secret_write".to_string()),
+                        ..Default::default()
+                    },
+                };
+            }
+        }
+    }
+    let knowledge = ToolKnowledge {
+        known: registry.has_tool(tool_name)
+            || matches!(
+                tool_name,
+                "run_process" | "process_control" | "propose_verification"
+            ),
+        // Declared risk from the tool object, never derived from
+        // the name (B2): an MCP tool named like a builtin must
+        // not inherit its trust. Kernel-reserved tools declare
+        // via builtin_risk.
+        declared_risk: if matches!(
+            tool_name,
+            "run_process" | "process_control" | "propose_verification"
+        ) {
+            policy::builtin_risk(tool_name)
+        } else {
+            registry.tool_risk_class(tool_name)
+        },
+    };
+    let decision = policy::classify(tool_name, args, &ctx.workspace, ctx.mode, &knowledge);
+    // keep-alive is a grant/approval decision, never a model
+    // self-grant (H7). Layer it over an otherwise-allowed or
+    // approval-bound process spawn.
+    if matches!(tool_name, "run_process" | "run_shell")
+        && args
+            .get("keep_alive_after_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        && matches!(decision, PolicyDecision::Allow)
+    {
+        return PolicyDecision::NeedsApproval {
+            summary: "keep process alive after run ends".to_string(),
+            risk_class: "process".to_string(),
+            scope: GrantScope {
+                tool_name: Some(tool_name.to_string()),
+                risk_class: Some("process".to_string()),
+                path: Some(ctx.workspace.display().to_string()),
+                capability: Some("keep_alive_after_run".to_string()),
+                ..Default::default()
+            },
+        };
+    }
+    decision
+}
+
 async fn handle_tool_call(
     ctx: &mut RunContext,
     registry: &tools::registry::ToolRegistry,
     tc: &agy_session::models::ToolCall,
 ) -> Result<LoopOutcome> {
-    let knowledge = ToolKnowledge {
-        known: registry.has_tool(&tc.name)
-            || matches!(tc.name.as_str(), "run_process" | "process_control"),
-        declared_risk: policy::builtin_risk(&tc.name),
-    };
-    let decision = policy::classify(
-        &tc.name,
-        &tc.arguments_json,
-        &ctx.workspace,
-        ctx.mode,
-        &knowledge,
-    );
+    let decision = classify_tool(ctx, registry, &tc.name, &tc.arguments_json);
     let risk_class = match &decision {
         PolicyDecision::NeedsApproval { risk_class, .. } => risk_class.clone(),
-        _ => knowledge.declared_risk.unwrap_or("unknown").to_string(),
+        _ => registry
+            .tool_risk_class(&tc.name)
+            .or_else(|| policy::builtin_risk(&tc.name))
+            .unwrap_or("unknown")
+            .to_string(),
     };
     let row = ctx.inner.store.create_tool_call(
         &ctx.run.id,
@@ -1159,11 +2369,17 @@ async fn handle_tool_call(
         &tc.arguments_json,
         &risk_class,
     )?;
-    checkpoint_session(&ctx.inner, &ctx.task, &ctx.run, &ctx.session);
+    checkpoint_ctx(ctx)?;
     match decision {
         PolicyDecision::Allow => {
-            execute_tool_call(ctx, registry, &row, &tc.arguments_json).await?;
-            Ok(LoopOutcome::Continue)
+            execute_with_recheck(
+                ctx,
+                registry,
+                &row,
+                &tc.arguments_json,
+                Authorization::Allow,
+            )
+            .await
         }
         PolicyDecision::Deny(reason) => {
             deny_tool_call(ctx, &row, &reason);
@@ -1179,47 +2395,175 @@ async fn handle_tool_call(
                 .store
                 .grants_for(&ctx.task.id, &ctx.run.id)
                 .unwrap_or_default();
-            if policy::grant_covers(&grants, &scope, now_ms()) {
-                execute_tool_call(ctx, registry, &row, &tc.arguments_json).await?;
+            if grants
+                .iter()
+                .filter(|g| g.is_active(now_ms()))
+                .any(|g| scope_covers(&g.scope, &scope))
+            {
+                return execute_with_recheck(
+                    ctx,
+                    registry,
+                    &row,
+                    &tc.arguments_json,
+                    Authorization::GrantCovered(scope),
+                )
+                .await;
+            }
+            park_and_execute(
+                ctx,
+                registry,
+                &row,
+                &tc.arguments_json,
+                &summary,
+                &risk_class,
+                scope,
+                false,
+            )
+            .await
+        }
+    }
+}
+
+/// Park for approval, then execute with execute-time recheck.
+/// A target that changed during the park re-parks once; a second
+/// change is denied rather than executed silently (H4).
+#[allow(clippy::too_many_arguments)]
+async fn park_and_execute(
+    ctx: &mut RunContext,
+    registry: &tools::registry::ToolRegistry,
+    row: &ToolCallRow,
+    args: &Value,
+    summary: &str,
+    risk_class: &str,
+    scope: GrantScope,
+    force_fresh: bool,
+) -> Result<LoopOutcome> {
+    let mut summary = summary.to_string();
+    let mut risk_class = risk_class.to_string();
+    let mut scope = scope;
+    for attempt in 0..2 {
+        // Diff preview: map patch arg names the tool actually
+        // takes (search/replace) and never read secret/outside
+        // file content into the approval detail.
+        let diff_preview = approval_diff_preview(ctx, &row.tool_name, args);
+        let detail = json!({
+            "tool_name": row.tool_name,
+            "arguments": args,
+            "risk_class": risk_class,
+            "diff_preview": diff_preview,
+            "recheck_attempt": attempt,
+        });
+        let cancel = ctx.cancel.clone();
+        let outcome = request_approval_and_park(
+            &ctx.inner,
+            &ctx.task,
+            &ctx.run,
+            Some(&row.id),
+            "tool",
+            &summary,
+            detail,
+            &scope,
+            &cancel,
+            Some(&mut ctx.wall),
+            force_fresh || attempt > 0,
+        )
+        .await?;
+        wait_for_writing_slot(ctx).await;
+        let _ = ctx.inner.store.transition_run(
+            &ctx.run.id,
+            "running",
+            "kernel",
+            "approval decided",
+            json!({}),
+        );
+        match outcome {
+            ApprovalOutcome::Approved => {
+                match execute_tool_call(
+                    ctx,
+                    registry,
+                    row,
+                    args,
+                    &Authorization::Approved(scope.clone()),
+                )
+                .await?
+                {
+                    ExecuteOutcome::Done => return Ok(LoopOutcome::Continue),
+                    ExecuteOutcome::TargetChanged {
+                        summary: new_summary,
+                        risk_class: new_risk,
+                        scope: new_scope,
+                    } => {
+                        summary = format!("target changed since approval: {new_summary}");
+                        risk_class = new_risk;
+                        scope = new_scope;
+                        continue;
+                    }
+                }
+            }
+            ApprovalOutcome::Denied(reason) => {
+                deny_tool_call(ctx, row, &reason);
                 return Ok(LoopOutcome::Continue);
             }
-            let detail = json!({
-                "tool_name": tc.name,
-                "arguments": tc.arguments_json,
-                "risk_class": risk_class,
-                "diff_preview": tools::diff::preview_tool_diff(&tc.name, &tc.arguments_json, &ctx.workspace),
-            });
-            let outcome = request_approval_and_park(
-                &ctx.inner,
-                &ctx.task,
-                &ctx.run,
-                Some(&row.id),
-                "tool",
-                &summary,
-                detail,
-                &scope,
-                &ctx.cancel,
-            )
-            .await?;
-            let _ = ctx.inner.store.transition_run(
-                &ctx.run.id,
-                "running",
-                "kernel",
-                "approval decided",
-                json!({}),
-            );
-            match outcome {
-                ApprovalOutcome::Approved => {
-                    execute_tool_call(ctx, registry, &row, &tc.arguments_json).await?;
-                    Ok(LoopOutcome::Continue)
-                }
-                ApprovalOutcome::Denied(reason) => {
-                    deny_tool_call(ctx, &row, &reason);
-                    Ok(LoopOutcome::Continue)
-                }
-                ApprovalOutcome::Cancelled => Ok(LoopOutcome::Cancelled),
+            ApprovalOutcome::Cancelled => return Ok(LoopOutcome::Cancelled),
+        }
+    }
+    deny_tool_call(
+        ctx,
+        row,
+        "tool target kept changing between approval and execution; refusing to execute",
+    );
+    Ok(LoopOutcome::Continue)
+}
+
+fn approval_diff_preview(ctx: &RunContext, tool_name: &str, args: &Value) -> Option<String> {
+    let raw = args.get("path").and_then(|v| v.as_str())?;
+    let resolved = policy::resolve_tool_path(&ctx.workspace, raw);
+    if crate::redact::is_secret_like_path(raw)
+        || crate::redact::is_secret_like_path(&resolved.to_string_lossy())
+        || !policy::path_inside(&ctx.workspace, &resolved)
+    {
+        return Some("[preview withheld: secret-like or outside-workspace path]".to_string());
+    }
+    let mut normalized = args.clone();
+    if tool_name == "patch_file" {
+        if let Some(obj) = normalized.as_object_mut() {
+            if let Some(search) = obj.get("search").cloned() {
+                obj.entry("target".to_string()).or_insert(search);
+            }
+            if let Some(replace) = obj.get("replace").cloned() {
+                obj.entry("replacement".to_string()).or_insert(replace);
             }
         }
+    }
+    tools::diff::preview_tool_diff(tool_name, &normalized, &ctx.workspace)
+}
+
+enum ExecuteOutcome {
+    Done,
+    TargetChanged {
+        summary: String,
+        risk_class: String,
+        scope: GrantScope,
+    },
+}
+
+/// Execute with recheck; an Allow/grant-covered call whose
+/// target changed into approval territory parks instead of
+/// executing (H4).
+async fn execute_with_recheck(
+    ctx: &mut RunContext,
+    registry: &tools::registry::ToolRegistry,
+    row: &ToolCallRow,
+    args: &Value,
+    authorization: Authorization,
+) -> Result<LoopOutcome> {
+    match execute_tool_call(ctx, registry, row, args, &authorization).await? {
+        ExecuteOutcome::Done => Ok(LoopOutcome::Continue),
+        ExecuteOutcome::TargetChanged {
+            summary,
+            risk_class,
+            scope,
+        } => park_and_execute(ctx, registry, row, args, &summary, &risk_class, scope, true).await,
     }
 }
 
@@ -1228,7 +2572,36 @@ async fn execute_tool_call(
     registry: &tools::registry::ToolRegistry,
     row: &ToolCallRow,
     args: &Value,
-) -> Result<()> {
+    authorization: &Authorization,
+) -> Result<ExecuteOutcome> {
+    // H4: re-run classification at execute time. A symlink swap
+    // or other target change during an approval park must
+    // re-approve or deny, never execute the changed target
+    // silently under the old approval.
+    match classify_tool(ctx, registry, &row.tool_name, args) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny(reason) => {
+            deny_tool_call(ctx, row, &reason);
+            return Ok(ExecuteOutcome::Done);
+        }
+        PolicyDecision::NeedsApproval {
+            summary,
+            risk_class,
+            scope,
+        } => {
+            let covered = authorization
+                .scope()
+                .map(|approved| scope_covers(approved, &scope))
+                .unwrap_or(false);
+            if !covered {
+                return Ok(ExecuteOutcome::TargetChanged {
+                    summary,
+                    risk_class,
+                    scope,
+                });
+            }
+        }
+    }
     let started = now_ms();
     let _ = ctx.inner.store.update_tool_call(
         &row.id,
@@ -1240,7 +2613,7 @@ async fn execute_tool_call(
         Some("tool.started"),
         json!({"tool_call_id": row.id, "tool_name": row.tool_name}),
     );
-    let mut result = dispatch_tool(ctx, registry, row, args).await;
+    let mut result = dispatch_tool(ctx, registry, row, args, authorization).await;
     result.started_at_ms = started;
     result.finished_at_ms = now_ms();
     // Bound model-visible output; full output to artifact.
@@ -1306,8 +2679,8 @@ async fn execute_tool_call(
         row.provider_tool_call_id.as_deref().unwrap_or(&row.id),
         &result.output,
     ));
-    checkpoint_session(&ctx.inner, &ctx.task, &ctx.run, &ctx.session);
-    Ok(())
+    checkpoint_ctx_best_effort(ctx);
+    Ok(ExecuteOutcome::Done)
 }
 
 async fn dispatch_tool(
@@ -1315,10 +2688,12 @@ async fn dispatch_tool(
     registry: &tools::registry::ToolRegistry,
     row: &ToolCallRow,
     args: &Value,
+    authorization: &Authorization,
 ) -> ToolExecutionResult {
     match row.tool_name.as_str() {
-        "run_process" | "run_shell" => run_process_tool(ctx, row, args).await,
+        "run_process" | "run_shell" => run_process_tool(ctx, row, args, authorization).await,
         "process_control" => process_control_tool(ctx, args).await,
+        "propose_verification" => propose_verification_tool(ctx, args),
         _ => {
             let grants = ctx
                 .inner
@@ -1363,17 +2738,93 @@ async fn dispatch_tool(
     }
 }
 
+/// M10: agent-proposed verification is recorded as a proposal
+/// event + artifact. It is never executed by this tool and never
+/// replaces task-required verification.
+fn propose_verification_tool(ctx: &RunContext, args: &Value) -> ToolExecutionResult {
+    let name = args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("proposed");
+    let proposal = json!({
+        "name": name,
+        "argv": args.get("argv"),
+        "shell": args.get("shell"),
+        "rationale": args.get("rationale"),
+        "executed": false,
+        "replaces_required": false,
+    });
+    let artifact = ctx.inner.store.create_artifact(
+        Some(&ctx.task.id),
+        Some(&ctx.run.id),
+        "verification_proposal",
+        "application/json",
+        proposal.to_string().as_bytes(),
+        Some(&format!("proposed verification {name}")),
+        json!({"name": name}),
+    );
+    let _ = ctx.inner.store.append_event(
+        Some(&ctx.task.id),
+        Some(&ctx.run.id),
+        "verification.proposed",
+        "agent",
+        json!({
+            "name": name,
+            "argv": args.get("argv"),
+            "shell": args.get("shell"),
+            "artifact_id": artifact.as_ref().ok().map(|a| a.id.clone()),
+            "executed": false,
+            "replaces_required": false,
+        }),
+    );
+    let mut result = ToolExecutionResult::success(format!(
+        "verification proposal '{}' recorded (not executed; it does not replace required verification)",
+        name
+    ));
+    if let Ok(artifact) = artifact {
+        result.artifacts.push(artifact.id);
+    }
+    result
+}
+
+/// Model timeout clamped to a sane range and capped at
+/// remaining wall (H14 + review low).
+fn clamped_timeout(ctx: &RunContext, requested_secs: u64, default_secs: u64) -> Duration {
+    let budget = budget_for(&ctx.task);
+    let requested = if requested_secs == 0 {
+        default_secs
+    } else {
+        requested_secs
+    }
+    .clamp(1, 3600);
+    Duration::from_secs(requested).min(ctx.wall.remaining(&budget).max(Duration::from_secs(1)))
+}
+
 fn process_spec_from_args(
     ctx: &RunContext,
     tool_name: &str,
     args: &Value,
     purpose: &str,
     tool_call_id: Option<&str>,
+    authorization: &Authorization,
 ) -> std::result::Result<SpawnSpec, String> {
     let cwd_raw = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
     let cwd = policy::resolve_tool_path(&ctx.workspace, cwd_raw);
     if !policy::path_inside(&ctx.workspace, &cwd) {
-        return Err(format!("cwd {} is outside the run workspace", cwd_raw));
+        // Honor an approved/grant-covered outside cwd confined to
+        // the approved path (review low: approval was a lie);
+        // anything else stays denied at dispatch.
+        let approved = authorization
+            .scope()
+            .and_then(|scope| scope.path.as_deref())
+            .map(|path| {
+                let approved_path = Path::new(path);
+                cwd == approved_path || cwd.starts_with(approved_path)
+            })
+            .unwrap_or(false);
+        if !approved {
+            return Err(format!("cwd {} is outside the run workspace", cwd_raw));
+        }
     }
     let env: HashMap<String, String> = args
         .get("env")
@@ -1384,10 +2835,45 @@ fn process_spec_from_args(
                 .collect()
         })
         .unwrap_or_default();
+    for key in env.keys() {
+        if crate::process::env_override_denied(key) {
+            return Err(format!(
+                "env override '{}' is denied (loader/PATH hijack keys cannot be set by tool args)",
+                key
+            ));
+        }
+    }
     let background = args
         .get("background")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    // keep-alive honored only under approval/grant naming the
+    // capability; otherwise forced false (H7).
+    let keep_alive_requested = args
+        .get("keep_alive_after_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let keep_alive_authorized = authorization
+        .scope()
+        .map(|scope| scope.capability.as_deref() == Some("keep_alive_after_run"))
+        .unwrap_or(false)
+        || has_capability_at(
+            &ctx.inner
+                .store
+                .grants_for(&ctx.task.id, &ctx.run.id)
+                .unwrap_or_default(),
+            "keep_alive_after_run",
+            &ctx.workspace,
+        );
+    let keep_alive_after_run = keep_alive_requested && keep_alive_authorized;
+    let required_for_completion = args
+        .get("required_for_completion")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let stdin_data = args
+        .get("stdin")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     if tool_name == "run_process" {
         let argv: Vec<String> = args
             .get("argv")
@@ -1407,20 +2893,11 @@ fn process_spec_from_args(
             shell_selection: "auto".to_string(),
             cwd,
             env,
-            stdin_data: args
-                .get("stdin")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
+            stdin_data,
             background,
             purpose: purpose.to_string(),
-            required_for_completion: args
-                .get("required_for_completion")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            keep_alive_after_run: args
-                .get("keep_alive_after_run")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            required_for_completion,
+            keep_alive_after_run,
             tool_call_id: tool_call_id.map(|s| s.to_string()),
         })
     } else {
@@ -1439,20 +2916,11 @@ fn process_spec_from_args(
                 .to_string(),
             cwd,
             env,
-            stdin_data: args
-                .get("stdin")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
+            stdin_data,
             background,
             purpose: purpose.to_string(),
-            required_for_completion: args
-                .get("required_for_completion")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            keep_alive_after_run: args
-                .get("keep_alive_after_run")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            required_for_completion,
+            keep_alive_after_run,
             tool_call_id: tool_call_id.map(|s| s.to_string()),
         })
     }
@@ -1462,12 +2930,21 @@ async fn run_process_tool(
     ctx: &RunContext,
     row: &ToolCallRow,
     args: &Value,
+    authorization: &Authorization,
 ) -> ToolExecutionResult {
-    let spec = match process_spec_from_args(ctx, &row.tool_name, args, "tool", Some(&row.id)) {
+    let spec = match process_spec_from_args(
+        ctx,
+        &row.tool_name,
+        args,
+        "tool",
+        Some(&row.id),
+        authorization,
+    ) {
         Ok(spec) => spec,
         Err(e) => return ToolExecutionResult::error(e),
     };
     let background = spec.background;
+    let required = spec.required_for_completion;
     let process_id = match ctx
         .inner
         .processes
@@ -1477,27 +2954,38 @@ async fn run_process_tool(
         Ok(id) => id,
         Err(e) => return ToolExecutionResult::error(format!("{e:#}")),
     };
-    checkpoint_session(&ctx.inner, &ctx.task, &ctx.run, &ctx.session);
+    // Cancel that landed during spawn must not leak the process.
+    if ctx.cancel.is_cancelled() || cancel_requested(ctx) {
+        let _ = ctx.inner.processes.kill(&process_id).await;
+        return ToolExecutionResult::error(format!(
+            "process {} killed: run cancelled during spawn",
+            process_id
+        ));
+    }
     if background {
         let mut result = ToolExecutionResult::success(format!(
-            "background process started: {}\nUse process_control with action poll/read/wait/kill.",
-            process_id
+            "background process started: {}{}\nUse process_control with action poll/read/wait/kill.",
+            process_id,
+            if required {
+                " (required_for_completion: run cannot succeed until it exits 0)"
+            } else {
+                ""
+            }
         ));
         result.summary = format!("background process {}", process_id);
         return result;
     }
-    let timeout_secs = args
-        .get("timeout_secs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(600);
+    let timeout = clamped_timeout(
+        ctx,
+        args.get("timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        600,
+    );
     match ctx
         .inner
         .processes
-        .wait(
-            &process_id,
-            Some(Duration::from_secs(timeout_secs)),
-            Some(ctx.cancel.clone()),
-        )
+        .wait(&process_id, Some(timeout), Some(ctx.cancel.clone()))
         .await
     {
         Ok(outcome) => outcome_to_result(&outcome),
@@ -1512,6 +3000,12 @@ fn outcome_to_result(outcome: &crate::process::ProcessOutcome) -> ToolExecutionR
     }
     if !outcome.stderr.trim().is_empty() {
         parts.push(format!("[STDERR]\n{}", outcome.stderr.trim_end()));
+    }
+    if outcome.truncated {
+        parts.push(format!(
+            "[output truncated to head+tail: stdout {} bytes total, stderr {} bytes total; full totals in artifact metadata]",
+            outcome.stdout_total_bytes, outcome.stderr_total_bytes
+        ));
     }
     if outcome.timed_out {
         parts.push("[process timed out and was killed]".to_string());
@@ -1574,18 +3068,17 @@ async fn process_control_tool(ctx: &RunContext, args: &Value) -> ToolExecutionRe
             }
         }
         "wait" => {
-            let timeout_secs = args
-                .get("timeout_secs")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(600);
+            let timeout = clamped_timeout(
+                ctx,
+                args.get("timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                600,
+            );
             match ctx
                 .inner
                 .processes
-                .wait(
-                    &process_id,
-                    Some(Duration::from_secs(timeout_secs)),
-                    Some(ctx.cancel.clone()),
-                )
+                .wait(&process_id, Some(timeout), Some(ctx.cancel.clone()))
                 .await
             {
                 Ok(outcome) => outcome_to_result(&outcome),
@@ -1600,28 +3093,130 @@ async fn process_control_tool(ctx: &RunContext, args: &Value) -> ToolExecutionRe
     }
 }
 
-async fn run_verification(ctx: &mut RunContext, spec: &VerificationSpec) -> Result<(bool, String)> {
+/// M5: verification is classified like a process tool. In
+/// read-only mode it requires approval or an explicit
+/// task-declared `verification_execute` grant; destructive
+/// verification requires approval/grant in any mode. Returns the
+/// authorization to spawn under, or an error summary.
+async fn authorize_verification(
+    ctx: &mut RunContext,
+    spec: &VerificationSpec,
+    tool_name: &str,
+    args: &Value,
+) -> std::result::Result<Authorization, String> {
+    let grants = ctx
+        .inner
+        .store
+        .grants_for(&ctx.task.id, &ctx.run.id)
+        .unwrap_or_default();
+    let verification_grant = has_capability_at(&grants, "verification_execute", &ctx.workspace)
+        || grants.iter().any(|g| {
+            g.is_active(now_ms())
+                && g.scope.capability.as_deref() == Some("verification_execute")
+                && g.scope.tool_name.as_deref() == Some("verification")
+        });
+    let command_text = if tool_name == "run_shell" {
+        args.get("command")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    } else {
+        spec.argv.join(" ")
+    };
+    let write_risk = policy::destructive_command(&command_text);
+    let needs_approval = ctx.mode == WorkspaceMode::ReadOnlyShared || write_risk;
+    if !needs_approval {
+        return Ok(Authorization::Allow);
+    }
+    if verification_grant {
+        return Ok(Authorization::GrantCovered(GrantScope {
+            tool_name: Some(tool_name.to_string()),
+            risk_class: Some("process".to_string()),
+            path: Some(ctx.workspace.display().to_string()),
+            capability: Some("verification_execute".to_string()),
+            ..Default::default()
+        }));
+    }
+    let scope = GrantScope {
+        tool_name: Some(tool_name.to_string()),
+        risk_class: Some("process".to_string()),
+        path: Some(ctx.workspace.display().to_string()),
+        capability: Some("verification_execute".to_string()),
+        ..Default::default()
+    };
+    let cancel = ctx.cancel.clone();
+    let outcome = request_approval_and_park(
+        &ctx.inner,
+        &ctx.task,
+        &ctx.run,
+        None,
+        "verification",
+        &format!(
+            "run verification '{}' in {} mode: {}",
+            spec.name,
+            ctx.mode.as_str(),
+            command_text
+        ),
+        json!({"verification": spec.name, "command": command_text, "mode": ctx.mode.as_str()}),
+        &scope,
+        &cancel,
+        Some(&mut ctx.wall),
+        false,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))?;
+    let _ = ctx.inner.store.transition_run(
+        &ctx.run.id,
+        "verifying",
+        "kernel",
+        "verification approval decided",
+        json!({}),
+    );
+    match outcome {
+        ApprovalOutcome::Approved => Ok(Authorization::Approved(scope)),
+        ApprovalOutcome::Denied(reason) => Err(format!(
+            "verification '{}' was not approved: {}",
+            spec.name, reason
+        )),
+        ApprovalOutcome::Cancelled => Err("cancelled".to_string()),
+    }
+}
+
+async fn run_verification(
+    ctx: &mut RunContext,
+    spec: &VerificationSpec,
+    budget: &Budget,
+) -> Result<(bool, String)> {
     let row = ctx.inner.store.create_verification(
         &ctx.task.id,
         &ctx.run.id,
         &spec.name,
         spec.required,
     )?;
+    // Every exit path finishes the verification row (M10: never
+    // left running).
+    let finish = |ctx: &RunContext,
+                  status: &str,
+                  process_id: Option<&str>,
+                  artifact: Option<&str>,
+                  summary: &str| {
+        let _ = ctx.inner.store.finish_verification(
+            &row.id,
+            &ctx.task.id,
+            &ctx.run.id,
+            status,
+            process_id,
+            artifact,
+            summary,
+        );
+    };
     let args = if !spec.argv.is_empty() {
         json!({"argv": spec.argv, "cwd": spec.cwd, "timeout_secs": spec.timeout_secs})
     } else if let Some(shell) = &spec.shell {
         json!({"command": shell, "cwd": spec.cwd, "timeout_secs": spec.timeout_secs})
     } else {
         let summary = "verification spec has neither argv nor shell".to_string();
-        let _ = ctx.inner.store.finish_verification(
-            &row.id,
-            &ctx.task.id,
-            &ctx.run.id,
-            "infrastructure_error",
-            None,
-            None,
-            &summary,
-        );
+        finish(ctx, "infrastructure_error", None, None, &summary);
         return Err(anyhow!(summary));
     };
     let tool_name = if !spec.argv.is_empty() {
@@ -1629,8 +3224,22 @@ async fn run_verification(ctx: &mut RunContext, spec: &VerificationSpec) -> Resu
     } else {
         "run_shell"
     };
-    let spawn_spec = process_spec_from_args(ctx, tool_name, &args, "verification", None)
-        .map_err(|e| anyhow!(e))?;
+    let authorization = match authorize_verification(ctx, spec, tool_name, &args).await {
+        Ok(auth) => auth,
+        Err(summary) => {
+            finish(ctx, "infrastructure_error", None, None, &summary);
+            return Err(anyhow!(summary));
+        }
+    };
+    let spawn_spec =
+        match process_spec_from_args(ctx, tool_name, &args, "verification", None, &authorization) {
+            Ok(spec) => spec,
+            Err(e) => {
+                let summary = format!("verification could not start: {e}");
+                finish(ctx, "infrastructure_error", None, None, &summary);
+                return Err(anyhow!(summary));
+            }
+        };
     let process_id = match ctx
         .inner
         .processes
@@ -1640,28 +3249,33 @@ async fn run_verification(ctx: &mut RunContext, spec: &VerificationSpec) -> Resu
         Ok(id) => id,
         Err(e) => {
             let summary = format!("verification could not start: {e:#}");
-            let _ = ctx.inner.store.finish_verification(
-                &row.id,
-                &ctx.task.id,
-                &ctx.run.id,
+            finish(ctx, "infrastructure_error", None, None, &summary);
+            return Err(anyhow!(summary));
+        }
+    };
+    // Verification timeout capped at remaining wall (H14).
+    let timeout = Duration::from_secs(spec.timeout_secs.clamp(1, 3600))
+        .min(ctx.wall.remaining(budget).max(Duration::from_secs(1)));
+    let outcome = match ctx
+        .inner
+        .processes
+        .wait(&process_id, Some(timeout), Some(ctx.cancel.clone()))
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            let summary = format!("verification wait failed: {e:#}");
+            finish(
+                ctx,
                 "infrastructure_error",
-                None,
+                Some(&process_id),
                 None,
                 &summary,
             );
             return Err(anyhow!(summary));
         }
     };
-    let outcome = ctx
-        .inner
-        .processes
-        .wait(
-            &process_id,
-            Some(Duration::from_secs(spec.timeout_secs)),
-            Some(ctx.cancel.clone()),
-        )
-        .await?;
-    let passed = outcome.exit_code == Some(0) && !outcome.timed_out;
+    let passed = outcome.exit_code == Some(0) && !outcome.timed_out && !outcome.cancelled;
     let summary = format!(
         "exit_code={} timed_out={} stdout_artifact={:?} stderr_artifact={:?}\n{}",
         outcome
@@ -1673,22 +3287,20 @@ async fn run_verification(ctx: &mut RunContext, spec: &VerificationSpec) -> Resu
         outcome.stderr_artifact_id,
         truncate(&format!("{}\n{}", outcome.stdout, outcome.stderr), 2000)
     );
-    let _ = ctx.inner.store.finish_verification(
-        &row.id,
-        &ctx.task.id,
-        &ctx.run.id,
+    finish(
+        ctx,
         if passed { "passed" } else { "failed" },
         Some(&process_id),
         outcome.stdout_artifact_id.as_deref(),
         &summary,
     );
-    checkpoint_session(&ctx.inner, &ctx.task, &ctx.run, &ctx.session);
+    checkpoint_ctx_best_effort(ctx);
     Ok((passed, summary))
 }
 
 // ---- finishing ----
 
-fn capture_diff_artifact(ctx: &RunContext) {
+fn capture_diff_artifact(ctx: &mut RunContext) {
     let base = ctx
         .inner
         .store
@@ -1727,6 +3339,7 @@ fn capture_diff_artifact(ctx: &RunContext) {
             )
             .ok()
     };
+    ctx.usage.wall_secs = ctx.wall.used().as_secs();
     let _ = ctx.inner.store.update_run_fields(
         &ctx.run.id,
         None,
@@ -1752,9 +3365,42 @@ fn capture_diff_artifact(ctx: &RunContext) {
     );
 }
 
-fn finish_terminal(ctx: &mut RunContext, status: &str, summary: &str) -> Result<()> {
+/// Terminal sequence (H7/H9): kill non-keep-alive processes in
+/// parallel and await bounded finalization BEFORE diff capture
+/// and the terminal transition, so no process writes into the
+/// worktree after the diff or after a resume can start.
+/// Exception: needs_attention for a still-running required
+/// process keeps that process alive for inspection/resume.
+async fn kill_before_terminal(ctx: &RunContext, preserve_required: bool) {
+    if preserve_required {
+        let ids: Vec<String> = ctx
+            .inner
+            .store
+            .processes_for_run(&ctx.run.id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !p.keep_alive_after_run && !p.required_for_completion)
+            .filter(|p| matches!(p.status.as_str(), "starting" | "running"))
+            .map(|p| p.id)
+            .collect();
+        let mut set = tokio::task::JoinSet::new();
+        for id in ids {
+            let processes = ctx.inner.processes.clone();
+            set.spawn(async move {
+                let _ = processes.kill(&id).await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+    } else {
+        ctx.inner.processes.kill_run_processes(&ctx.run.id).await;
+    }
+}
+
+async fn finish_terminal(ctx: &mut RunContext, status: &str, summary: &str) -> Result<()> {
+    kill_before_terminal(ctx, false).await;
     capture_diff_artifact(ctx);
-    checkpoint_session(&ctx.inner, &ctx.task, &ctx.run, &ctx.session);
+    checkpoint_ctx_best_effort(ctx);
+    ctx.usage.wall_secs = ctx.wall.used().as_secs();
     let _ = ctx.inner.store.update_run_fields(
         &ctx.run.id,
         None,
@@ -1777,9 +3423,11 @@ fn finish_terminal(ctx: &mut RunContext, status: &str, summary: &str) -> Result<
     Ok(())
 }
 
-fn finish_failed_ctx(ctx: &mut RunContext, kind: &str, detail: &str) -> Result<()> {
+async fn finish_failed_ctx(ctx: &mut RunContext, kind: &str, detail: &str) -> Result<()> {
+    kill_before_terminal(ctx, false).await;
     capture_diff_artifact(ctx);
-    checkpoint_session(&ctx.inner, &ctx.task, &ctx.run, &ctx.session);
+    checkpoint_ctx_best_effort(ctx);
+    ctx.usage.wall_secs = ctx.wall.used().as_secs();
     let _ = ctx.inner.store.update_run_fields(
         &ctx.run.id,
         None,
@@ -1802,9 +3450,12 @@ fn finish_failed_ctx(ctx: &mut RunContext, kind: &str, detail: &str) -> Result<(
     Ok(())
 }
 
-fn finish_attention_ctx(ctx: &mut RunContext, kind: &str, detail: &str) -> Result<()> {
+async fn finish_attention_ctx(ctx: &mut RunContext, kind: &str, detail: &str) -> Result<()> {
+    let preserve_required = kind == "required_process_running";
+    kill_before_terminal(ctx, preserve_required).await;
     capture_diff_artifact(ctx);
-    checkpoint_session(&ctx.inner, &ctx.task, &ctx.run, &ctx.session);
+    checkpoint_ctx_best_effort(ctx);
+    ctx.usage.wall_secs = ctx.wall.used().as_secs();
     let _ = ctx.inner.store.update_run_fields(
         &ctx.run.id,
         None,
@@ -1827,13 +3478,14 @@ fn finish_attention_ctx(ctx: &mut RunContext, kind: &str, detail: &str) -> Resul
     Ok(())
 }
 
-fn finish_attention(
+async fn finish_attention(
     inner: &Arc<KernelInner>,
     task: &TaskRow,
     run: &RunRow,
     kind: &str,
     detail: &str,
 ) -> Result<()> {
+    inner.processes.kill_run_processes(&run.id).await;
     let _ = inner.store.update_run_fields(
         &run.id,
         None,
@@ -1857,45 +3509,205 @@ fn finish_attention(
     Ok(())
 }
 
-fn finish_cancelled_ctx(ctx: &mut RunContext) -> Result<()> {
-    let inner = ctx.inner.clone();
-    let task = ctx.task.clone();
-    let run = ctx.run.clone();
-    finish_cancelled(&inner, &task, &run, Some(ctx))
+async fn finish_cancelled_ctx(ctx: &mut RunContext) -> Result<()> {
+    // Kill (bounded, parallel) before diff + terminal transition
+    // (H9): a resume cannot start while old processes write.
+    kill_before_terminal(ctx, false).await;
+    capture_diff_artifact(ctx);
+    checkpoint_ctx_best_effort(ctx);
+    ctx.usage.wall_secs = ctx.wall.used().as_secs();
+    let _ = ctx.inner.store.update_run_fields(
+        &ctx.run.id,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&ctx.usage.to_json().to_string()),
+    );
+    let _ =
+        ctx.inner
+            .store
+            .transition_run(&ctx.run.id, "cancelled", "kernel", "cancelled", json!({}));
+    ctx.inner.notify.notify_waiters();
+    Ok(())
 }
 
-fn finish_cancelled(
+async fn finish_cancelled(
     inner: &Arc<KernelInner>,
     task: &TaskRow,
     run: &RunRow,
     ctx: Option<&mut RunContext>,
 ) -> Result<()> {
-    // Synchronous wrapper: kill processes in background, transition
-    // now. Process rows finalize via their monitors.
-    let processes = inner.processes.clone();
-    let run_id = run.id.clone();
-    tokio::spawn(async move {
-        processes.kill_run_processes(&run_id).await;
-    });
     if let Some(ctx) = ctx {
-        capture_diff_artifact(ctx);
-        checkpoint_session(&ctx.inner, &ctx.task, &ctx.run, &ctx.session);
-        let _ = ctx.inner.store.update_run_fields(
-            &ctx.run.id,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&ctx.usage.to_json().to_string()),
-        );
+        return finish_cancelled_ctx(ctx).await;
     }
+    inner.processes.kill_run_processes(&run.id).await;
     let _ = inner
         .store
         .transition_run(&run.id, "cancelled", "kernel", "cancelled", json!({}));
     inner.notify.notify_waiters();
     let _ = task;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assistant_with_call(id: &str, name: &str) -> CanonicalMessage {
+        CanonicalMessage {
+            id: "ast_1".to_string(),
+            role: Role::Assistant,
+            content: String::new(),
+            parts: Vec::new(),
+            tool_calls: vec![agy_session::models::ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments_json: json!({}),
+            }],
+            tool_call_id: None,
+            timestamp: String::new(),
+            provider_entry: None,
+        }
+    }
+
+    #[test]
+    fn reconcile_crash_after_tool_success_uses_stored_result() {
+        // H6 shape: durable success, checkpoint ends with dangling
+        // assistant tool_calls and no tool result.
+        let messages = vec![assistant_with_call("call-1", "write_file")];
+        let (out, synthesized) = reconcile_messages(messages, &|id| {
+            assert_eq!(id, "call-1");
+            Some(("succeeded".to_string(), Some("wrote x.txt".to_string())))
+        });
+        assert_eq!(synthesized, 1);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].role, Role::Tool);
+        assert_eq!(out[1].tool_call_id.as_deref(), Some("call-1"));
+        assert_eq!(out[1].content, "wrote x.txt");
+    }
+
+    #[test]
+    fn reconcile_running_and_missing_become_interrupted_unknown() {
+        let messages = vec![
+            assistant_with_call("call-run", "run_shell"),
+            assistant_with_call("call-missing", "write_file"),
+        ];
+        let (out, synthesized) = reconcile_messages(messages, &|id| match id {
+            "call-run" => Some(("running".to_string(), None)),
+            _ => None,
+        });
+        assert_eq!(synthesized, 2);
+        let tools: Vec<&CanonicalMessage> = out.iter().filter(|m| m.role == Role::Tool).collect();
+        assert!(tools
+            .iter()
+            .all(|m| m.content.contains("interrupted_unknown")));
+        assert!(tools.iter().all(|m| m.content.contains("NOT replayed")));
+    }
+
+    #[test]
+    fn reconcile_keeps_existing_and_dedupes() {
+        let mut messages = vec![assistant_with_call("call-1", "read_file")];
+        messages.push(tool_message("call-1", "first"));
+        messages.push(tool_message("call-1", "duplicate"));
+        let (out, synthesized) = reconcile_messages(messages, &|_| None);
+        assert_eq!(synthesized, 0);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].content, "first");
+    }
+
+    #[test]
+    fn scope_covers_fails_closed_on_changed_target() {
+        let approved = GrantScope {
+            tool_name: Some("write_file".into()),
+            risk_class: Some("outside_workspace".into()),
+            path: Some("/tmp/approved/file.txt".into()),
+            ..Default::default()
+        };
+        let same = approved.clone();
+        assert!(scope_covers(&approved, &same));
+        let swapped = GrantScope {
+            path: Some("/home/user/.ssh/authorized_keys".into()),
+            ..approved.clone()
+        };
+        assert!(!scope_covers(&approved, &swapped));
+        let unpinned = GrantScope {
+            path: None,
+            ..approved.clone()
+        };
+        assert!(!scope_covers(&unpinned, &same));
+    }
+
+    #[test]
+    fn verification_verdict_optional_semantics() {
+        // Optional infra failure does not needs_attention.
+        assert_eq!(
+            verification_verdict(true, 0, false, 0, 1, 0),
+            "succeeded_verified"
+        );
+        assert_eq!(
+            verification_verdict(false, 0, false, 0, 1, 0),
+            "succeeded_unverified"
+        );
+        assert_eq!(
+            verification_verdict(false, 0, false, 1, 0, 1),
+            "succeeded_unverified"
+        );
+        assert_eq!(
+            verification_verdict(true, 0, true, 0, 0, 0),
+            "needs_attention"
+        );
+        assert_eq!(
+            verification_verdict(true, 1, false, 0, 0, 0),
+            "failed_verification"
+        );
+    }
+
+    #[test]
+    fn wall_clock_excludes_park_time() {
+        let mut wall = WallClock::new(10);
+        wall.pause();
+        let used_at_pause = wall.used();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(wall.used(), used_at_pause);
+        wall.resume();
+        assert!(wall.used() >= used_at_pause);
+        assert!(
+            wall.remaining(&Budget {
+                max_wall_secs: 11,
+                ..Budget::default()
+            }) <= Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn usage_roundtrip_and_seed_shape() {
+        let usage = Usage {
+            model_steps: 7,
+            tool_calls: 3,
+            wall_secs: 42,
+            ..Usage::default()
+        };
+        let parsed = Usage::from_json(&usage.to_json().to_string()).unwrap();
+        assert_eq!(parsed.model_steps, 7);
+        assert_eq!(parsed.wall_secs, 42);
+        assert!(Usage::from_json("{}").unwrap().is_zero());
+        assert!(Usage::from_json("not json").is_none());
+    }
+
+    #[tokio::test]
+    async fn guarded_panic_surfaces_as_error() {
+        let outcome = guarded(async {
+            panic!("boom");
+            #[allow(unreachable_code)]
+            ()
+        })
+        .await;
+        assert!(outcome.unwrap_err().contains("panicked"));
+        let ok = guarded(async { 41 + 1 }).await.unwrap();
+        assert_eq!(ok, 42);
+    }
 }

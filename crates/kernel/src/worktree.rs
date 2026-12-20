@@ -1,11 +1,24 @@
 //! Git worktree preparation and diff capture (spec §7.6). The
 //! source checkout is never stashed, reset, cleaned, or otherwise
 //! mutated to make preparation succeed.
+//!
+//! Base pinning (H12): preparation uses the base commit stored at
+//! task creation, never a re-resolved `base_ref`, so a queued or
+//! resumed run cannot silently rebase onto a moved source HEAD.
+//! Reuse verifies branch identity and git common-dir identity
+//! against the source repo; a switched branch or substituted repo
+//! is an error (executor turns it into needs_attention), never
+//! silently adopted. Path/branch are deterministic
+//! (`worktrees/<repo_key>/<run_id>`, `harness/<task>-<run>`), so a
+//! crash after `git worktree add` but before the DB record is
+//! adopted on resume-prep after the same identity checks instead
+//! of orphaning the agent's uncommitted work.
 
 use crate::redact::is_secret_like_path;
 use crate::sha256::sha256_hex;
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -43,13 +56,26 @@ pub fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// NUL-separated git output as strings (paths with spaces or
+/// newlines survive; `-z` output is never quoted).
+fn git_z(cwd: &Path, args: &[&str]) -> Vec<String> {
+    match git_bytes(cwd, args) {
+        Ok(bytes) => bytes
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).to_string())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 pub fn is_git_work_tree(path: &Path) -> bool {
     git(path, &["rev-parse", "--is-inside-work-tree"])
         .map(|s| s == "true")
         .unwrap_or(false)
 }
 
-pub fn repo_key_for(repo_path: &Path) -> Result<String> {
+fn git_common_dir(repo_path: &Path) -> Result<PathBuf> {
     let common = git(repo_path, &["rev-parse", "--git-common-dir"])?;
     let common_path = {
         let p = PathBuf::from(&common);
@@ -59,11 +85,11 @@ pub fn repo_key_for(repo_path: &Path) -> Result<String> {
             repo_path.join(p)
         }
     };
-    let canonical = common_path
-        .canonicalize()
-        .unwrap_or(common_path)
-        .display()
-        .to_string();
+    Ok(common_path.canonicalize().unwrap_or(common_path))
+}
+
+pub fn repo_key_for(repo_path: &Path) -> Result<String> {
+    let canonical = git_common_dir(repo_path)?.display().to_string();
     Ok(sha256_hex(canonical.as_bytes())[..16].to_string())
 }
 
@@ -103,14 +129,73 @@ fn short_id(id: &str) -> String {
         .collect()
 }
 
+/// Deterministic intended worktree path/branch for a run. The
+/// executor records these before `git worktree add` runs where the
+/// store allows; determinism makes crash-adoption possible either
+/// way.
+pub fn intended_worktree(
+    state_home: &Path,
+    repo_path: &Path,
+    task_id: &str,
+    run_id: &str,
+) -> Result<(PathBuf, String)> {
+    let repo_key = repo_key_for(repo_path)?;
+    Ok((
+        state_home.join("worktrees").join(&repo_key).join(run_id),
+        format!("harness/{}-{}", short_id(task_id), short_id(run_id)),
+    ))
+}
+
+/// Verify a candidate reuse worktree really is this repo's
+/// worktree on the recorded branch (H12). Any mismatch is an
+/// error, not an adoption.
+fn verify_reuse(repo: &Path, path: &Path, expected_branch: Option<&str>) -> Result<String> {
+    if !path.is_dir() || !is_git_work_tree(path) {
+        return Err(anyhow!(
+            "recorded worktree {:?} is missing or not a git work tree; refusing to substitute another workspace",
+            path
+        ));
+    }
+    let source_common = git_common_dir(repo)?;
+    let candidate_common = git_common_dir(path)?;
+    if source_common != candidate_common {
+        return Err(anyhow!(
+            "worktree {:?} belongs to a different repository (common-dir mismatch); refusing reuse",
+            path
+        ));
+    }
+    let branch = git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).map_err(|_| {
+        anyhow!(
+            "worktree {:?} is on a detached HEAD; refusing reuse without a recorded branch",
+            path
+        )
+    })?;
+    if let Some(expected) = expected_branch {
+        if branch != expected {
+            return Err(anyhow!(
+                "worktree {:?} is on branch '{}' but the run recorded '{}'; refusing reuse",
+                path,
+                branch,
+                expected
+            ));
+        }
+    }
+    Ok(branch)
+}
+
 /// Prepare a writing worktree for a run, or reuse the run's
-/// existing worktree/branch on resume.
+/// existing worktree/branch on resume. `stored_base_commit` is
+/// the commit pinned at task creation; `base_ref` is only a
+/// fallback for rows created before pinning existed, and is
+/// resolved once here and then recorded by the executor.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_worktree(
     state_home: &Path,
     repo_path: &Path,
     task_id: &str,
     run_id: &str,
     base_ref: Option<&str>,
+    stored_base_commit: Option<&str>,
     existing_worktree: Option<&str>,
     existing_branch: Option<&str>,
 ) -> Result<PreparedWorkspace> {
@@ -128,15 +213,45 @@ pub fn prepare_worktree(
     let has_lfs = std::fs::read_to_string(repo.join(".gitattributes"))
         .map(|s| s.contains("filter=lfs"))
         .unwrap_or(false);
-    let base_commit = resolve_base_commit(&repo, base_ref)?;
+    // H12: never re-resolve base_ref when a stored base exists.
+    let base_commit = match stored_base_commit {
+        Some(stored) if !stored.trim().is_empty() => {
+            // The pinned commit must still exist in this repo.
+            git(
+                &repo,
+                &["cat-file", "-e", &format!("{}^{{commit}}", stored)],
+            )
+            .map_err(|_| {
+                anyhow!(
+                    "stored base commit {} does not exist in {:?}; refusing to re-resolve base_ref",
+                    stored,
+                    repo
+                )
+            })?;
+            stored.to_string()
+        }
+        _ => resolve_base_commit(&repo, base_ref)?,
+    };
 
+    let (intended_path, intended_branch) = intended_worktree(state_home, &repo, task_id, run_id)?;
+    let branch = existing_branch
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| intended_branch.clone());
+
+    // Recorded worktree (resume): verify identity, never adopt a
+    // switched branch / substituted repo.
     if let Some(existing) = existing_worktree {
         let path = PathBuf::from(existing);
-        if path.is_dir() && is_git_work_tree(&path) {
+        // Intended path recorded before `git worktree add` but
+        // the crash landed before git ran: fall through and
+        // create it. A different recorded path that is missing
+        // is a substitution/loss, refused by verify_reuse.
+        if !(path == intended_path && !path.exists()) {
+            let verified_branch = verify_reuse(&repo, &path, Some(&branch))?;
             return Ok(PreparedWorkspace {
                 workspace_path: path.clone(),
                 worktree_path: Some(path),
-                branch_name: existing_branch.map(|s| s.to_string()),
+                branch_name: Some(verified_branch),
                 base_commit: Some(base_commit),
                 dirty_source,
                 has_submodules,
@@ -146,22 +261,16 @@ pub fn prepare_worktree(
         }
     }
 
-    let repo_key = repo_key_for(&repo)?;
-    let branch = existing_branch
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("harness/{}-{}", short_id(task_id), short_id(run_id)));
-    let worktree_path = state_home.join("worktrees").join(&repo_key).join(run_id);
-    if let Some(parent) = worktree_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if worktree_path.exists() {
-        // Leftover from a crashed preparation: reuse only if it is
-        // a valid worktree, otherwise fail honestly.
-        if is_git_work_tree(&worktree_path) {
+    // Deterministic path already present: crash after
+    // `git worktree add` before the DB record, or a resume whose
+    // row lost the path. Adopt only after identity verification.
+    if intended_path.exists() {
+        if is_git_work_tree(&intended_path) {
+            let verified_branch = verify_reuse(&repo, &intended_path, Some(&branch))?;
             return Ok(PreparedWorkspace {
-                workspace_path: worktree_path.clone(),
-                worktree_path: Some(worktree_path),
-                branch_name: Some(branch),
+                workspace_path: intended_path.clone(),
+                worktree_path: Some(intended_path),
+                branch_name: Some(verified_branch),
                 base_commit: Some(base_commit),
                 dirty_source,
                 has_submodules,
@@ -171,16 +280,35 @@ pub fn prepare_worktree(
         }
         return Err(anyhow!(
             "worktree path {:?} exists but is not a git work tree; refusing to delete it",
-            worktree_path
+            intended_path
         ));
+    }
+
+    if let Some(parent) = intended_path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
     let branch_exists = git(
         &repo,
         &["rev-parse", "--verify", &format!("refs/heads/{}", branch)],
     )
     .is_ok();
-    let wt = worktree_path.display().to_string();
+    let wt = intended_path.display().to_string();
     if branch_exists {
+        // Pre-existing branch: only reuse it when it descends from
+        // (or equals) the pinned base — a foreign branch that
+        // happens to share the deterministic name is not ours.
+        let descends = git(
+            &repo,
+            &["merge-base", "--is-ancestor", &base_commit, &branch],
+        )
+        .is_ok();
+        if !descends {
+            return Err(anyhow!(
+                "branch '{}' already exists but does not descend from pinned base {}; refusing to adopt it",
+                branch,
+                base_commit
+            ));
+        }
         git(&repo, &["worktree", "add", &wt, &branch])?;
     } else {
         git(
@@ -189,8 +317,8 @@ pub fn prepare_worktree(
         )?;
     }
     Ok(PreparedWorkspace {
-        workspace_path: worktree_path.clone(),
-        worktree_path: Some(worktree_path),
+        workspace_path: intended_path.clone(),
+        worktree_path: Some(intended_path),
         branch_name: Some(branch),
         base_commit: Some(base_commit),
         dirty_source,
@@ -208,9 +336,21 @@ pub struct DiffCapture {
     pub head_commit: Option<String>,
 }
 
-/// Capture status/diff/untracked evidence at run finish. Untracked
-/// contents are included only under the size cap and never for
-/// secret-like paths (spec §7.6).
+/// Capture status/diff/untracked evidence at run finish (H13).
+///
+/// - changed/stat cover `base..HEAD` (committed) ∪ working tree,
+///   labeled separately; an agent that committed does not produce
+///   an empty changed list.
+/// - the patch is one applyable tracked diff against the base
+///   (`git diff <base>` covers committed + uncommitted tracked
+///   changes in a single patch), with secret-like tracked paths
+///   excluded by pathspec and listed as excluded.
+/// - untracked symlinks are recorded by target only; their
+///   contents are never read through the link.
+/// - untracked regular files are appended as labeled sections
+///   (not part of the applyable tracked patch) under the cap and
+///   never for secret-like paths.
+/// - all path lists use `-z` output, so spaces survive.
 pub fn capture_diff(workspace: &Path, base_commit: Option<&str>, cap_bytes: usize) -> DiffCapture {
     if !is_git_work_tree(workspace) {
         return DiffCapture {
@@ -221,56 +361,106 @@ pub fn capture_diff(workspace: &Path, base_commit: Option<&str>, cap_bytes: usiz
         };
     }
     let status = git(workspace, &["status", "--porcelain=v2"]).unwrap_or_default();
-    let stat = git(workspace, &["diff", "--stat", "HEAD"]).unwrap_or_default();
     let head = git(workspace, &["rev-parse", "HEAD"]).ok();
-    let mut patch = git_bytes(workspace, &["diff", "--binary", "HEAD"]).unwrap_or_default();
-    // Committed changes relative to base, when the agent committed.
-    if let (Some(base), Some(head_sha)) = (base_commit, head.as_deref()) {
-        if base != head_sha {
-            if let Ok(committed) = git_bytes(
-                workspace,
-                &["diff", "--binary", &format!("{}..{}", base, head_sha)],
-            ) {
-                if !committed.is_empty() {
-                    patch.extend_from_slice(b"\n# committed changes vs base\n");
-                    patch.extend_from_slice(&committed);
-                }
-            }
+    let base = base_commit.filter(|b| !b.trim().is_empty());
+
+    // Committed changes base..HEAD.
+    let committed_files: Vec<String> = match (base, head.as_deref()) {
+        (Some(b), Some(h)) if b != h => git_z(
+            workspace,
+            &["diff", "--name-only", "-z", &format!("{}..{}", b, h)],
+        ),
+        _ => Vec::new(),
+    };
+    let committed_stat = match (base, head.as_deref()) {
+        (Some(b), Some(h)) if b != h => {
+            git(workspace, &["diff", "--stat", &format!("{}..{}", b, h)]).unwrap_or_default()
         }
+        _ => String::new(),
+    };
+    // Uncommitted tracked changes vs HEAD.
+    let uncommitted_files = git_z(workspace, &["diff", "--name-only", "-z", "HEAD"]);
+    let uncommitted_stat = git(workspace, &["diff", "--stat", "HEAD"]).unwrap_or_default();
+
+    // Secret-like tracked paths are excluded from the patch and
+    // named in the summary instead of leaking (incl. --binary).
+    let mut all_tracked: BTreeSet<String> = BTreeSet::new();
+    all_tracked.extend(committed_files.iter().cloned());
+    all_tracked.extend(uncommitted_files.iter().cloned());
+    let excluded_secret: Vec<String> = all_tracked
+        .iter()
+        .filter(|p| is_secret_like_path(p))
+        .cloned()
+        .collect();
+
+    // One applyable tracked patch against the base when known
+    // (committed + uncommitted), else against HEAD.
+    let patch_ref = base.unwrap_or("HEAD");
+    let mut patch_args: Vec<String> = vec![
+        "diff".into(),
+        "--binary".into(),
+        patch_ref.into(),
+        "--".into(),
+        ".".into(),
+    ];
+    for excluded in &excluded_secret {
+        patch_args.push(format!(":(exclude){}", excluded));
     }
-    let untracked =
-        git(workspace, &["ls-files", "--others", "--exclude-standard"]).unwrap_or_default();
+    let patch_arg_refs: Vec<&str> = patch_args.iter().map(|s| s.as_str()).collect();
+    let mut patch = git_bytes(workspace, &patch_arg_refs).unwrap_or_default();
+
+    // Untracked: symlinks recorded as target only, never read.
+    let untracked = git_z(
+        workspace,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    );
     let mut untracked_list = Vec::new();
-    for rel in untracked.lines().filter(|l| !l.trim().is_empty()) {
+    let mut untracked_sections: Vec<u8> = Vec::new();
+    for rel in &untracked {
         let path = workspace.join(rel);
+        let symlink_target = std::fs::read_link(&path).ok();
+        if let Some(target) = symlink_target {
+            untracked_list.push(json!({
+                "path": rel,
+                "symlink_target": target.display().to_string(),
+                "content_included": false,
+            }));
+            continue;
+        }
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        untracked_list.push(json!({"path": rel, "byte_len": size}));
-        if !is_secret_like_path(rel) && (size as usize) < cap_bytes && patch.len() < cap_bytes {
+        let secret = is_secret_like_path(rel);
+        let included = !secret
+            && (size as usize) < cap_bytes
+            && patch.len() + untracked_sections.len() < cap_bytes;
+        untracked_list.push(json!({
+            "path": rel,
+            "byte_len": size,
+            "content_included": included,
+            "secret_like": secret,
+        }));
+        if included {
             if let Ok(content) = std::fs::read(&path) {
                 if std::str::from_utf8(&content).is_ok() {
-                    patch.extend_from_slice(format!("\n# untracked file: {}\n", rel).as_bytes());
-                    patch.extend_from_slice(&content);
-                    patch.push(b'\n');
+                    untracked_sections
+                        .extend_from_slice(format!("\n# untracked file: {}\n", rel).as_bytes());
+                    untracked_sections.extend_from_slice(&content);
+                    untracked_sections.push(b'\n');
                 }
             }
         }
     }
-    let mut changed = Vec::new();
-    for line in status.lines() {
-        // porcelain v2: "1 XY ... path", "2 XY ... path\torig", "? path"
-        let path = if let Some(rest) = line.strip_prefix("? ") {
-            Some(rest.to_string())
-        } else if line.starts_with("1 ") || line.starts_with("2 ") {
-            line.rsplit(' ').next().map(|s| s.to_string())
-        } else {
-            None
-        };
-        if let Some(p) = path {
-            if !changed.contains(&p) {
-                changed.push(p);
-            }
-        }
+    if !untracked_sections.is_empty() {
+        patch.extend_from_slice(
+            b"\n# --- untracked file contents (not part of the tracked patch above) ---\n",
+        );
+        patch.extend_from_slice(&untracked_sections);
     }
+
+    let mut changed_set: BTreeSet<String> = BTreeSet::new();
+    changed_set.extend(all_tracked.iter().cloned());
+    changed_set.extend(untracked.iter().cloned());
+    let changed: Vec<String> = changed_set.into_iter().collect();
+
     let truncated = patch.len() > cap_bytes;
     if truncated {
         patch.truncate(cap_bytes);
@@ -279,11 +469,17 @@ pub fn capture_diff(workspace: &Path, base_commit: Option<&str>, cap_bytes: usiz
         summary: json!({
             "git": true,
             "status_porcelain_v2": status,
-            "diff_stat": stat,
+            "diff_stat": uncommitted_stat,
+            "committed_diff_stat": committed_stat,
+            "uncommitted_diff_stat": uncommitted_stat,
+            "committed_files": committed_files,
+            "uncommitted_files": uncommitted_files,
             "changed_files": changed,
             "untracked": untracked_list,
+            "excluded_secret_like_paths": excluded_secret,
             "base_commit": base_commit,
             "head_commit": head,
+            "patch_base": patch_ref,
             "patch_truncated": truncated,
         }),
         patch,
@@ -309,6 +505,187 @@ pub fn cleanup_worktree(repo_path: &Path, worktree_path: &Path) -> Result<()> {
 }
 
 pub fn delete_branch(repo_path: &Path, branch: &str) -> Result<()> {
-    git(repo_path, &["branch", "-D", branch])?;
+    // Safe delete only: an unmerged branch is evidence, not trash.
+    git(repo_path, &["branch", "-d", branch])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("kernel-wt-{}-{}", label, uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@test")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@test")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {:?} failed", args);
+    }
+
+    fn make_repo(label: &str) -> PathBuf {
+        let dir = temp_dir(label);
+        git_ok(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+        git_ok(&dir, &["add", "-A"]);
+        git_ok(&dir, &["commit", "-qm", "initial"]);
+        dir
+    }
+
+    #[test]
+    fn prepare_uses_stored_base_not_moved_ref() {
+        let repo = make_repo("base-pin");
+        let home = temp_dir("base-pin-home");
+        let pinned = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        // Source advances after creation; HEAD no longer the base.
+        std::fs::write(repo.join("later.txt"), "later\n").unwrap();
+        git_ok(&repo, &["add", "-A"]);
+        git_ok(&repo, &["commit", "-qm", "later"]);
+        let prepared = prepare_worktree(
+            &home,
+            &repo,
+            "task_aaaaaaaa",
+            "run_bbbbbbbb",
+            Some("HEAD"),
+            Some(&pinned),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(prepared.base_commit.as_deref(), Some(pinned.as_str()));
+        assert!(
+            !prepared.workspace_path.join("later.txt").exists(),
+            "worktree must start at pinned base, not moved HEAD"
+        );
+    }
+
+    #[test]
+    fn reuse_rejects_switched_branch_and_foreign_repo() {
+        let repo = make_repo("reuse");
+        let home = temp_dir("reuse-home");
+        let prepared = prepare_worktree(
+            &home,
+            &repo,
+            "task_aaaaaaaa",
+            "run_cccccccc",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let wt = prepared.workspace_path.clone();
+        let branch = prepared.branch_name.clone().unwrap();
+        // Same identity: reuse ok.
+        let again = prepare_worktree(
+            &home,
+            &repo,
+            "task_aaaaaaaa",
+            "run_cccccccc",
+            None,
+            prepared.base_commit.as_deref(),
+            Some(&wt.display().to_string()),
+            Some(&branch),
+        )
+        .unwrap();
+        assert!(again.reused);
+        // Switched branch: refused.
+        git_ok(&wt, &["checkout", "-qb", "someone-elses-branch"]);
+        let err = prepare_worktree(
+            &home,
+            &repo,
+            "task_aaaaaaaa",
+            "run_cccccccc",
+            None,
+            prepared.base_commit.as_deref(),
+            Some(&wt.display().to_string()),
+            Some(&branch),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("refusing reuse"), "{err:#}");
+        // Foreign repo at recorded path shape: refused.
+        let other = make_repo("reuse-other");
+        let err = prepare_worktree(
+            &home,
+            &repo,
+            "task_aaaaaaaa",
+            "run_dddddddd",
+            None,
+            None,
+            Some(&other.display().to_string()),
+            Some("harness/aaaaaaaa-dddddddd"),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("refusing"), "{err:#}");
+    }
+
+    #[test]
+    fn diff_covers_committed_and_untracked_symlink_target_only() {
+        let repo = make_repo("diff");
+        let base = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        // Agent commits a change (incl. a path with spaces and a
+        // tracked secret-like file).
+        std::fs::write(repo.join("committed file.txt"), "committed\n").unwrap();
+        std::fs::write(repo.join(".env"), "TOKEN=should-not-leak\n").unwrap();
+        git_ok(&repo, &["add", "-A"]);
+        git_ok(&repo, &["commit", "-qm", "agent work"]);
+        // Uncommitted tracked change.
+        std::fs::write(repo.join("README.md"), "changed\n").unwrap();
+        // Untracked symlink to a secret outside the repo.
+        let secret = temp_dir("diff-secret").join("id_test");
+        std::fs::write(&secret, "PRIVATE-KEY-MATERIAL").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, repo.join("notes.txt")).unwrap();
+
+        let capture = capture_diff(&repo, Some(&base), 1024 * 1024);
+        let patch = String::from_utf8_lossy(&capture.patch).to_string();
+        assert!(
+            capture
+                .changed_files
+                .iter()
+                .any(|f| f == "committed file.txt"),
+            "committed file with spaces in changed list: {:?}",
+            capture.changed_files
+        );
+        assert!(capture.changed_files.iter().any(|f| f == "README.md"));
+        assert!(capture.changed_files.iter().any(|f| f == "notes.txt"));
+        assert!(
+            patch.contains("committed file.txt") && patch.contains("+committed"),
+            "applyable base patch includes committed change:\n{patch}"
+        );
+        assert!(patch.contains("+changed"), "uncommitted change in patch");
+        assert!(
+            !patch.contains("should-not-leak"),
+            "tracked secret-like content excluded from patch"
+        );
+        assert!(
+            !patch.contains("PRIVATE-KEY-MATERIAL"),
+            "untracked symlink content never read through link"
+        );
+        let untracked = capture.summary["untracked"].as_array().unwrap();
+        let link = untracked.iter().find(|u| u["path"] == "notes.txt").unwrap();
+        assert_eq!(link["content_included"], false);
+        assert!(link["symlink_target"].as_str().unwrap().contains("id_test"));
+        assert!(capture.summary["excluded_secret_like_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == ".env"));
+        assert!(capture.summary["committed_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "committed file.txt"));
+    }
 }
