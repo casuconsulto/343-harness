@@ -32,10 +32,37 @@ pub struct KernelInner {
     pub last_recovery: Mutex<Value>,
 }
 
-#[derive(Clone)]
 pub struct Kernel {
     pub inner: Arc<KernelInner>,
     scheduler: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Live Kernel clones sharing this instance. Dropping the
+    /// last one shuts the instance down and releases the
+    /// single-instance lock (B3).
+    clones: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Clone for Kernel {
+    fn clone(&self) -> Self {
+        self.clones
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self {
+            inner: self.inner.clone(),
+            scheduler: self.scheduler.clone(),
+            clones: self.clones.clone(),
+        }
+    }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        if self
+            .clones
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
+            self.shutdown();
+        }
+    }
 }
 
 pub struct KernelBuilder {
@@ -74,6 +101,10 @@ impl KernelBuilder {
     }
     pub fn build(self) -> Result<Kernel> {
         let home = self.home.unwrap_or_else(resolve_state_home);
+        // KernelStore::open takes the exclusive instance lock
+        // before migrating (B3); a second kernel on the same
+        // home fails here naming the holder, and boot recovery
+        // below only ever runs under the lock.
         let store = KernelStore::open(&home, Redactor::new(self.known_secrets))?;
         let boot_id = new_id("boot");
         let recovery = store.recover(&boot_id)?;
@@ -99,6 +130,7 @@ impl KernelBuilder {
                 last_recovery: Mutex::new(recovery),
             }),
             scheduler: Arc::new(Mutex::new(None)),
+            clones: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
         })
     }
 }
@@ -117,6 +149,14 @@ impl Kernel {
     }
 
     pub fn start(&self) {
+        // Re-acquire the instance lock if a previous shutdown
+        // released it (B3). If another kernel took the home in
+        // the meantime, do not start a second scheduler against
+        // it.
+        if let Err(e) = self.inner.store.acquire_instance_lock() {
+            tracing::error!("kernel not started: {e:#}");
+            return;
+        }
         let mut guard = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_some() {
             return;
@@ -128,8 +168,11 @@ impl Kernel {
     }
 
     /// Stop scheduler and executor tasks without touching durable
-    /// state. Used on shutdown and by restart tests: the next boot's
-    /// recovery reconciles whatever was active.
+    /// state, then release the single-instance lock (B3).
+    /// Shutdown is terminal for this instance: a successor
+    /// kernel may open the same home immediately, and its boot
+    /// recovery reconciles whatever was active. Restarting this
+    /// same Kernel via `start` re-acquires the lock first.
     pub fn shutdown(&self) {
         if let Some(handle) = self
             .scheduler
@@ -143,6 +186,16 @@ impl Kernel {
         for (_, handle) in active.drain() {
             handle.abort();
         }
+        drop(active);
+        self.inner.store.release_instance_lock();
+    }
+
+    /// Read-only store open for `--direct` inspection (B3): no
+    /// instance lock, no directory/DB creation, no migrations.
+    /// Safe to run while a daemon kernel holds the home; writes
+    /// through it fail at the sqlite layer.
+    pub fn open_read_only_store(home: &Path) -> Result<KernelStore> {
+        KernelStore::open_read_only(home, Redactor::new(Vec::new()))
     }
 
     fn wake(&self) {
@@ -154,6 +207,14 @@ impl Kernel {
         req: &CreateTaskRequest,
         idempotency_key: Option<&str>,
     ) -> std::result::Result<crate::store::CreatedTask, StoreError> {
+        // Idempotency replay before workspace validation (M11):
+        // a retry after the repo moved returns the original
+        // task, not a validation error.
+        if let Some(key) = idempotency_key {
+            if let Some(replayed) = self.inner.store.create_task_replay(req, key)? {
+                return Ok(replayed);
+            }
+        }
         // Validate workspace target up front so preparation failures
         // are clear at creation, not discovered mid-run.
         let mut repo_key = None;
@@ -209,7 +270,18 @@ impl Kernel {
     }
 
     pub fn cancel_run(&self, run_id: &str) -> std::result::Result<RunRow, StoreError> {
-        let run = self.inner.store.request_cancel(run_id, "human")?;
+        self.cancel_run_with_key(run_id, None)
+    }
+
+    pub fn cancel_run_with_key(
+        &self,
+        run_id: &str,
+        idempotency_key: Option<&str>,
+    ) -> std::result::Result<RunRow, StoreError> {
+        let run = self
+            .inner
+            .store
+            .request_cancel_with_key(run_id, "human", idempotency_key)?;
         if let Some(token) = self
             .inner
             .cancels
@@ -234,10 +306,47 @@ impl Kernel {
         idempotency_key: Option<&str>,
         fresh_worktree: bool,
     ) -> std::result::Result<(RunRow, bool), StoreError> {
-        let result = self
-            .inner
-            .store
-            .queue_resume_run(run_id, idempotency_key, fresh_worktree)?;
+        self.resume_run_with_options(run_id, idempotency_key, fresh_worktree, false)
+    }
+
+    /// Resume with the B4 guard; `force` additionally allows
+    /// succeeded_verified / failed_verification sources. Live
+    /// sources reject regardless of force.
+    pub fn resume_run_with_options(
+        &self,
+        run_id: &str,
+        idempotency_key: Option<&str>,
+        fresh_worktree: bool,
+        force: bool,
+    ) -> std::result::Result<(RunRow, bool), StoreError> {
+        let result = self.inner.store.queue_resume_run_with_options(
+            run_id,
+            idempotency_key,
+            fresh_worktree,
+            force,
+        )?;
+        self.wake();
+        Ok(result)
+    }
+
+    /// Queue a new run for a task (POST /api/tasks/{id}/runs):
+    /// same guard as resume, and `from_run_id` must belong to
+    /// the task.
+    pub fn queue_run_for_task(
+        &self,
+        task_id: &str,
+        from_run_id: Option<&str>,
+        idempotency_key: Option<&str>,
+        fresh_worktree: bool,
+        force: bool,
+    ) -> std::result::Result<(RunRow, bool), StoreError> {
+        let result = self.inner.store.queue_run_for_task(
+            task_id,
+            from_run_id,
+            idempotency_key,
+            fresh_worktree,
+            force,
+        )?;
         self.wake();
         Ok(result)
     }
@@ -253,17 +362,47 @@ impl Kernel {
         grant_for: &str,
         grant_expires_at_ms: Option<i64>,
     ) -> std::result::Result<ApprovalRow, StoreError> {
+        self.decide_approval_with_key(
+            approval_id,
+            approve,
+            decided_by,
+            note,
+            grant_scope,
+            grant_for,
+            grant_expires_at_ms,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_approval_with_key(
+        &self,
+        approval_id: &str,
+        approve: bool,
+        decided_by: &str,
+        note: Option<&str>,
+        grant_scope: Option<GrantScope>,
+        grant_for: &str,
+        grant_expires_at_ms: Option<i64>,
+        idempotency_key: Option<&str>,
+    ) -> std::result::Result<ApprovalRow, StoreError> {
         // Default scope: the requested scope when approving without
-        // an explicit narrower one.
+        // an explicit narrower one. A corrupt requested scope is
+        // an error, not a silent empty grant.
         let scope = match (approve, grant_scope) {
-            (true, None) => self
-                .inner
-                .store
-                .get_approval(approval_id)?
-                .and_then(|a| serde_json::from_str(&a.requested_scope_json).ok()),
+            (true, None) => match self.inner.store.get_approval(approval_id)? {
+                Some(approval) => Some(
+                    serde_json::from_str(&approval.requested_scope_json).map_err(|e| {
+                        StoreError::Other(anyhow!(
+                            "approval {approval_id} requested_scope_json is corrupt: {e}"
+                        ))
+                    })?,
+                ),
+                None => None,
+            },
             (_, scope) => scope,
         };
-        let approval = self.inner.store.decide_approval(
+        let approval = self.inner.store.decide_approval_with_key(
             approval_id,
             approve,
             decided_by,
@@ -271,30 +410,37 @@ impl Kernel {
             scope,
             grant_for,
             grant_expires_at_ms,
+            idempotency_key,
         )?;
         self.wake();
         Ok(approval)
     }
 
+    /// Revoke a grant by id (event appended by the store).
+    /// Returns false when the grant does not exist or was
+    /// already revoked.
+    pub fn revoke_grant(&self, grant_id: &str) -> std::result::Result<bool, StoreError> {
+        let revoked = self.inner.store.revoke_grant(grant_id)?;
+        if revoked {
+            self.wake();
+        }
+        Ok(revoked)
+    }
+
     pub fn message_run(&self, run_id: &str, message: &str) -> std::result::Result<i64, StoreError> {
-        let run = self
+        self.message_run_with_key(run_id, message, None)
+    }
+
+    pub fn message_run_with_key(
+        &self,
+        run_id: &str,
+        message: &str,
+        idempotency_key: Option<&str>,
+    ) -> std::result::Result<i64, StoreError> {
+        let seq = self
             .inner
             .store
-            .get_run(run_id)?
-            .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
-        if run_is_terminal(&run.status) {
-            return Err(StoreError::InvalidTransition(format!(
-                "run {run_id} is {} (terminal); resume it instead of messaging",
-                run.status
-            )));
-        }
-        let seq = self.inner.store.append_event(
-            Some(&run.task_id),
-            Some(run_id),
-            "message.user",
-            "human",
-            json!({"content": message, "queued": true}),
-        )?;
+            .message_run(run_id, message, "human", idempotency_key)?;
         self.wake();
         Ok(seq)
     }

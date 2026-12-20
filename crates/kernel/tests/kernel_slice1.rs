@@ -264,6 +264,7 @@ fn task_request(prompt: &str, repo: &Path) -> CreateTaskRequest {
         grants: Vec::new(),
         seed_session_json: None,
         session_id: None,
+        ..CreateTaskRequest::default()
     }
 }
 
@@ -692,4 +693,875 @@ async fn shell_tool_linux_and_large_output() {
     assert_eq!(result["exit_code"], json!(0));
     assert!(!result["artifacts"].as_array().unwrap().is_empty());
     kernel.shutdown();
+}
+
+// ---------- lane B review-fix regression tests ----------
+
+use kernel::store::{KernelStore, StoreError};
+
+fn open_store(label: &str) -> (PathBuf, KernelStore) {
+    let home = temp_dir(label);
+    let store = KernelStore::open(&home, kernel::Redactor::default()).unwrap();
+    (home, store)
+}
+
+fn store_req(prompt: &str) -> CreateTaskRequest {
+    CreateTaskRequest {
+        prompt: prompt.to_string(),
+        repo_path: Some("/tmp".to_string()),
+        ..CreateTaskRequest::default()
+    }
+}
+
+fn future_ms() -> i64 {
+    kernel::model::now_ms() + 3_600_000
+}
+
+fn write_scope(path: &str) -> GrantScope {
+    GrantScope {
+        tool_name: Some("write_file".to_string()),
+        risk_class: Some("workspace_write".to_string()),
+        path: Some(path.to_string()),
+        ..Default::default()
+    }
+}
+
+fn sql(home: &Path, statement: &str) {
+    let conn = rusqlite::Connection::open(home.join("kernel.sqlite3")).unwrap();
+    conn.execute_batch(statement).unwrap();
+}
+
+#[test]
+fn b3_second_kernel_same_home_fails_drop_releases() {
+    let home = temp_dir("home-lock");
+    let kernel = Kernel::builder(fake_router())
+        .home(home.clone())
+        .build()
+        .unwrap();
+    let err = Kernel::builder(fake_router())
+        .home(home.clone())
+        .build()
+        .err()
+        .expect("second kernel on same home must fail");
+    let message = format!("{err:#}");
+    assert!(message.contains("already holds"), "{message}");
+    assert!(
+        message.contains(&std::process::id().to_string()),
+        "error names holder pid: {message}"
+    );
+    // Read-only open coexists with the lock holder.
+    let ro = Kernel::open_read_only_store(&home).unwrap();
+    assert!(ro.is_read_only());
+    assert!(ro.health_counts().is_ok());
+    assert!(
+        ro.create_task(&store_req("nope"), None, None, None)
+            .is_err(),
+        "read-only store must not write"
+    );
+    drop(ro);
+    // Drop (last clone) releases the lock.
+    drop(kernel);
+    let kernel2 = Kernel::builder(fake_router())
+        .home(home.clone())
+        .build()
+        .unwrap();
+    kernel2.shutdown();
+    drop(kernel2);
+    // Read-only open of a missing home creates nothing.
+    let missing = temp_dir("home-missing").join("nope");
+    assert!(KernelStore::open_read_only(&missing, kernel::Redactor::default()).is_err());
+    assert!(!missing.exists());
+}
+
+#[test]
+fn b4_resume_status_guard() {
+    let (_home, store) = open_store("home-resume-guard");
+    // Live sources always reject.
+    for status in [
+        "queued",
+        "preparing",
+        "running",
+        "waiting_approval",
+        "verifying",
+    ] {
+        let created = store
+            .create_task(&store_req(status), None, None, None)
+            .unwrap();
+        if status != "queued" {
+            store
+                .transition_run(&created.run.id, status, "kernel", "test", json!({}))
+                .unwrap();
+        }
+        let err = store
+            .queue_resume_run_with_options(&created.run.id, None, false, true)
+            .err()
+            .unwrap_or_else(|| panic!("resume of {status} must reject even with force"));
+        assert!(
+            matches!(err, StoreError::InvalidTransition(_)),
+            "{status}: {err}"
+        );
+    }
+    // Resumable without force.
+    for status in [
+        "interrupted",
+        "needs_attention",
+        "cancelled",
+        "succeeded_unverified",
+        "failed",
+    ] {
+        let created = store
+            .create_task(&store_req(status), None, None, None)
+            .unwrap();
+        store
+            .transition_run(&created.run.id, status, "kernel", "test", json!({}))
+            .unwrap();
+        let (resumed, _) = store
+            .queue_resume_run(&created.run.id, None, false)
+            .unwrap_or_else(|e| panic!("resume of {status} should pass: {e}"));
+        assert_eq!(resumed.status, "queued");
+        // Double resume: the queued retry blocks a second one.
+        let err = store
+            .queue_resume_run(&created.run.id, None, false)
+            .err()
+            .expect("double resume must reject");
+        assert!(matches!(err, StoreError::InvalidTransition(_)), "{err}");
+    }
+    // Terminal-verified statuses need force.
+    for status in ["succeeded_verified", "failed_verification"] {
+        let created = store
+            .create_task(&store_req(status), None, None, None)
+            .unwrap();
+        store
+            .transition_run(&created.run.id, status, "kernel", "test", json!({}))
+            .unwrap();
+        let err = store
+            .queue_resume_run(&created.run.id, None, false)
+            .err()
+            .unwrap_or_else(|| panic!("resume of {status} without force must reject"));
+        assert!(matches!(err, StoreError::InvalidTransition(_)), "{err}");
+        let (resumed, _) = store
+            .queue_resume_run_with_options(&created.run.id, None, false, true)
+            .unwrap();
+        assert_eq!(resumed.status, "queued");
+    }
+    // Resume alongside another live run of the task rejects.
+    let created = store
+        .create_task(&store_req("other-live"), None, None, None)
+        .unwrap();
+    store
+        .transition_run(&created.run.id, "interrupted", "kernel", "test", json!({}))
+        .unwrap();
+    let (retry, _) = store
+        .queue_resume_run(&created.run.id, None, false)
+        .unwrap();
+    store
+        .transition_run(&retry.id, "interrupted", "kernel", "test", json!({}))
+        .unwrap();
+    // Queue a run from the retry, then try the original again.
+    store.queue_resume_run(&retry.id, None, false).unwrap();
+    assert!(store
+        .queue_resume_run(&created.run.id, None, false)
+        .is_err());
+    // from_run_id must belong to the task.
+    let other = store
+        .create_task(&store_req("other-task"), None, None, None)
+        .unwrap();
+    let err = store
+        .queue_run_for_task(&created.task.id, Some(&other.run.id), None, false, false)
+        .err()
+        .expect("cross-task from_run_id must reject");
+    assert!(matches!(err, StoreError::Validation(_)), "{err}");
+}
+
+#[test]
+fn b4_resume_carries_cumulative_usage() {
+    let (_home, store) = open_store("home-usage-carry");
+    let created = store
+        .create_task(&store_req("usage"), None, None, None)
+        .unwrap();
+    store
+        .update_run_fields(
+            &created.run.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("{\"model_steps\": 7, \"estimated_cost_usd\": 1.5}"),
+        )
+        .unwrap();
+    store
+        .transition_run(&created.run.id, "interrupted", "kernel", "test", json!({}))
+        .unwrap();
+    let (resumed, _) = store
+        .queue_resume_run(&created.run.id, None, false)
+        .unwrap();
+    assert!(resumed.usage_json.contains("\"model_steps\": 7"));
+}
+
+#[test]
+fn h9_cancel_atomic_and_idempotent() {
+    let (_home, store) = open_store("home-cancel-atomic");
+    // Queued: direct transition + pending approval cancelled.
+    let created = store
+        .create_task(&store_req("cancel-queued"), None, None, None)
+        .unwrap();
+    let approval = store
+        .create_approval(
+            &created.task.id,
+            &created.run.id,
+            None,
+            "tool",
+            "write",
+            json!({}),
+            &write_scope("/tmp/ws"),
+            None,
+        )
+        .unwrap();
+    let cancelled = store.request_cancel(&created.run.id, "human").unwrap();
+    assert_eq!(cancelled.status, "cancelled");
+    assert_eq!(
+        store.get_approval(&approval.id).unwrap().unwrap().status,
+        "cancelled"
+    );
+    // Deciding a cancelled approval refuses and mints no grant.
+    let err = store
+        .decide_approval(
+            &approval.id,
+            true,
+            "test",
+            None,
+            Some(write_scope("/tmp/ws")),
+            "task",
+            Some(future_ms()),
+        )
+        .err()
+        .expect("decide after cancel must refuse");
+    assert!(matches!(err, StoreError::InvalidTransition(_)), "{err}");
+    assert!(store
+        .grants_for(&created.task.id, &created.run.id)
+        .unwrap()
+        .is_empty());
+    // Duplicate cancel: no second event.
+    store.request_cancel(&created.run.id, "human").unwrap();
+    let events = store.events_after(0, Some(&created.run.id), 100).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == "run.cancel_requested")
+            .count(),
+        1
+    );
+    // needs_attention / interrupted / waiting_approval cancel directly.
+    for status in ["needs_attention", "interrupted", "waiting_approval"] {
+        let created = store
+            .create_task(&store_req(status), None, None, None)
+            .unwrap();
+        store
+            .transition_run(&created.run.id, status, "kernel", "test", json!({}))
+            .unwrap();
+        let cancelled = store.request_cancel(&created.run.id, "human").unwrap();
+        assert_eq!(cancelled.status, "cancelled", "{status}");
+    }
+    // Active run: flag only, duplicate adds no event, pending
+    // approval cancelled and undecidable.
+    let created = store
+        .create_task(&store_req("cancel-active"), None, None, None)
+        .unwrap();
+    store
+        .transition_run(&created.run.id, "running", "kernel", "test", json!({}))
+        .unwrap();
+    let approval = store
+        .create_approval(
+            &created.task.id,
+            &created.run.id,
+            None,
+            "tool",
+            "write",
+            json!({}),
+            &write_scope("/tmp/ws"),
+            None,
+        )
+        .unwrap();
+    let flagged = store.request_cancel(&created.run.id, "human").unwrap();
+    assert_eq!(flagged.status, "running");
+    assert!(flagged.cancel_requested);
+    store.request_cancel(&created.run.id, "human").unwrap();
+    let events = store.events_after(0, Some(&created.run.id), 100).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == "run.cancel_requested")
+            .count(),
+        1
+    );
+    assert_eq!(
+        store.get_approval(&approval.id).unwrap().unwrap().status,
+        "cancelled"
+    );
+    assert!(store
+        .decide_approval(&approval.id, true, "test", None, None, "once", None)
+        .is_err());
+}
+
+#[test]
+fn h9_recover_reconciles_queued_cancel_requested() {
+    let (_home, store) = open_store("home-cancel-recover");
+    let created = store
+        .create_task(&store_req("stuck"), None, None, None)
+        .unwrap();
+    store
+        .transition_run(&created.run.id, "running", "kernel", "test", json!({}))
+        .unwrap();
+    store.request_cancel(&created.run.id, "human").unwrap();
+    // Simulate the legacy crash window: flagged but back in queued.
+    store
+        .transition_run(&created.run.id, "queued", "kernel", "test", json!({}))
+        .unwrap();
+    let report = store.recover("boot-test").unwrap();
+    assert_eq!(report["reconciled_cancels"], json!(1));
+    assert_eq!(
+        store.get_run(&created.run.id).unwrap().unwrap().status,
+        "cancelled"
+    );
+    // Claim also reconciles, and commits even when nothing is
+    // claimable afterwards.
+    let created = store
+        .create_task(&store_req("stuck-2"), None, None, None)
+        .unwrap();
+    store
+        .transition_run(&created.run.id, "running", "kernel", "test", json!({}))
+        .unwrap();
+    store.request_cancel(&created.run.id, "human").unwrap();
+    store
+        .transition_run(&created.run.id, "queued", "kernel", "test", json!({}))
+        .unwrap();
+    assert!(store
+        .claim_next_run("w", "boot", 60_000, 4)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store.get_run(&created.run.id).unwrap().unwrap().status,
+        "cancelled"
+    );
+}
+
+#[test]
+fn h11_one_live_run_per_session() {
+    let (_home, store) = open_store("home-session");
+    let mut req = store_req("first");
+    req.session_id = Some("session-1".to_string());
+    let first = store.create_task(&req, None, None, None).unwrap();
+    let err = store
+        .create_task(&req, None, None, None)
+        .err()
+        .expect("second live run for session must reject");
+    match err {
+        StoreError::SessionConflict { active_run_id, .. } => {
+            assert_eq!(active_run_id, first.run.id);
+        }
+        other => panic!("expected SessionConflict, got {other}"),
+    }
+    // After the first run leaves live statuses, create passes.
+    store.request_cancel(&first.run.id, "human").unwrap();
+    store.create_task(&req, None, None, None).unwrap();
+}
+
+#[test]
+fn h2_grant_expiry_subset_revoke_expire() {
+    let (home, store) = open_store("home-grants");
+    // Task grants without expiry reject; with expiry pass.
+    let mut req = store_req("grants");
+    req.grants = vec![GrantScope {
+        capability: Some("existing_checkout_write".to_string()),
+        path: Some("/tmp".to_string()),
+        ..Default::default()
+    }];
+    let err = store.create_task(&req, None, None, None).err().unwrap();
+    assert!(matches!(err, StoreError::Validation(_)), "{err}");
+    req.grant_expires_at_ms = Some(future_ms());
+    let created = store.create_task(&req, None, None, None).unwrap();
+    let grants = store.grants_for(&created.task.id, &created.run.id).unwrap();
+    assert_eq!(grants.len(), 1);
+    assert!(grants[0].expires_at_ms.is_some());
+    // Empty scope rejects even with expiry.
+    let mut req = store_req("empty-scope");
+    req.grants = vec![GrantScope::default()];
+    req.grant_expires_at_ms = Some(future_ms());
+    assert!(store.create_task(&req, None, None, None).is_err());
+
+    // Approval-decision grants: wider scope, missing expiry,
+    // garbage grant_for all reject; narrower + expiry passes.
+    store
+        .transition_run(
+            &created.run.id,
+            "waiting_approval",
+            "kernel",
+            "test",
+            json!({}),
+        )
+        .unwrap();
+    let approval = store
+        .create_approval(
+            &created.task.id,
+            &created.run.id,
+            None,
+            "tool",
+            "write",
+            json!({}),
+            &write_scope("/tmp/ws"),
+            None,
+        )
+        .unwrap();
+    let err = store
+        .decide_approval(
+            &approval.id,
+            true,
+            "test",
+            None,
+            Some(write_scope("/tmp")),
+            "run",
+            Some(future_ms()),
+        )
+        .err()
+        .expect("wider path must reject");
+    assert!(matches!(err, StoreError::Validation(_)), "{err}");
+    let err = store
+        .decide_approval(
+            &approval.id,
+            true,
+            "test",
+            None,
+            Some(write_scope("/tmp/ws")),
+            "run",
+            None,
+        )
+        .err()
+        .expect("run grant without expiry must reject");
+    assert!(matches!(err, StoreError::Validation(_)), "{err}");
+    let err = store
+        .decide_approval(&approval.id, true, "test", None, None, "forever", None)
+        .err()
+        .expect("garbage grant scope string must reject");
+    assert!(matches!(err, StoreError::Validation(_)), "{err}");
+    let decided = store
+        .decide_approval(
+            &approval.id,
+            true,
+            "test",
+            None,
+            Some(write_scope("/tmp/ws/sub")),
+            "run",
+            Some(future_ms()),
+        )
+        .unwrap();
+    assert_eq!(decided.status, "approved");
+    let grants = store.grants_for(&created.task.id, &created.run.id).unwrap();
+    assert_eq!(grants.len(), 2);
+    let approval_grant = grants.iter().find(|g| g.source == "approval").unwrap();
+    // Revoke appends an event exactly once.
+    assert!(store.revoke_grant(&approval_grant.id).unwrap());
+    assert!(!store.revoke_grant(&approval_grant.id).unwrap());
+    let events = store.events_after(0, Some(&created.run.id), 200).unwrap();
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "grant.revoked").count(),
+        1
+    );
+    assert!(events.iter().any(|e| e.kind == "grant.created"));
+    // Expiry sweep events exactly once.
+    sql(
+        &home,
+        &format!(
+            "UPDATE grants SET expires_at_ms = 1 WHERE id = '{}'",
+            grants[0].id
+        ),
+    );
+    assert_eq!(store.expire_grants().unwrap(), vec![grants[0].id.clone()]);
+    assert!(store.expire_grants().unwrap().is_empty());
+    // Task-grant expiry events carry the task, not a run.
+    let events = store.events_after(0, None, 500).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == "grant.expired" && e.payload["grant_id"] == json!(grants[0].id))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn m11_idempotency_cancel_decide_message() {
+    let (_home, store) = open_store("home-idempotency");
+    let created = store
+        .create_task(&store_req("idem"), None, None, None)
+        .unwrap();
+    // Message: replay returns original seq, no duplicate event.
+    let seq = store
+        .message_run(&created.run.id, "hello", "human", Some("msg-1"))
+        .unwrap();
+    let replay = store
+        .message_run(&created.run.id, "hello", "human", Some("msg-1"))
+        .unwrap();
+    assert_eq!(seq, replay);
+    assert!(store
+        .message_run(&created.run.id, "different", "human", Some("msg-1"))
+        .is_err());
+    let events = store.events_after(0, Some(&created.run.id), 100).unwrap();
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "message.user").count(),
+        1
+    );
+    // Decide: replay ok, conflicting reuse rejects.
+    store
+        .transition_run(
+            &created.run.id,
+            "waiting_approval",
+            "kernel",
+            "test",
+            json!({}),
+        )
+        .unwrap();
+    let approval = store
+        .create_approval(
+            &created.task.id,
+            &created.run.id,
+            None,
+            "tool",
+            "write",
+            json!({}),
+            &write_scope("/tmp/ws"),
+            None,
+        )
+        .unwrap();
+    let decided = store
+        .decide_approval_with_key(
+            &approval.id,
+            true,
+            "test",
+            None,
+            None,
+            "once",
+            None,
+            Some("decide-1"),
+        )
+        .unwrap();
+    assert_eq!(decided.status, "approved");
+    let replay = store
+        .decide_approval_with_key(
+            &approval.id,
+            true,
+            "test",
+            None,
+            None,
+            "once",
+            None,
+            Some("decide-1"),
+        )
+        .unwrap();
+    assert_eq!(replay.status, "approved");
+    assert!(store
+        .decide_approval_with_key(
+            &approval.id,
+            false,
+            "test",
+            None,
+            None,
+            "once",
+            None,
+            Some("decide-1"),
+        )
+        .is_err());
+    // Cancel: replay ok, key reuse on another run conflicts.
+    let cancelled = store
+        .request_cancel_with_key(&created.run.id, "human", Some("cancel-1"))
+        .unwrap();
+    assert_eq!(cancelled.status, "cancelled");
+    let replay = store
+        .request_cancel_with_key(&created.run.id, "human", Some("cancel-1"))
+        .unwrap();
+    assert_eq!(replay.id, created.run.id);
+    let other = store
+        .create_task(&store_req("other"), None, None, None)
+        .unwrap();
+    assert!(store
+        .request_cancel_with_key(&other.run.id, "human", Some("cancel-1"))
+        .is_err());
+}
+
+#[tokio::test]
+async fn m11_create_replay_before_repo_validation() {
+    let home = temp_dir("home-replay-first");
+    let repo = make_repo("repo-replay-first");
+    let kernel = make_kernel(&home);
+    let req = task_request("say hi", &repo);
+    let created = kernel.create_task(&req, Some("key-replay")).unwrap();
+    wait_for_status(&kernel, &created.run.id, &["succeeded_unverified"]).await;
+    // Repo vanishes; a retry must still replay the original.
+    std::fs::remove_dir_all(&repo).unwrap();
+    let replay = kernel.create_task(&req, Some("key-replay")).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.task.id, created.task.id);
+    kernel.shutdown();
+}
+
+#[test]
+fn m14_claim_exclusivity_and_no_head_of_line_block() {
+    let (_home, store) = open_store("home-claim");
+    // Existing-checkout: exclusive per workspace.
+    let workspace = temp_dir("shared-checkout");
+    let mut req = store_req("checkout-1");
+    req.workspace_mode = WorkspaceMode::ExistingCheckout;
+    req.repo_path = Some(workspace.display().to_string());
+    let first = store.create_task(&req, None, Some("repo-x"), None).unwrap();
+    let second = store.create_task(&req, None, Some("repo-x"), None).unwrap();
+    let claimed = store
+        .claim_next_run("w", "boot", 60_000, 4)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, first.run.id);
+    assert!(
+        store
+            .claim_next_run("w", "boot", 60_000, 4)
+            .unwrap()
+            .is_none(),
+        "second writer in same checkout must not claim"
+    );
+    assert!(!store.writing_slot_available(&second.run.id, 4).unwrap());
+    store
+        .transition_run(
+            &first.run.id,
+            "succeeded_unverified",
+            "kernel",
+            "test",
+            json!({}),
+        )
+        .unwrap();
+    let claimed = store
+        .claim_next_run("w", "boot", 60_000, 4)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, second.run.id);
+    store
+        .transition_run(
+            &second.run.id,
+            "succeeded_unverified",
+            "kernel",
+            "test",
+            json!({}),
+        )
+        .unwrap();
+
+    // Shared workspace (worktree mode, no repo_key): exclusive.
+    let mut req = store_req("shared-1");
+    req.repo_path = Some(workspace.display().to_string());
+    let first = store.create_task(&req, None, None, None).unwrap();
+    store.create_task(&req, None, None, None).unwrap();
+    let claimed = store
+        .claim_next_run("w", "boot", 60_000, 4)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, first.run.id);
+    assert!(store
+        .claim_next_run("w", "boot", 60_000, 4)
+        .unwrap()
+        .is_none());
+    store
+        .transition_run(
+            &first.run.id,
+            "succeeded_unverified",
+            "kernel",
+            "test",
+            json!({}),
+        )
+        .unwrap();
+    let claimed = store
+        .claim_next_run("w", "boot", 60_000, 4)
+        .unwrap()
+        .unwrap();
+    store
+        .transition_run(
+            &claimed.id,
+            "succeeded_unverified",
+            "kernel",
+            "test",
+            json!({}),
+        )
+        .unwrap();
+
+    // Head-of-line: 65 repo-capped runs queued ahead of one
+    // claimable run from another repo.
+    let (_home2, store) = open_store("home-claim-hol");
+    for i in 0..66 {
+        store
+            .create_task(
+                &store_req(&format!("capped-{i}")),
+                None,
+                Some("repo-a"),
+                None,
+            )
+            .unwrap();
+    }
+    let claimable = store
+        .create_task(&store_req("claimable"), None, Some("repo-b"), None)
+        .unwrap();
+    let first = store
+        .claim_next_run("w", "boot", 60_000, 1)
+        .unwrap()
+        .unwrap();
+    assert_ne!(first.id, claimable.run.id);
+    let second = store
+        .claim_next_run("w", "boot", 60_000, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.id, claimable.run.id);
+}
+
+#[test]
+fn m15_migration_downgrade_and_checksum_policy() {
+    // Newer DB refuses.
+    let (home, store) = open_store("home-migrate-newer");
+    drop(store);
+    sql(
+        &home,
+        "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(2, 0, 'future')",
+    );
+    let err = KernelStore::open(&home, kernel::Redactor::default())
+        .err()
+        .expect("newer schema must refuse");
+    assert!(format!("{err:#}").contains("newer"), "{err:#}");
+    assert!(KernelStore::open_read_only(&home, kernel::Redactor::default()).is_err());
+
+    // Checksum mismatch with intact schema: forward-migration
+    // acceptance with recorded update + event.
+    let (home, store) = open_store("home-migrate-checksum");
+    drop(store);
+    sql(
+        &home,
+        "UPDATE schema_migrations SET checksum = 'deadbeef' WHERE version = 1",
+    );
+    let store = KernelStore::open(&home, kernel::Redactor::default()).unwrap();
+    assert_eq!(store.schema_version(), 1);
+    assert_eq!(store.health_counts().unwrap()["schema_version"], json!(1));
+    let events = store.events_after(0, None, 100).unwrap();
+    assert!(events.iter().any(|e| e.kind == "schema.checksum_updated"));
+    drop(store);
+    let conn = rusqlite::Connection::open(home.join("kernel.sqlite3")).unwrap();
+    let checksum: String = conn
+        .query_row(
+            "SELECT checksum FROM schema_migrations WHERE version = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_ne!(checksum, "deadbeef");
+
+    // Checksum mismatch with damaged schema: refuse.
+    let (home, store) = open_store("home-migrate-corrupt");
+    drop(store);
+    sql(
+        &home,
+        "UPDATE schema_migrations SET checksum = 'deadbeef' WHERE version = 1; DROP TABLE grants;",
+    );
+    assert!(KernelStore::open(&home, kernel::Redactor::default()).is_err());
+}
+
+#[test]
+fn m16_checkpoint_sha_verified() {
+    let (home, store) = open_store("home-checkpoint");
+    let created = store
+        .create_task(&store_req("ckpt"), None, None, None)
+        .unwrap();
+    store
+        .save_checkpoint(&created.run.id, &created.task.id, "{\"messages\":[]}")
+        .unwrap();
+    assert_eq!(
+        store.load_checkpoint(&created.run.id).unwrap().as_deref(),
+        Some("{\"messages\":[]}")
+    );
+    sql(
+        &home,
+        &format!(
+            "UPDATE run_checkpoints SET session_json = 'tampered' WHERE run_id = '{}'",
+            created.run.id
+        ),
+    );
+    let err = store.load_checkpoint(&created.run.id).err().unwrap();
+    assert!(matches!(err, StoreError::CheckpointCorrupt { .. }), "{err}");
+    // Resume refuses to copy a corrupt checkpoint.
+    store
+        .transition_run(&created.run.id, "interrupted", "kernel", "test", json!({}))
+        .unwrap();
+    let err = store
+        .queue_resume_run(&created.run.id, None, false)
+        .err()
+        .unwrap();
+    assert!(matches!(err, StoreError::CheckpointCorrupt { .. }), "{err}");
+}
+
+#[test]
+fn m9_model_validation_and_routing_plumbing() {
+    // deny_unknown_fields: the B5 `command` typo fails loudly.
+    assert!(serde_json::from_value::<VerificationSpec>(json!({
+        "name": "check", "command": "make test"
+    }))
+    .is_err());
+    assert!(serde_json::from_value::<CreateTaskRequest>(json!({
+        "prompt": "hi", "bogus_field": 1
+    }))
+    .is_err());
+    let (_home, store) = open_store("home-model");
+    // Invalid minimum_tier rejects at create, typed or in routing.
+    let mut req = store_req("tier");
+    req.minimum_tier = Some("Strong".to_string());
+    let err = store.create_task(&req, None, None, None).err().unwrap();
+    assert!(matches!(err, StoreError::Validation(_)), "{err}");
+    let mut req = store_req("tier2");
+    req.routing = json!({"minimum_tier": "bogus"});
+    assert!(store.create_task(&req, None, None, None).is_err());
+    // Typed routing fields merge into stored routing_json.
+    let mut req = store_req("routing");
+    req.minimum_tier = Some("strong".to_string());
+    req.allowed_entries = vec!["entry-a".to_string()];
+    req.denied_entries = vec!["entry-b".to_string()];
+    req.requires_vision = true;
+    req.minimum_context_tokens = Some(64_000);
+    req.max_attempts = Some(3);
+    req.requested_model = Some("model-x".to_string());
+    let created = store.create_task(&req, None, None, None).unwrap();
+    let routing: serde_json::Value = serde_json::from_str(&created.task.routing_json).unwrap();
+    assert_eq!(routing["minimum_tier"], json!("strong"));
+    assert_eq!(routing["allowed_entries"], json!(["entry-a"]));
+    assert_eq!(routing["denied_entries"], json!(["entry-b"]));
+    assert_eq!(routing["requires_vision"], json!(true));
+    assert_eq!(routing["minimum_context_tokens"], json!(64_000));
+    assert_eq!(routing["max_attempts"], json!(3));
+    assert_eq!(routing["requested_model"], json!("model-x"));
+    // Verification spec shape validated at create.
+    let mut req = store_req("verify-both");
+    req.verification = vec![VerificationSpec {
+        name: "both".into(),
+        argv: vec!["true".into()],
+        shell: Some("true".into()),
+        cwd: ".".into(),
+        timeout_secs: 30,
+        required: true,
+    }];
+    assert!(store.create_task(&req, None, None, None).is_err());
+    let mut req = store_req("verify-neither");
+    req.verification = vec![VerificationSpec {
+        name: "neither".into(),
+        argv: Vec::new(),
+        shell: None,
+        cwd: ".".into(),
+        timeout_secs: 30,
+        required: true,
+    }];
+    assert!(store.create_task(&req, None, None, None).is_err());
+    // Corrupt stored JSON fails parsing instead of defaulting.
+    assert!(parse_budget_json("{nope").is_err());
+    assert!(parse_verification_json("[{\"name\":1}]").is_err());
+    assert!(parse_routing_json("{\"minimum_tier\":\"bogus\"}").is_err());
+    assert!(parse_routing_json("{\"minimum_tier\":\"strong\"}").is_ok());
 }

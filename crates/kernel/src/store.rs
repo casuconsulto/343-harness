@@ -7,8 +7,9 @@ use crate::model::*;
 use crate::redact::Redactor;
 use crate::sha256::sha256_hex;
 use anyhow::{anyhow, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde_json::{json, Value};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -199,7 +200,27 @@ CREATE INDEX IF NOT EXISTS idx_verifications_run ON verifications(run_id, status
 pub enum StoreError {
     Conflict(String),
     NotFound(String),
+    /// State-machine guard rejected the command (B4/H9). The api
+    /// layer maps this to 409.
     InvalidTransition(String),
+    /// Caller input is invalid independent of current state
+    /// (M9/H2: bad minimum_tier, missing grant expiry, wider
+    /// decided scope, garbage grant scope string). Maps to 400.
+    Validation(String),
+    /// A run is already live for this session (H11). Carries the
+    /// active run id so the api layer can return it with the 409.
+    SessionConflict {
+        session_id: String,
+        active_run_id: String,
+        active_status: String,
+    },
+    /// Stored checkpoint bytes do not match their recorded
+    /// sha256 (M16). The executor turns this into
+    /// needs_attention; it must never silently start fresh.
+    CheckpointCorrupt {
+        run_id: String,
+        detail: String,
+    },
     Other(anyhow::Error),
 }
 
@@ -209,6 +230,18 @@ impl std::fmt::Display for StoreError {
             StoreError::Conflict(m) => write!(f, "conflict: {m}"),
             StoreError::NotFound(m) => write!(f, "not found: {m}"),
             StoreError::InvalidTransition(m) => write!(f, "invalid transition: {m}"),
+            StoreError::Validation(m) => write!(f, "validation: {m}"),
+            StoreError::SessionConflict {
+                session_id,
+                active_run_id,
+                active_status,
+            } => write!(
+                f,
+                "session {session_id} already has live run {active_run_id} ({active_status})"
+            ),
+            StoreError::CheckpointCorrupt { run_id, detail } => {
+                write!(f, "checkpoint for run {run_id} is corrupt: {detail}")
+            }
             StoreError::Other(e) => write!(f, "{e:#}"),
         }
     }
@@ -248,14 +281,152 @@ pub fn resolve_state_home() -> PathBuf {
     PathBuf::from(".harness")
 }
 
+/// Exclusive single-instance lock on `$HARNESS_HOME/kernel.lock`
+/// (B3). Held for the lifetime of a read-write `KernelStore`
+/// (and therefore of the `Kernel` built on it): boot recovery,
+/// the scheduler, and every executor assume exactly one kernel
+/// per state home, and this is what enforces it. A second
+/// read-write open fails naming the holder pid recorded in the
+/// lock file.
+///
+/// Unix: `flock(LOCK_EX|LOCK_NB)` on the lock file; the OS
+/// releases it when the holding process exits, however it exits,
+/// so there is no stale-lock state to reconcile. The file itself
+/// is never unlinked (unlinking would let a second process lock
+/// a fresh inode while the first still holds the old one).
+///
+/// Non-unix fallback: `create_new` (O_EXCL) lock file containing
+/// the holder pid, removed on drop. A crashed holder leaves the
+/// file behind; the error names the recorded pid and the path so
+/// a human can verify the pid is dead and remove it. Weaker than
+/// flock (no OS cleanup, pid reuse can mislead) — documented
+/// rather than silent.
+pub struct InstanceLock {
+    path: PathBuf,
+    #[allow(dead_code)]
+    file: std::fs::File,
+    holder_pid: u32,
+}
+
+impl InstanceLock {
+    pub fn acquire(home: &Path) -> Result<Self> {
+        let path = home.join("kernel.lock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&path)
+                .with_context(|| format!("open kernel lock {:?}", path))?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let holder = read_lock_holder(&mut file);
+                return Err(anyhow!(
+                    "another kernel already holds {} (holder pid {}); refusing to open a second kernel on this state home",
+                    path.display(),
+                    holder
+                        .map(|pid| pid.to_string())
+                        .unwrap_or_else(|| "unknown".to_string())
+                ));
+            }
+            write_lock_holder(&mut file);
+            set_owner_only(&path);
+            Ok(Self {
+                path,
+                file,
+                holder_pid: std::process::id(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            match std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    write_lock_holder(&mut file);
+                    Ok(Self {
+                        path,
+                        file,
+                        holder_pid: std::process::id(),
+                    })
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let holder = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|text| text.trim().parse::<u32>().ok());
+                    Err(anyhow!(
+                        "another kernel already holds {} (holder pid {}); if that pid is dead, remove the lock file and retry",
+                        path.display(),
+                        holder
+                            .map(|pid| pid.to_string())
+                            .unwrap_or_else(|| "unknown".to_string())
+                    ))
+                }
+                Err(e) => Err(e).with_context(|| format!("open kernel lock {:?}", path)),
+            }
+        }
+    }
+
+    pub fn holder_pid(&self) -> u32 {
+        self.holder_pid
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Only remove the file if it still names us; a human may
+        // have replaced it while diagnosing a stale lock.
+        if let Ok(text) = std::fs::read_to_string(&self.path) {
+            if text.trim() == self.holder_pid.to_string() {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+fn write_lock_holder(file: &mut std::fs::File) {
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = write!(file, "{}\n", std::process::id());
+    let _ = file.flush();
+}
+
+fn read_lock_holder(file: &mut std::fs::File) -> Option<u32> {
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    text.trim().parse().ok()
+}
+
 #[derive(Clone)]
 pub struct KernelStore {
     conn: Arc<Mutex<Connection>>,
     home: PathBuf,
     redactor: Redactor,
+    /// Single-instance lock, shared by clones. `None` for
+    /// read-only opens and after `release_instance_lock`.
+    instance_lock: Arc<Mutex<Option<InstanceLock>>>,
+    /// Actual schema version recorded in the DB (M15), not the
+    /// binary's constant.
+    db_schema_version: i64,
+    read_only: bool,
 }
 
 impl KernelStore {
+    /// Read-write open: creates the state home, takes the
+    /// exclusive instance lock (B3) *before* opening/migrating
+    /// the DB, so boot recovery in the caller only ever runs
+    /// under the lock. Fails if another kernel holds the home.
     pub fn open(home: &Path, redactor: Redactor) -> Result<Self> {
         std::fs::create_dir_all(home)
             .with_context(|| format!("create kernel state home {:?}", home))?;
@@ -263,6 +434,7 @@ impl KernelStore {
             std::fs::create_dir_all(home.join(sub))?;
         }
         set_owner_only(home);
+        let lock = InstanceLock::acquire(home)?;
         let db_path = home.join("kernel.sqlite3");
         let mut conn = Connection::open(&db_path)
             .with_context(|| format!("open kernel store {:?}", db_path))?;
@@ -272,16 +444,135 @@ impl KernelStore {
              PRAGMA busy_timeout=5000;
              PRAGMA synchronous=FULL;",
         )?;
-        Self::migrate(&mut conn)?;
+        let db_schema_version = Self::migrate(&mut conn)?;
         set_owner_only(&db_path);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             home: home.to_path_buf(),
             redactor,
+            instance_lock: Arc::new(Mutex::new(Some(lock))),
+            db_schema_version,
+            read_only: false,
         })
     }
 
-    fn migrate(conn: &mut Connection) -> Result<()> {
+    /// Read-only open for `--direct` inspection paths (B3): takes
+    /// no instance lock, creates no directories or DB, runs no
+    /// migrations, and opens sqlite read-only with query_only
+    /// set so writes fail instead of mutating a live kernel's
+    /// state. Fails if the home/DB does not exist or the DB
+    /// schema is newer than this binary (M15).
+    pub fn open_read_only(home: &Path, redactor: Redactor) -> Result<Self> {
+        let db_path = home.join("kernel.sqlite3");
+        if !db_path.is_file() {
+            return Err(anyhow!(
+                "no kernel store at {:?}; read-only open does not create one",
+                db_path
+            ));
+        }
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("open kernel store read-only {:?}", db_path))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             PRAGMA busy_timeout=5000;
+             PRAGMA query_only=ON;",
+        )?;
+        let db_schema_version = Self::check_db_version(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            home: home.to_path_buf(),
+            redactor,
+            instance_lock: Arc::new(Mutex::new(None)),
+            db_schema_version,
+            read_only: true,
+        })
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Pid recorded as holding the instance lock, when this
+    /// store holds it.
+    pub fn instance_lock_holder_pid(&self) -> Option<u32> {
+        self.instance_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|lock| lock.holder_pid())
+    }
+
+    /// Release the instance lock without dropping the store.
+    /// `Kernel::shutdown` calls this after aborting scheduler
+    /// and executor tasks: shutdown is terminal for the
+    /// instance, and releasing synchronously lets a successor
+    /// kernel open the same home without racing task teardown.
+    /// The store must not be used for writes afterwards.
+    pub fn release_instance_lock(&self) {
+        let mut guard = self.instance_lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    /// Re-acquire the instance lock after a release (kernel
+    /// restart in-process). No-op if already held; read-only
+    /// stores never take the lock.
+    pub fn acquire_instance_lock(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        let mut guard = self.instance_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(InstanceLock::acquire(&self.home)?);
+        }
+        Ok(())
+    }
+
+    /// Recorded DB schema version; refuses a DB newer than this
+    /// binary understands (M15 downgrade guard) and a DB with no
+    /// migration record at all.
+    fn check_db_version(conn: &Connection) -> Result<i64> {
+        let has_table: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_table {
+            return Err(anyhow!(
+                "kernel store has no schema_migrations table; not a migrated kernel DB, refusing to open"
+            ));
+        }
+        let version: Option<i64> =
+            conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })?;
+        let version = version
+            .ok_or_else(|| anyhow!("kernel store schema_migrations is empty; refusing to open"))?;
+        if version > SCHEMA_VERSION {
+            return Err(anyhow!(
+                "kernel store schema version {version} is newer than this binary supports ({SCHEMA_VERSION}); refusing to open a downgraded binary against it"
+            ));
+        }
+        Ok(version)
+    }
+
+    /// Apply/verify migrations. Returns the DB's recorded schema
+    /// version.
+    ///
+    /// Checksum policy (M15): a recorded checksum that differs
+    /// from the current migration literal is not automatically
+    /// corruption — the literal may have been edited
+    /// (whitespace/comments) or the schema moved forward. If
+    /// `PRAGMA integrity_check` passes and every expected schema
+    /// object (tables, columns, indexes) is present, the schema
+    /// is accepted as a forward migration: the recorded checksum
+    /// is updated and a `schema.checksum_updated` event records
+    /// old → new. If integrity or objects do not verify, the DB
+    /// is corrupt and open refuses. A DB recorded newer than
+    /// this binary always refuses (downgrade).
+    fn migrate(conn: &mut Connection) -> Result<i64> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations(
                version INTEGER PRIMARY KEY,
@@ -289,20 +580,84 @@ impl KernelStore {
                checksum TEXT NOT NULL
              );",
         )?;
-        let applied: Option<String> = conn
-            .query_row(
-                "SELECT checksum FROM schema_migrations WHERE version = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let recorded: Vec<(i64, String)> = {
+            let mut stmt =
+                conn.prepare("SELECT version, checksum FROM schema_migrations ORDER BY version")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        if let Some((max_version, _)) = recorded.last() {
+            if *max_version > SCHEMA_VERSION {
+                return Err(anyhow!(
+                    "kernel store schema version {max_version} is newer than this binary supports ({SCHEMA_VERSION}); refusing to open a downgraded binary against it"
+                ));
+            }
+        }
         let checksum = sha256_hex(MIGRATION_1.as_bytes());
-        match applied {
-            Some(existing) if existing == checksum => Ok(()),
-            Some(_) => Err(anyhow!(
-                "kernel schema migration 1 checksum mismatch; refusing to open"
-            )),
+        match recorded.iter().find(|(version, _)| *version == 1) {
+            Some((_, existing)) if *existing == checksum => Ok(SCHEMA_VERSION),
+            Some((_, existing)) => {
+                Self::verify_schema_objects(conn).map_err(|detail| {
+                    anyhow!(
+                        "kernel schema migration 1 checksum mismatch and schema does not verify ({detail}); refusing to open corrupt store"
+                    )
+                })?;
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "UPDATE schema_migrations SET checksum = ?1 WHERE version = 1",
+                    params![checksum],
+                )?;
+                insert_schema_event_tx(
+                    &tx,
+                    "schema.checksum_updated",
+                    json!({
+                        "version": 1,
+                        "previous_checksum": existing,
+                        "checksum": checksum,
+                        "reason": "forward migration: integrity_check passed and schema objects verified",
+                    }),
+                )?;
+                tx.commit()?;
+                tracing::warn!(
+                    "kernel schema migration 1 checksum updated after forward-migration verification"
+                );
+                Ok(SCHEMA_VERSION)
+            }
             None => {
+                // No record: either a fresh DB, or tables exist
+                // without a migration row (interrupted first
+                // open under an older binary). Existing verified
+                // objects are adopted with a recorded checksum;
+                // anything else is created from scratch.
+                let has_tasks: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if has_tasks {
+                    Self::verify_schema_objects(conn).map_err(|detail| {
+                        anyhow!(
+                            "kernel store has schema objects but no migration record and they do not verify ({detail}); refusing to open"
+                        )
+                    })?;
+                    let tx = conn.transaction()?;
+                    tx.execute(
+                        "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(1, ?1, ?2)",
+                        params![now_ms(), checksum],
+                    )?;
+                    insert_schema_event_tx(
+                        &tx,
+                        "schema.checksum_updated",
+                        json!({
+                            "version": 1,
+                            "previous_checksum": Value::Null,
+                            "checksum": checksum,
+                            "reason": "adopted existing verified schema with no migration record",
+                        }),
+                    )?;
+                    tx.commit()?;
+                    return Ok(SCHEMA_VERSION);
+                }
                 let tx = conn.transaction()?;
                 tx.execute_batch(MIGRATION_1)?;
                 tx.execute(
@@ -310,9 +665,62 @@ impl KernelStore {
                     params![now_ms(), checksum],
                 )?;
                 tx.commit()?;
-                Ok(())
+                Ok(SCHEMA_VERSION)
             }
         }
+    }
+
+    /// Verify the live schema contains everything migration 1
+    /// declares (superset allowed: forward-migrated DBs may carry
+    /// extra columns/objects) and sqlite integrity holds.
+    fn verify_schema_objects(conn: &Connection) -> std::result::Result<(), String> {
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if integrity != "ok" {
+            return Err(format!("integrity_check: {integrity}"));
+        }
+        // Expected shape derived from the migration literal
+        // itself, applied to a scratch in-memory DB, so the
+        // check can never drift from the migration.
+        let expected = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        expected
+            .execute_batch(MIGRATION_1)
+            .map_err(|e| e.to_string())?;
+        let expected_objects: Vec<(String, String)> = {
+            let mut stmt = expected
+                .prepare(
+                    "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<std::result::Result<_, _>>()
+                .map_err(|e: rusqlite::Error| e.to_string())?
+        };
+        for (kind, name) in &expected_objects {
+            let present: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)",
+                    params![kind, name],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if !present {
+                return Err(format!("missing {kind} {name}"));
+            }
+            if kind == "table" {
+                let expected_cols = table_columns(&expected, name)?;
+                let actual_cols = table_columns(conn, name)?;
+                for col in &expected_cols {
+                    if !actual_cols.contains(col) {
+                        return Err(format!("table {name} missing column {col}"));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn home(&self) -> &Path {
@@ -323,8 +731,9 @@ impl KernelStore {
         &self.redactor
     }
 
+    /// Actual schema version recorded in the DB (M15).
     pub fn schema_version(&self) -> i64 {
-        SCHEMA_VERSION
+        self.db_schema_version
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -375,6 +784,29 @@ impl KernelStore {
         tx.commit()?;
         Ok(seq)
     }
+}
+
+fn table_columns(conn: &Connection, table: &str) -> std::result::Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<std::result::Result<_, _>>()
+        .map_err(|e: rusqlite::Error| e.to_string())
+}
+
+/// Event insert usable during migration, before a KernelStore
+/// (and its redactor) exists. Payloads here are static schema
+/// facts, never user content.
+fn insert_schema_event_tx(tx: &Transaction, kind: &str, payload: Value) -> Result<()> {
+    tx.execute(
+        "INSERT INTO events(id, task_id, run_id, kind, schema_version, actor_kind, actor_id, payload_json, created_at_ms)
+         VALUES(?1, NULL, NULL, ?2, 1, 'kernel', NULL, ?3, ?4)",
+        params![new_id("evt"), kind, payload.to_string(), now_ms()],
+    )?;
+    Ok(())
 }
 
 fn set_owner_only(path: &Path) {
@@ -467,11 +899,255 @@ pub struct CreatedTask {
     pub replayed: bool,
 }
 
+/// Idempotency command lookup inside a transaction (M11).
+/// Returns the stored response when `key` was already used for
+/// exactly this request; conflicts when the key was used for a
+/// different request. Callers check this *before* any other
+/// validation so a retry replays the original result even if
+/// the world (repo path, run status) has since moved.
+fn command_replay_tx(
+    tx: &Transaction,
+    key: &str,
+    request_hash: &str,
+) -> StoreResult<Option<Value>> {
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT request_sha256, response_json FROM commands WHERE idempotency_key = ?1",
+            params![key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match existing {
+        None => Ok(None),
+        Some((hash, _)) if hash != request_hash => Err(StoreError::Conflict(format!(
+            "idempotency key '{key}' was used with a different request"
+        ))),
+        Some((_, response_json)) => Ok(Some(
+            serde_json::from_str(&response_json).unwrap_or(Value::Null),
+        )),
+    }
+}
+
+fn command_record_tx(
+    tx: &Transaction,
+    key: &str,
+    kind: &str,
+    target_id: Option<&str>,
+    request_hash: &str,
+    response: Value,
+) -> StoreResult<()> {
+    tx.execute(
+        "INSERT INTO commands(idempotency_key, command_kind, target_id, request_sha256, response_json, created_at_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        params![key, kind, target_id, request_hash, response.to_string(), now_ms()],
+    )?;
+    Ok(())
+}
+
+fn command_hash(parts: &[&str]) -> String {
+    sha256_hex(parts.join("\u{1f}").as_bytes())
+}
+
+/// Reject degenerate grant scopes at mint time (H2): an empty
+/// scope is a wildcard under any matching semantics, and an
+/// empty path matches everything under prefix rules.
+fn validate_grant_scope(scope: &GrantScope) -> StoreResult<()> {
+    if scope.tool_name.is_none()
+        && scope.risk_class.is_none()
+        && scope.path.is_none()
+        && scope.network_destination.is_none()
+        && scope.max_estimated_cost_usd.is_none()
+        && scope.capability.is_none()
+    {
+        return Err(StoreError::Validation(
+            "grant scope is empty; an empty scope would match everything".into(),
+        ));
+    }
+    if let Some(path) = &scope.path {
+        if path.trim().is_empty() {
+            return Err(StoreError::Validation(
+                "grant scope path must not be empty".into(),
+            ));
+        }
+    }
+    if let Some(cap) = scope.max_estimated_cost_usd {
+        if !cap.is_finite() || cap < 0.0 {
+            return Err(StoreError::Validation(
+                "grant scope max_estimated_cost_usd must be finite and non-negative".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Run/task grants minted through the store must expire (H2).
+fn require_grant_expiry(expires_at_ms: Option<i64>, what: &str) -> StoreResult<i64> {
+    match expires_at_ms {
+        None => Err(StoreError::Validation(format!(
+            "{what} requires an expiry (grant_expires_at_ms); grants do not live forever"
+        ))),
+        Some(exp) if exp <= now_ms() => Err(StoreError::Validation(format!(
+            "{what} expiry {exp} is not in the future"
+        ))),
+        Some(exp) => Ok(exp),
+    }
+}
+
+/// Validate a create request's typed fields (M9/H2). Runs after
+/// idempotency replay, before any row is written; every failure
+/// is a 400-able Validation error, never a silent downgrade.
+fn validate_create_request(req: &CreateTaskRequest) -> StoreResult<()> {
+    let routing = req.merged_routing();
+    if !routing.is_object() {
+        return Err(StoreError::Validation(
+            "routing must be a JSON object".into(),
+        ));
+    }
+    if let Some(tier) = routing.get("minimum_tier") {
+        match tier.as_str() {
+            Some(t) if valid_minimum_tier(t) => {}
+            _ => {
+                return Err(StoreError::Validation(format!(
+                    "invalid minimum_tier {tier}; expected one of {MINIMUM_TIERS:?}"
+                )))
+            }
+        }
+    }
+    for key in ["allowed_entries", "denied_entries"] {
+        if let Some(value) = routing.get(key) {
+            let ok = value
+                .as_array()
+                .map(|items| items.iter().all(|item| item.is_string()))
+                .unwrap_or(false);
+            if !ok {
+                return Err(StoreError::Validation(format!(
+                    "routing.{key} must be an array of strings"
+                )));
+            }
+        }
+    }
+    if let Some(value) = routing.get("requires_vision") {
+        if !value.is_boolean() {
+            return Err(StoreError::Validation(
+                "routing.requires_vision must be a boolean".into(),
+            ));
+        }
+    }
+    for key in ["minimum_context_tokens", "max_attempts"] {
+        if let Some(value) = routing.get(key) {
+            match value.as_u64() {
+                Some(n) if n > 0 => {}
+                _ => {
+                    return Err(StoreError::Validation(format!(
+                        "routing.{key} must be a positive integer"
+                    )))
+                }
+            }
+        }
+    }
+    if let Some(value) = routing.get("requested_model") {
+        match value.as_str() {
+            Some(model) if !model.trim().is_empty() => {}
+            _ => {
+                return Err(StoreError::Validation(
+                    "routing.requested_model must be a non-empty string".into(),
+                ))
+            }
+        }
+    }
+    for spec in &req.verification {
+        if spec.name.trim().is_empty() {
+            return Err(StoreError::Validation(
+                "verification spec name must not be empty".into(),
+            ));
+        }
+        let has_argv = !spec.argv.is_empty();
+        let has_shell = spec
+            .shell
+            .as_deref()
+            .map(|shell| !shell.trim().is_empty())
+            .unwrap_or(false);
+        if has_argv == has_shell {
+            return Err(StoreError::Validation(format!(
+                "verification spec '{}' must set exactly one of argv or shell",
+                spec.name
+            )));
+        }
+    }
+    if let Some(cap) = req.budget.max_estimated_cost_usd {
+        if !cap.is_finite() || cap < 0.0 {
+            return Err(StoreError::Validation(
+                "budget.max_estimated_cost_usd must be finite and non-negative".into(),
+            ));
+        }
+    }
+    if !req.grants.is_empty() {
+        require_grant_expiry(req.grant_expires_at_ms, "task grants")?;
+        for scope in &req.grants {
+            validate_grant_scope(scope)?;
+        }
+    }
+    Ok(())
+}
+
+/// The live run for a session inside a transaction, if any
+/// (H11). Callers hold the store mutex via the transaction, and
+/// the instance lock excludes other processes, so check-then-
+/// insert here is race-free.
+fn live_run_for_session_tx(tx: &Transaction, session_id: &str) -> StoreResult<Option<RunRow>> {
+    Ok(tx
+        .query_row(
+            "SELECT * FROM runs WHERE session_id = ?1 AND status IN ('queued','preparing','running','waiting_approval','verifying') ORDER BY created_at_ms DESC LIMIT 1",
+            params![session_id],
+            run_from_row,
+        )
+        .optional()?)
+}
+
+fn session_conflict(session_id: &str, active: &RunRow) -> StoreError {
+    StoreError::SessionConflict {
+        session_id: session_id.to_string(),
+        active_run_id: active.id.clone(),
+        active_status: active.status.clone(),
+    }
+}
+
 impl KernelStore {
+    fn create_request_hash(req: &CreateTaskRequest) -> String {
+        sha256_hex(serde_json::to_string(req).unwrap_or_default().as_bytes())
+    }
+
+    /// Idempotency replay for create, checked before repo/workspace
+    /// validation in the kernel facade (M11): a retry after the
+    /// repo moved still returns the original task.
+    pub fn create_task_replay(
+        &self,
+        req: &CreateTaskRequest,
+        idempotency_key: &str,
+    ) -> StoreResult<Option<CreatedTask>> {
+        let request_hash = Self::create_request_hash(req);
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let Some(resp) = command_replay_tx(&tx, idempotency_key, &request_hash)? else {
+            return Ok(None);
+        };
+        let task_id = resp["task_id"].as_str().unwrap_or_default().to_string();
+        let run_id = resp["run_id"].as_str().unwrap_or_default().to_string();
+        let task =
+            get_task_tx(&tx, &task_id)?.ok_or_else(|| StoreError::NotFound(task_id.clone()))?;
+        let run = get_run_tx(&tx, &run_id)?.ok_or_else(|| StoreError::NotFound(run_id.clone()))?;
+        Ok(Some(CreatedTask {
+            task,
+            run,
+            event_seq: resp["event_seq"].as_i64().unwrap_or(0),
+            replayed: true,
+        }))
+    }
+
     /// Create task + first run + events + initial grants/checkpoint
     /// in one transaction. Idempotency key with same payload replays
     /// the original; same key with different payload conflicts
-    /// (spec §8.1, S1-02).
+    /// (spec §8.1, S1-02). One live run per session_id is enforced
+    /// inside the transaction (H11).
     pub fn create_task(
         &self,
         req: &CreateTaskRequest,
@@ -479,24 +1155,11 @@ impl KernelStore {
         repo_key: Option<&str>,
         base_commit: Option<&str>,
     ) -> StoreResult<CreatedTask> {
-        let request_hash = sha256_hex(serde_json::to_string(req).unwrap_or_default().as_bytes());
+        let request_hash = Self::create_request_hash(req);
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         if let Some(key) = idempotency_key {
-            let existing: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT request_sha256, response_json FROM commands WHERE idempotency_key = ?1",
-                    params![key],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            if let Some((hash, response_json)) = existing {
-                if hash != request_hash {
-                    return Err(StoreError::Conflict(format!(
-                        "idempotency key '{key}' was used with a different request"
-                    )));
-                }
-                let resp: Value = serde_json::from_str(&response_json).unwrap_or(Value::Null);
+            if let Some(resp) = command_replay_tx(&tx, key, &request_hash)? {
                 let task_id = resp["task_id"].as_str().unwrap_or_default().to_string();
                 let run_id = resp["run_id"].as_str().unwrap_or_default().to_string();
                 let task = get_task_tx(&tx, &task_id)?
@@ -511,10 +1174,19 @@ impl KernelStore {
                 });
             }
         }
+        validate_create_request(req)?;
+        if let Some(session_id) = &req.session_id {
+            if let Some(active) = live_run_for_session_tx(&tx, session_id)? {
+                return Err(session_conflict(session_id, &active));
+            }
+        }
         let now = now_ms();
         let task_id = new_id("task");
         let run_id = new_id("run");
-        let routing_json = self.redactor.redact_value(&req.routing).to_string();
+        let routing_json = self
+            .redactor
+            .redact_value(&req.merged_routing())
+            .to_string();
         let budget_json = serde_json::to_string(&req.budget).unwrap_or_else(|_| "{}".into());
         let verification_json =
             serde_json::to_string(&req.verification).unwrap_or_else(|_| "[]".into());
@@ -524,7 +1196,7 @@ impl KernelStore {
             params![
                 task_id,
                 idempotency_key,
-                req.title,
+                req.title.as_deref().map(|t| self.redactor.redact(t)),
                 self.redactor.redact(&req.prompt),
                 req.source_kind,
                 req.source_ref,
@@ -554,14 +1226,30 @@ impl KernelStore {
             ],
         )?;
         for scope in &req.grants {
+            let grant_id = new_id("grant");
             tx.execute(
-                "INSERT INTO grants(id, task_id, run_id, scope_json, source, created_at_ms) VALUES(?1, ?2, NULL, ?3, 'cli', ?4)",
+                "INSERT INTO grants(id, task_id, run_id, scope_json, source, expires_at_ms, created_at_ms) VALUES(?1, ?2, NULL, ?3, 'cli', ?4, ?5)",
                 params![
-                    new_id("grant"),
+                    grant_id,
                     task_id,
                     serde_json::to_string(scope).unwrap_or_else(|_| "{}".into()),
+                    req.grant_expires_at_ms,
                     now
                 ],
+            )?;
+            self.append_event_tx(
+                &tx,
+                Some(&task_id),
+                Some(&run_id),
+                "grant.created",
+                "human",
+                None,
+                json!({
+                    "grant_id": grant_id,
+                    "scope": scope,
+                    "source": "cli",
+                    "expires_at_ms": req.grant_expires_at_ms,
+                }),
             )?;
         }
         if let Some(session_json) = &req.seed_session_json {
@@ -599,15 +1287,13 @@ impl KernelStore {
             json!({"attempt_index": 0, "priority": req.priority}),
         )?;
         if let Some(key) = idempotency_key {
-            tx.execute(
-                "INSERT INTO commands(idempotency_key, command_kind, target_id, request_sha256, response_json, created_at_ms) VALUES(?1, 'create_task', ?2, ?3, ?4, ?5)",
-                params![
-                    key,
-                    task_id,
-                    request_hash,
-                    json!({"task_id": task_id, "run_id": run_id, "event_seq": seq}).to_string(),
-                    now
-                ],
+            command_record_tx(
+                &tx,
+                key,
+                "create_task",
+                Some(&task_id),
+                &request_hash,
+                json!({"task_id": task_id, "run_id": run_id, "event_seq": seq}),
             )?;
         }
         let task = get_task_tx(&tx, &task_id)?.expect("just inserted");
@@ -867,16 +1553,38 @@ impl KernelStore {
         Ok(seq)
     }
 
+    /// Load a checkpoint, verifying the stored sha256 (M16).
+    /// A mismatch is a typed `CheckpointCorrupt` error: callers
+    /// must surface needs_attention, never silently start a
+    /// fresh session over lost history.
     pub fn load_checkpoint(&self, run_id: &str) -> StoreResult<Option<String>> {
         let conn = self.lock();
-        Ok(conn
+        let row: Option<(String, String)> = conn
             .query_row(
-                "SELECT session_json FROM run_checkpoints WHERE run_id = ?1",
+                "SELECT session_json, session_sha256 FROM run_checkpoints WHERE run_id = ?1",
                 params![run_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()?)
+            .optional()?;
+        match row {
+            None => Ok(None),
+            Some((session_json, recorded_sha)) => {
+                verify_checkpoint_sha(run_id, &session_json, &recorded_sha)?;
+                Ok(Some(session_json))
+            }
+        }
     }
+}
+
+fn verify_checkpoint_sha(run_id: &str, session_json: &str, recorded_sha: &str) -> StoreResult<()> {
+    let actual = sha256_hex(session_json.as_bytes());
+    if actual != recorded_sha {
+        return Err(StoreError::CheckpointCorrupt {
+            run_id: run_id.to_string(),
+            detail: format!("session_sha256 mismatch (recorded {recorded_sha}, actual {actual})"),
+        });
+    }
+    Ok(())
 }
 
 fn derive_task_status(run_status: &str) -> &str {
@@ -909,9 +1617,306 @@ fn get_run_tx(tx: &Transaction, id: &str) -> StoreResult<Option<RunRow>> {
         .optional()?)
 }
 
+/// Writing-capacity bucket for a run (M14). Worktree runs cap
+/// per repo; existing-checkout and shared-workspace runs are
+/// exclusive per canonical workspace path — two writers in one
+/// checkout is the one-writer violation regardless of repo cap.
+/// Read-only runs take no bucket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WritingBucket {
+    Repo(String),
+    Workspace(String),
+}
+
+fn canonical_path_key(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| path.to_string())
+}
+
+fn writing_bucket(
+    workspace_mode: &str,
+    repo_key: Option<&str>,
+    repo_path: Option<&str>,
+    workspace_path: Option<&str>,
+) -> Option<(WritingBucket, usize)> {
+    // (bucket, limit) with limit usize::MAX meaning "caller's
+    // per-repo cap".
+    match workspace_mode {
+        "read_only_shared" => None,
+        "existing_checkout" => {
+            let path = workspace_path.or(repo_path)?;
+            Some((WritingBucket::Workspace(canonical_path_key(path)), 1))
+        }
+        _ => match repo_key {
+            Some(key) => Some((WritingBucket::Repo(key.to_string()), usize::MAX)),
+            // Worktree mode without git = shared workspace:
+            // exclusive per canonical path.
+            None => {
+                let path = workspace_path.or(repo_path)?;
+                Some((WritingBucket::Workspace(canonical_path_key(path)), 1))
+            }
+        },
+    }
+}
+
+/// Buckets occupied by currently active writing runs
+/// (preparing/running/verifying), excluding one run.
+fn active_writing_buckets_tx(
+    tx: &Transaction,
+    exclude_run_id: Option<&str>,
+) -> StoreResult<Vec<WritingBucket>> {
+    let mut stmt = tx.prepare(
+        "SELECT r.id, r.workspace_path, t.workspace_mode, t.repo_key, t.repo_path
+         FROM runs r JOIN tasks t ON t.id = r.task_id
+         WHERE r.status IN ('preparing','running','verifying')",
+    )?;
+    let rows: Vec<(
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+    )> = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    drop(stmt);
+    let mut buckets = Vec::new();
+    for (run_id, workspace_path, mode, repo_key, repo_path) in rows {
+        if Some(run_id.as_str()) == exclude_run_id {
+            continue;
+        }
+        if let Some((bucket, _)) = writing_bucket(
+            &mode,
+            repo_key.as_deref(),
+            repo_path.as_deref(),
+            workspace_path.as_deref(),
+        ) {
+            buckets.push(bucket);
+        }
+    }
+    Ok(buckets)
+}
+
 impl KernelStore {
+    /// Cancel every pending approval for a run inside `tx`,
+    /// marking its tool call denied, with one event per approval
+    /// (H9). Returns how many were cancelled.
+    fn cancel_pending_approvals_tx(&self, tx: &Transaction, run: &RunRow) -> StoreResult<usize> {
+        let pending: Vec<(String, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, tool_call_id FROM approvals WHERE run_id = ?1 AND status = 'pending'",
+            )?;
+            let rows = stmt.query_map(params![run.id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let now = now_ms();
+        for (approval_id, tool_call_id) in &pending {
+            tx.execute(
+                "UPDATE approvals SET status = 'cancelled', decided_at_ms = ?1 WHERE id = ?2 AND status = 'pending'",
+                params![now, approval_id],
+            )?;
+            if let Some(tool_call_id) = tool_call_id {
+                tx.execute(
+                    "UPDATE tool_calls SET status = 'denied', finished_at_ms = ?1
+                     WHERE id = ?2 AND status = 'awaiting_approval'",
+                    params![now, tool_call_id],
+                )?;
+            }
+            self.append_event_tx(
+                tx,
+                Some(&run.task_id),
+                Some(&run.id),
+                "approval.cancelled",
+                "kernel",
+                None,
+                json!({"approval_id": approval_id, "reason": "run cancelled"}),
+            )?;
+        }
+        Ok(pending.len())
+    }
+
+    /// Transition a run inside an open transaction (status +
+    /// derived task status + event). Caller has already checked
+    /// the transition is legal for the run's current status.
+    fn transition_run_tx(
+        &self,
+        tx: &Transaction,
+        run: &RunRow,
+        new_status: &str,
+        actor_kind: &str,
+        reason: &str,
+        extra: Value,
+    ) -> StoreResult<()> {
+        let now = now_ms();
+        let finished = if run_is_terminal(new_status) {
+            Some(now)
+        } else {
+            run.finished_at_ms
+        };
+        tx.execute(
+            "UPDATE runs SET status = ?1, finished_at_ms = ?2 WHERE id = ?3",
+            params![new_status, finished, run.id],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET status = ?1, updated_at_ms = ?2, completed_at_ms = ?3 WHERE id = ?4",
+            params![
+                derive_task_status(new_status),
+                now,
+                if run_is_terminal(new_status) {
+                    Some(now)
+                } else {
+                    None
+                },
+                run.task_id
+            ],
+        )?;
+        let kind = match new_status {
+            "cancelled" => "run.cancelled",
+            "interrupted" => "run.interrupted",
+            s if run_is_terminal(s) => "run.finished",
+            _ => "run.status_changed",
+        };
+        let mut payload = json!({
+            "previous_status": run.status,
+            "new_status": new_status,
+            "reason": reason,
+        });
+        if let (Some(obj), Some(extra_obj)) = (payload.as_object_mut(), extra.as_object()) {
+            for (k, v) in extra_obj {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        self.append_event_tx(
+            tx,
+            Some(&run.task_id),
+            Some(&run.id),
+            kind,
+            actor_kind,
+            None,
+            payload,
+        )?;
+        Ok(())
+    }
+
+    /// Reconcile runs whose cancel was requested but whose
+    /// transition never landed (legacy rows, crash windows):
+    /// queued/waiting_approval/needs_attention/interrupted runs
+    /// with cancel_requested set become cancelled, pending
+    /// approvals cancelled with them (H9). Active runs are left
+    /// to their executor. Called from boot recovery and from
+    /// every claim; the scheduler may also call it directly.
+    fn reconcile_cancel_requested_tx(&self, tx: &Transaction) -> StoreResult<Vec<String>> {
+        let stuck: Vec<RunRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT * FROM runs WHERE cancel_requested = 1
+                   AND status IN ('queued','waiting_approval','needs_attention','interrupted')
+                 ORDER BY created_at_ms",
+            )?;
+            let rows = stmt.query_map([], run_from_row)?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut reconciled = Vec::new();
+        for run in &stuck {
+            self.cancel_pending_approvals_tx(tx, run)?;
+            self.transition_run_tx(
+                tx,
+                run,
+                "cancelled",
+                "kernel",
+                "cancel requested; reconciled",
+                json!({}),
+            )?;
+            reconciled.push(run.id.clone());
+        }
+        Ok(reconciled)
+    }
+
+    pub fn reconcile_cancel_requested(&self) -> StoreResult<Vec<String>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let reconciled = self.reconcile_cancel_requested_tx(&tx)?;
+        tx.commit()?;
+        Ok(reconciled)
+    }
+
+    /// Whether a writing slot is available for this run under
+    /// the per-repo cap / workspace exclusivity rules (M14).
+    /// The executor checks this before transitioning a
+    /// waiting_approval run back to running, so an approval
+    /// burst cannot exceed the writing limits that claim
+    /// enforces; if unavailable it should keep parking (or park
+    /// in needs_attention with the reason) rather than run.
+    pub fn writing_slot_available(
+        &self,
+        run_id: &str,
+        max_writing_per_repo: usize,
+    ) -> StoreResult<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let run = get_run_tx(&tx, run_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
+        let task = get_task_tx(&tx, &run.task_id)?
+            .ok_or_else(|| StoreError::NotFound(run.task_id.clone()))?;
+        let Some((bucket, limit)) = writing_bucket(
+            &task.workspace_mode,
+            task.repo_key.as_deref(),
+            task.repo_path.as_deref(),
+            run.workspace_path.as_deref(),
+        ) else {
+            return Ok(true);
+        };
+        let limit = if limit == usize::MAX {
+            max_writing_per_repo
+        } else {
+            limit
+        };
+        let occupied = active_writing_buckets_tx(&tx, Some(run_id))?
+            .iter()
+            .filter(|b| *b == &bucket)
+            .count();
+        Ok(occupied < limit)
+    }
+
+    /// Count of active writing runs in this run's bucket
+    /// (excluding itself), for health/diagnostics.
+    pub fn writing_active_count(&self, run_id: &str) -> StoreResult<i64> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let run = get_run_tx(&tx, run_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
+        let task = get_task_tx(&tx, &run.task_id)?
+            .ok_or_else(|| StoreError::NotFound(run.task_id.clone()))?;
+        let Some((bucket, _)) = writing_bucket(
+            &task.workspace_mode,
+            task.repo_key.as_deref(),
+            task.repo_path.as_deref(),
+            run.workspace_path.as_deref(),
+        ) else {
+            return Ok(0);
+        };
+        Ok(active_writing_buckets_tx(&tx, Some(run_id))?
+            .iter()
+            .filter(|b| *b == &bucket)
+            .count() as i64)
+    }
+
     /// Transactionally claim the next queued run honoring the
-    /// per-repo writing limit. Returns None when nothing claimable.
+    /// per-repo writing limit and existing-checkout/shared-
+    /// workspace exclusivity (M14). Candidates are scanned in
+    /// priority order in batches until one is claimable, so
+    /// capped runs never head-of-line block claimable ones
+    /// behind them. Returns None when nothing claimable.
     pub fn claim_next_run(
         &self,
         worker_id: &str,
@@ -921,65 +1926,80 @@ impl KernelStore {
     ) -> StoreResult<Option<RunRow>> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let mut stmt = tx.prepare(
-            "SELECT r.*, t.workspace_mode AS t_mode, t.repo_key AS t_repo_key
-             FROM runs r JOIN tasks t ON t.id = r.task_id
-             WHERE r.status = 'queued' AND r.cancel_requested = 0
-             ORDER BY r.priority DESC, r.created_at_ms ASC LIMIT 64",
-        )?;
-        let candidates: Vec<(RunRow, String, Option<String>)> = stmt
-            .query_map([], |row| {
-                Ok((
-                    run_from_row(row)?,
-                    row.get::<_, String>("t_mode")?,
-                    row.get::<_, Option<String>>("t_repo_key")?,
-                ))
-            })?
-            .collect::<std::result::Result<_, _>>()?;
-        drop(stmt);
-        for (run, mode, repo_key) in candidates {
-            if mode != "read_only_shared" {
-                if let Some(key) = &repo_key {
-                    let active_writing: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM runs r JOIN tasks t ON t.id = r.task_id
-                         WHERE t.repo_key = ?1 AND t.workspace_mode != 'read_only_shared'
-                           AND r.status IN ('preparing','running','verifying')",
-                        params![key],
-                        |row| row.get(0),
-                    )?;
-                    if active_writing as usize >= max_writing_per_repo {
+        self.reconcile_cancel_requested_tx(&tx)?;
+        let occupied = active_writing_buckets_tx(&tx, None)?;
+        let mut offset: i64 = 0;
+        loop {
+            let candidates: Vec<(RunRow, String, Option<String>, Option<String>)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT r.*, t.workspace_mode AS t_mode, t.repo_key AS t_repo_key, t.repo_path AS t_repo_path
+                     FROM runs r JOIN tasks t ON t.id = r.task_id
+                     WHERE r.status = 'queued' AND r.cancel_requested = 0
+                     ORDER BY r.priority DESC, r.created_at_ms ASC, r.rowid ASC LIMIT 64 OFFSET ?1",
+                )?;
+                let rows = stmt.query_map(params![offset], |row| {
+                    Ok((
+                        run_from_row(row)?,
+                        row.get::<_, String>("t_mode")?,
+                        row.get::<_, Option<String>>("t_repo_key")?,
+                        row.get::<_, Option<String>>("t_repo_path")?,
+                    ))
+                })?;
+                rows.collect::<std::result::Result<_, _>>()?
+            };
+            if candidates.is_empty() {
+                // Commit so cancel reconciliation above is not
+                // rolled back with the empty claim.
+                tx.commit()?;
+                return Ok(None);
+            }
+            let batch_len = candidates.len() as i64;
+            for (run, mode, repo_key, repo_path) in candidates {
+                if let Some((bucket, limit)) = writing_bucket(
+                    &mode,
+                    repo_key.as_deref(),
+                    repo_path.as_deref(),
+                    run.workspace_path.as_deref(),
+                ) {
+                    let limit = if limit == usize::MAX {
+                        max_writing_per_repo
+                    } else {
+                        limit
+                    };
+                    let count = occupied.iter().filter(|b| *b == &bucket).count();
+                    if count >= limit {
                         continue;
                     }
                 }
+                let now = now_ms();
+                let changed = tx.execute(
+                    "UPDATE runs SET status = 'preparing', worker_id = ?1, boot_id = ?2,
+                       lease_expires_at_ms = ?3, heartbeat_at_ms = ?4, started_at_ms = COALESCE(started_at_ms, ?4)
+                     WHERE id = ?5 AND status = 'queued' AND cancel_requested = 0",
+                    params![worker_id, boot_id, now + lease_ms, now, run.id],
+                )?;
+                if changed == 0 {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE tasks SET status = 'running', updated_at_ms = ?1 WHERE id = ?2",
+                    params![now, run.task_id],
+                )?;
+                self.append_event_tx(
+                    &tx,
+                    Some(&run.task_id),
+                    Some(&run.id),
+                    "run.claimed",
+                    "kernel",
+                    Some(worker_id),
+                    json!({"boot_id": boot_id, "lease_expires_at_ms": now + lease_ms}),
+                )?;
+                let claimed = get_run_tx(&tx, &run.id)?.expect("claimed");
+                tx.commit()?;
+                return Ok(Some(claimed));
             }
-            let now = now_ms();
-            let changed = tx.execute(
-                "UPDATE runs SET status = 'preparing', worker_id = ?1, boot_id = ?2,
-                   lease_expires_at_ms = ?3, heartbeat_at_ms = ?4, started_at_ms = COALESCE(started_at_ms, ?4)
-                 WHERE id = ?5 AND status = 'queued'",
-                params![worker_id, boot_id, now + lease_ms, now, run.id],
-            )?;
-            if changed == 0 {
-                continue;
-            }
-            tx.execute(
-                "UPDATE tasks SET status = 'running', updated_at_ms = ?1 WHERE id = ?2",
-                params![now, run.task_id],
-            )?;
-            self.append_event_tx(
-                &tx,
-                Some(&run.task_id),
-                Some(&run.id),
-                "run.claimed",
-                "kernel",
-                Some(worker_id),
-                json!({"boot_id": boot_id, "lease_expires_at_ms": now + lease_ms}),
-            )?;
-            let claimed = get_run_tx(&tx, &run.id)?.expect("claimed");
-            tx.commit()?;
-            return Ok(Some(claimed));
+            offset += batch_len;
         }
-        Ok(None)
     }
 
     pub fn heartbeat(&self, run_id: &str, lease_ms: i64) -> StoreResult<()> {
@@ -992,6 +2012,21 @@ impl KernelStore {
         Ok(())
     }
 
+    /// Heartbeat conditioned on boot + active status (H8): a
+    /// zombie executor from a previous boot, or one whose run
+    /// already left an active status, cannot extend the lease.
+    /// Returns whether the heartbeat landed.
+    pub fn heartbeat_for(&self, run_id: &str, boot_id: &str, lease_ms: i64) -> StoreResult<bool> {
+        let conn = self.lock();
+        let now = now_ms();
+        let changed = conn.execute(
+            "UPDATE runs SET heartbeat_at_ms = ?1, lease_expires_at_ms = ?2
+             WHERE id = ?3 AND boot_id = ?4 AND status IN ('preparing','running','verifying','waiting_approval')",
+            params![now, now + lease_ms, run_id, boot_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn active_run_count(&self) -> StoreResult<i64> {
         let conn = self.lock();
         Ok(conn.query_row(
@@ -1002,65 +2037,204 @@ impl KernelStore {
     }
 
     pub fn request_cancel(&self, run_id: &str, actor: &str) -> StoreResult<RunRow> {
-        let run = self
-            .get_run(run_id)?
+        self.request_cancel_with_key(run_id, actor, None)
+    }
+
+    /// Cancel a run atomically (H9): flag, event, direct
+    /// transition for queued/waiting_approval/needs_attention/
+    /// interrupted runs, and pending-approval cancellation all
+    /// commit in one transaction — no crash window leaves a
+    /// flagged-but-queued run or a live approval on a cancelled
+    /// run. Active runs get the flag + event; their executor
+    /// performs the terminal transition. Duplicate cancel is
+    /// idempotent: no second event. With an idempotency key
+    /// (M11), replay returns the original outcome and a key
+    /// reused for a different cancel conflicts.
+    pub fn request_cancel_with_key(
+        &self,
+        run_id: &str,
+        actor: &str,
+        idempotency_key: Option<&str>,
+    ) -> StoreResult<RunRow> {
+        let request_hash = command_hash(&["cancel_run", run_id, actor]);
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        if let Some(key) = idempotency_key {
+            if command_replay_tx(&tx, key, &request_hash)?.is_some() {
+                let run = get_run_tx(&tx, run_id)?
+                    .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
+                return Ok(run);
+            }
+        }
+        let run = get_run_tx(&tx, run_id)?
             .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
         if run_is_terminal(&run.status) {
+            if let Some(key) = idempotency_key {
+                command_record_tx(
+                    &tx,
+                    key,
+                    "cancel_run",
+                    Some(run_id),
+                    &request_hash,
+                    json!({"run_id": run_id, "status": run.status}),
+                )?;
+                tx.commit()?;
+            }
             return Ok(run);
         }
-        {
-            let conn = self.lock();
-            conn.execute(
-                "UPDATE runs SET cancel_requested = 1 WHERE id = ?1",
-                params![run_id],
-            )?;
+        if run.cancel_requested {
+            // Duplicate cancel of an active run: already flagged
+            // and evented; do not append a second event.
+            if let Some(key) = idempotency_key {
+                command_record_tx(
+                    &tx,
+                    key,
+                    "cancel_run",
+                    Some(run_id),
+                    &request_hash,
+                    json!({"run_id": run_id, "status": run.status}),
+                )?;
+                tx.commit()?;
+            }
+            return Ok(run);
         }
-        self.append_event(
+        tx.execute(
+            "UPDATE runs SET cancel_requested = 1 WHERE id = ?1",
+            params![run_id],
+        )?;
+        self.append_event_tx(
+            &tx,
             Some(&run.task_id),
             Some(run_id),
             "run.cancel_requested",
             actor,
-            json!({}),
+            None,
+            json!({"previous_status": run.status}),
         )?;
-        if run.status == "queued" {
-            return self.transition_run(
-                run_id,
+        self.cancel_pending_approvals_tx(&tx, &run)?;
+        let direct = matches!(
+            run.status.as_str(),
+            "queued" | "waiting_approval" | "needs_attention" | "interrupted"
+        );
+        if direct {
+            self.transition_run_tx(
+                &tx,
+                &run,
                 "cancelled",
                 actor,
-                "cancelled while queued",
+                "cancelled before executor finished",
                 json!({}),
-            );
+            )?;
         }
-        self.get_run(run_id)?
-            .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))
+        let updated = get_run_tx(&tx, run_id)?.expect("exists");
+        if let Some(key) = idempotency_key {
+            command_record_tx(
+                &tx,
+                key,
+                "cancel_run",
+                Some(run_id),
+                &request_hash,
+                json!({"run_id": run_id, "status": updated.status}),
+            )?;
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
-    /// Queue a retry/resume run linked to the previous run, copying
-    /// checkpoint + worktree/branch by default (spec §7.4, §7.6).
+    /// Queue a human message for a run (M11): terminal runs
+    /// reject, and an idempotency key makes a retried post
+    /// return the original event seq instead of duplicating the
+    /// message. Lookup happens before validation.
+    pub fn message_run(
+        &self,
+        run_id: &str,
+        message: &str,
+        actor: &str,
+        idempotency_key: Option<&str>,
+    ) -> StoreResult<i64> {
+        let request_hash = command_hash(&["message_run", run_id, actor, message]);
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        if let Some(key) = idempotency_key {
+            if let Some(resp) = command_replay_tx(&tx, key, &request_hash)? {
+                return Ok(resp["event_seq"].as_i64().unwrap_or(0));
+            }
+        }
+        let run = get_run_tx(&tx, run_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
+        if run_is_terminal(&run.status) {
+            return Err(StoreError::InvalidTransition(format!(
+                "run {run_id} is {} (terminal); resume it instead of messaging",
+                run.status
+            )));
+        }
+        let seq = self.append_event_tx(
+            &tx,
+            Some(&run.task_id),
+            Some(run_id),
+            "message.user",
+            actor,
+            None,
+            json!({"content": message, "queued": true}),
+        )?;
+        if let Some(key) = idempotency_key {
+            command_record_tx(
+                &tx,
+                key,
+                "message_run",
+                Some(run_id),
+                &request_hash,
+                json!({"run_id": run_id, "event_seq": seq}),
+            )?;
+        }
+        tx.commit()?;
+        Ok(seq)
+    }
+
     pub fn queue_resume_run(
         &self,
         from_run_id: &str,
         idempotency_key: Option<&str>,
         fresh_worktree: bool,
     ) -> StoreResult<(RunRow, bool)> {
-        let request_hash = sha256_hex(format!("resume:{from_run_id}:{fresh_worktree}").as_bytes());
+        self.queue_resume_run_with_options(from_run_id, idempotency_key, fresh_worktree, false)
+    }
+
+    /// Queue a retry/resume run linked to the previous run,
+    /// copying checkpoint + worktree/branch by default
+    /// (spec §7.4, §7.6), with the B4 status guard in the same
+    /// transaction:
+    /// - live source (queued/preparing/running/waiting_approval/
+    ///   verifying) always rejects — resuming it would put two
+    ///   executors in one worktree, force or not;
+    /// - succeeded_verified / failed_verification reject unless
+    ///   `force`;
+    /// - interrupted / needs_attention / cancelled /
+    ///   succeeded_unverified / failed are resumable;
+    /// - any other live run of the same task rejects (double
+    ///   resume, resume alongside a queued retry);
+    /// - a live run holding the copied session_id rejects with
+    ///   SessionConflict (H11).
+    /// Rejection is InvalidTransition (409). Idempotency replay
+    /// is checked before the guard. Cumulative usage carries to
+    /// the new run so budgets are durable per task across runs.
+    pub fn queue_resume_run_with_options(
+        &self,
+        from_run_id: &str,
+        idempotency_key: Option<&str>,
+        fresh_worktree: bool,
+        force: bool,
+    ) -> StoreResult<(RunRow, bool)> {
+        let request_hash = command_hash(&[
+            "resume_run",
+            from_run_id,
+            if fresh_worktree { "fresh" } else { "reuse" },
+            if force { "force" } else { "noforce" },
+        ]);
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         if let Some(key) = idempotency_key {
-            let existing: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT request_sha256, response_json FROM commands WHERE idempotency_key = ?1",
-                    params![key],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            if let Some((hash, response_json)) = existing {
-                if hash != request_hash {
-                    return Err(StoreError::Conflict(format!(
-                        "idempotency key '{key}' was used with a different request"
-                    )));
-                }
-                let resp: Value = serde_json::from_str(&response_json).unwrap_or(Value::Null);
+            if let Some(resp) = command_replay_tx(&tx, key, &request_hash)? {
                 let run_id = resp["run_id"].as_str().unwrap_or_default();
                 let run = get_run_tx(&tx, run_id)?
                     .ok_or_else(|| StoreError::NotFound(run_id.to_string()))?;
@@ -1069,6 +2243,142 @@ impl KernelStore {
         }
         let from = get_run_tx(&tx, from_run_id)?
             .ok_or_else(|| StoreError::NotFound(format!("run {from_run_id}")))?;
+        let result = self.queue_resume_tx(
+            &tx,
+            &from,
+            fresh_worktree,
+            force,
+            idempotency_key,
+            &request_hash,
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// Queue-run-from-task path (POST /api/tasks/{id}/runs):
+    /// same B4 guard as resume, plus `from_run_id` must belong
+    /// to the task. Without `from_run_id`, resumes the task's
+    /// latest run.
+    pub fn queue_run_for_task(
+        &self,
+        task_id: &str,
+        from_run_id: Option<&str>,
+        idempotency_key: Option<&str>,
+        fresh_worktree: bool,
+        force: bool,
+    ) -> StoreResult<(RunRow, bool)> {
+        let request_hash = command_hash(&[
+            "queue_run_for_task",
+            task_id,
+            from_run_id.unwrap_or(""),
+            if fresh_worktree { "fresh" } else { "reuse" },
+            if force { "force" } else { "noforce" },
+        ]);
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        if let Some(key) = idempotency_key {
+            if let Some(resp) = command_replay_tx(&tx, key, &request_hash)? {
+                let run_id = resp["run_id"].as_str().unwrap_or_default();
+                let run = get_run_tx(&tx, run_id)?
+                    .ok_or_else(|| StoreError::NotFound(run_id.to_string()))?;
+                return Ok((run, true));
+            }
+        }
+        let task = get_task_tx(&tx, task_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
+        let from = match from_run_id {
+            Some(run_id) => {
+                let run = get_run_tx(&tx, run_id)?
+                    .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
+                if run.task_id != task.id {
+                    return Err(StoreError::Validation(format!(
+                        "from_run_id {run_id} does not belong to task {task_id}"
+                    )));
+                }
+                run
+            }
+            None => tx
+                .query_row(
+                    "SELECT * FROM runs WHERE task_id = ?1 ORDER BY attempt_index DESC LIMIT 1",
+                    params![task_id],
+                    run_from_row,
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(format!("task {task_id} has no runs")))?,
+        };
+        let result = self.queue_resume_tx(
+            &tx,
+            &from,
+            fresh_worktree,
+            force,
+            idempotency_key,
+            &request_hash,
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn queue_resume_tx(
+        &self,
+        tx: &Transaction,
+        from: &RunRow,
+        fresh_worktree: bool,
+        force: bool,
+        idempotency_key: Option<&str>,
+        request_hash: &str,
+    ) -> StoreResult<(RunRow, bool)> {
+        if run_is_live(&from.status) {
+            return Err(StoreError::InvalidTransition(format!(
+                "run {} is {} (live); cannot resume a live run",
+                from.id, from.status
+            )));
+        }
+        if RUN_FORCE_RESUMABLE.contains(&from.status.as_str()) && !force {
+            return Err(StoreError::InvalidTransition(format!(
+                "run {} is {}; resuming it requires explicit force",
+                from.id, from.status
+            )));
+        }
+        if !RUN_RESUMABLE.contains(&from.status.as_str())
+            && !RUN_FORCE_RESUMABLE.contains(&from.status.as_str())
+        {
+            return Err(StoreError::InvalidTransition(format!(
+                "run {} is {}; status is not resumable",
+                from.id, from.status
+            )));
+        }
+        let other_live: Option<RunRow> = tx
+            .query_row(
+                "SELECT * FROM runs WHERE task_id = ?1 AND id != ?2
+                   AND status IN ('queued','preparing','running','waiting_approval','verifying')
+                 ORDER BY created_at_ms LIMIT 1",
+                params![from.task_id, from.id],
+                run_from_row,
+            )
+            .optional()?;
+        if let Some(other) = other_live {
+            return Err(StoreError::InvalidTransition(format!(
+                "task {} already has live run {} ({}); cannot queue another",
+                from.task_id, other.id, other.status
+            )));
+        }
+        if let Some(session_id) = &from.session_id {
+            if let Some(active) = live_run_for_session_tx(tx, session_id)? {
+                return Err(session_conflict(session_id, &active));
+            }
+        }
+        // Verify the checkpoint being copied (M16): corruption
+        // must stop the resume, not propagate into the new run.
+        let checkpoint: Option<(String, String)> = tx
+            .query_row(
+                "SELECT session_json, session_sha256 FROM run_checkpoints WHERE run_id = ?1",
+                params![from.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((session_json, recorded_sha)) = &checkpoint {
+            verify_checkpoint_sha(&from.id, session_json, recorded_sha)?;
+        }
         let next_attempt: i64 = tx.query_row(
             "SELECT COALESCE(MAX(attempt_index), -1) + 1 FROM runs WHERE task_id = ?1",
             params![from.task_id],
@@ -1077,12 +2387,12 @@ impl KernelStore {
         let run_id = new_id("run");
         let now = now_ms();
         tx.execute(
-            "INSERT INTO runs(id, task_id, parent_run_id, resumed_from_run_id, attempt_index, status, priority, session_id, worktree_path, workspace_path, branch_name, base_commit, routing_json, budget_json, created_at_ms)
-             VALUES(?1, ?2, ?3, ?3, ?4, 'queued', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            "INSERT INTO runs(id, task_id, parent_run_id, resumed_from_run_id, attempt_index, status, priority, session_id, worktree_path, workspace_path, branch_name, base_commit, routing_json, budget_json, usage_json, created_at_ms)
+             VALUES(?1, ?2, ?3, ?3, ?4, 'queued', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 run_id,
                 from.task_id,
-                from_run_id,
+                from.id,
                 next_attempt,
                 from.priority,
                 from.session_id,
@@ -1092,6 +2402,7 @@ impl KernelStore {
                 from.base_commit,
                 from.routing_json,
                 from.budget_json,
+                from.usage_json,
                 now
             ],
         )?;
@@ -1099,23 +2410,23 @@ impl KernelStore {
         tx.execute(
             "INSERT INTO run_checkpoints(run_id, session_json, session_sha256, last_event_seq, updated_at_ms)
              SELECT ?1, session_json, session_sha256, last_event_seq, ?2 FROM run_checkpoints WHERE run_id = ?3",
-            params![run_id, now, from_run_id],
+            params![run_id, now, from.id],
         )?;
         tx.execute(
             "UPDATE tasks SET status = 'queued', updated_at_ms = ?1, completed_at_ms = NULL WHERE id = ?2",
             params![now, from.task_id],
         )?;
         self.append_event_tx(
-            &tx,
+            tx,
             Some(&from.task_id),
             Some(&run_id),
             "run.resumed",
             "human",
             None,
-            json!({"resumed_from_run_id": from_run_id, "attempt_index": next_attempt, "fresh_worktree": fresh_worktree}),
+            json!({"resumed_from_run_id": from.id, "attempt_index": next_attempt, "fresh_worktree": fresh_worktree, "force": force}),
         )?;
         self.append_event_tx(
-            &tx,
+            tx,
             Some(&from.task_id),
             Some(&run_id),
             "run.queued",
@@ -1124,13 +2435,16 @@ impl KernelStore {
             json!({"attempt_index": next_attempt}),
         )?;
         if let Some(key) = idempotency_key {
-            tx.execute(
-                "INSERT INTO commands(idempotency_key, command_kind, target_id, request_sha256, response_json, created_at_ms) VALUES(?1, 'resume_run', ?2, ?3, ?4, ?5)",
-                params![key, run_id, request_hash, json!({"run_id": run_id}).to_string(), now],
+            command_record_tx(
+                tx,
+                key,
+                "resume_run",
+                Some(&run_id),
+                request_hash,
+                json!({"run_id": run_id}),
             )?;
         }
-        let run = get_run_tx(&tx, &run_id)?.expect("inserted");
-        tx.commit()?;
+        let run = get_run_tx(tx, &run_id)?.expect("inserted");
         Ok((run, false))
     }
 
@@ -1333,10 +2647,6 @@ impl KernelStore {
             .optional()?)
     }
 
-    /// Decide an approval. Idempotent: deciding an already-decided
-    /// approval returns the existing decision (spec §7.10).
-    /// `grant_scope`/`grant_for` create a scoped grant on approval:
-    /// grant_for = "once" | "run" | "task".
     pub fn decide_approval(
         &self,
         approval_id: &str,
@@ -1347,19 +2657,107 @@ impl KernelStore {
         grant_for: &str,
         grant_expires_at_ms: Option<i64>,
     ) -> StoreResult<ApprovalRow> {
+        self.decide_approval_with_key(
+            approval_id,
+            approve,
+            decided_by,
+            note,
+            grant_scope,
+            grant_for,
+            grant_expires_at_ms,
+            None,
+        )
+    }
+
+    /// Decide an approval (H2/H9/M11).
+    ///
+    /// - `grant_for` must be "once" | "run" | "task"; anything
+    ///   else is a Validation error, not a silent "once".
+    /// - Already approved/denied approvals return the existing
+    ///   decision (idempotent re-decide, spec §7.10). Cancelled
+    ///   approvals refuse with InvalidTransition, as does a
+    ///   pending approval whose run is terminal or
+    ///   cancel-requested (the approval is cancelled in the
+    ///   same transaction) — a decision after cancel must never
+    ///   mint a grant.
+    /// - A decided grant scope must be a subset of the
+    ///   requested scope (narrower or equal on every dimension
+    ///   the request named; path may narrow to a subpath, cost
+    ///   cap may only shrink). Wider scopes are Validation.
+    /// - Run/task grants require a future expiry.
+    /// - With an idempotency key, replay returns the original
+    ///   decision and key reuse with a different decision
+    ///   conflicts; lookup precedes validation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_approval_with_key(
+        &self,
+        approval_id: &str,
+        approve: bool,
+        decided_by: &str,
+        note: Option<&str>,
+        grant_scope: Option<GrantScope>,
+        grant_for: &str,
+        grant_expires_at_ms: Option<i64>,
+        idempotency_key: Option<&str>,
+    ) -> StoreResult<ApprovalRow> {
+        let scope_json = grant_scope
+            .as_ref()
+            .map(|s| serde_json::to_string(s).unwrap_or_default())
+            .unwrap_or_default();
+        let request_hash = command_hash(&[
+            "decide_approval",
+            approval_id,
+            if approve { "approve" } else { "deny" },
+            decided_by,
+            note.unwrap_or(""),
+            &scope_json,
+            grant_for,
+            &grant_expires_at_ms
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        ]);
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let approval: Option<ApprovalRow> = tx
-            .query_row(
-                "SELECT * FROM approvals WHERE id = ?1",
-                params![approval_id],
-                approval_from_row,
-            )
-            .optional()?;
-        let approval =
-            approval.ok_or_else(|| StoreError::NotFound(format!("approval {approval_id}")))?;
-        if approval.status != "pending" {
-            return Ok(approval);
+        if let Some(key) = idempotency_key {
+            if command_replay_tx(&tx, key, &request_hash)?.is_some() {
+                let approval = get_approval_tx(&tx, approval_id)?
+                    .ok_or_else(|| StoreError::NotFound(format!("approval {approval_id}")))?;
+                return Ok(approval);
+            }
+        }
+        if !matches!(grant_for, "once" | "run" | "task") {
+            return Err(StoreError::Validation(format!(
+                "invalid grant scope '{grant_for}'; expected once, run, or task"
+            )));
+        }
+        let approval = get_approval_tx(&tx, approval_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("approval {approval_id}")))?;
+        match approval.status.as_str() {
+            "approved" | "denied" | "expired" => {
+                if let Some(key) = idempotency_key {
+                    command_record_tx(
+                        &tx,
+                        key,
+                        "decide_approval",
+                        Some(approval_id),
+                        &request_hash,
+                        json!({"approval_id": approval_id, "status": approval.status}),
+                    )?;
+                    tx.commit()?;
+                }
+                return Ok(approval);
+            }
+            "cancelled" => {
+                return Err(StoreError::InvalidTransition(format!(
+                    "approval {approval_id} was cancelled (run cancelled); it cannot be decided"
+                )));
+            }
+            "pending" => {}
+            other => {
+                return Err(StoreError::InvalidTransition(format!(
+                    "approval {approval_id} is {other}; it cannot be decided"
+                )));
+            }
         }
         let now = now_ms();
         if let Some(exp) = approval.expires_at_ms {
@@ -1368,11 +2766,68 @@ impl KernelStore {
                     "UPDATE approvals SET status = 'expired', decided_at_ms = ?1 WHERE id = ?2",
                     params![now, approval_id],
                 )?;
+                self.append_event_tx(
+                    &tx,
+                    approval.task_id.as_deref(),
+                    approval.run_id.as_deref(),
+                    "approval.expired",
+                    "kernel",
+                    None,
+                    json!({"approval_id": approval_id}),
+                )?;
+                if let Some(key) = idempotency_key {
+                    command_record_tx(
+                        &tx,
+                        key,
+                        "decide_approval",
+                        Some(approval_id),
+                        &request_hash,
+                        json!({"approval_id": approval_id, "status": "expired"}),
+                    )?;
+                }
                 tx.commit()?;
                 drop(conn);
                 return self
                     .get_approval(approval_id)?
                     .ok_or_else(|| StoreError::NotFound(approval_id.to_string()));
+            }
+        }
+        // Refuse decisions for terminal/cancel-requested runs
+        // (H9): cancel the approval in the same transaction so
+        // no grant can be minted for a dead run.
+        if let Some(run_id) = &approval.run_id {
+            if let Some(run) = get_run_tx(&tx, run_id)? {
+                if run_is_terminal(&run.status) || run.cancel_requested {
+                    self.cancel_pending_approvals_tx(&tx, &run)?;
+                    tx.commit()?;
+                    return Err(StoreError::InvalidTransition(format!(
+                        "run {run_id} is {} {}; approval {approval_id} cancelled, decision refused",
+                        run.status,
+                        if run.cancel_requested {
+                            "(cancel requested)"
+                        } else {
+                            ""
+                        }
+                    )));
+                }
+            }
+        }
+        if approve {
+            if let Some(scope) = &grant_scope {
+                validate_grant_scope(scope)?;
+                let requested: GrantScope = serde_json::from_str(&approval.requested_scope_json)
+                    .map_err(|e| {
+                        StoreError::Other(anyhow!(
+                            "approval {approval_id} requested_scope_json is corrupt: {e}"
+                        ))
+                    })?;
+                validate_scope_subset(scope, &requested)?;
+                if grant_for == "run" || grant_for == "task" {
+                    require_grant_expiry(
+                        grant_expires_at_ms,
+                        &format!("{grant_for} grant from approval"),
+                    )?;
+                }
             }
         }
         let status = if approve { "approved" } else { "denied" };
@@ -1392,11 +2847,12 @@ impl KernelStore {
         if approve {
             if let Some(scope) = &grant_scope {
                 if grant_for == "run" || grant_for == "task" {
+                    let grant_id = new_id("grant");
                     tx.execute(
                         "INSERT INTO grants(id, task_id, run_id, scope_json, source, approval_id, expires_at_ms, created_at_ms)
                          VALUES(?1, ?2, ?3, ?4, 'approval', ?5, ?6, ?7)",
                         params![
-                            new_id("grant"),
+                            grant_id,
                             approval.task_id,
                             if grant_for == "run" {
                                 approval.run_id.clone()
@@ -1408,6 +2864,21 @@ impl KernelStore {
                             grant_expires_at_ms,
                             now
                         ],
+                    )?;
+                    self.append_event_tx(
+                        &tx,
+                        approval.task_id.as_deref(),
+                        approval.run_id.as_deref(),
+                        "grant.created",
+                        "human",
+                        Some(decided_by),
+                        json!({
+                            "grant_id": grant_id,
+                            "approval_id": approval_id,
+                            "grant_for": grant_for,
+                            "scope": scope,
+                            "expires_at_ms": grant_expires_at_ms,
+                        }),
                     )?;
                 }
             }
@@ -1425,10 +2896,93 @@ impl KernelStore {
             Some(decided_by),
             json!({"approval_id": approval_id, "grant_for": grant_for, "note": note}),
         )?;
+        if let Some(key) = idempotency_key {
+            command_record_tx(
+                &tx,
+                key,
+                "decide_approval",
+                Some(approval_id),
+                &request_hash,
+                json!({"approval_id": approval_id, "status": status}),
+            )?;
+        }
         tx.commit()?;
         drop(conn);
         self.get_approval(approval_id)?
             .ok_or_else(|| StoreError::NotFound(approval_id.to_string()))
+    }
+
+    /// Mint a grant directly (H2). The grant must bind to a
+    /// task (run_id None = task grant) or a run, carry a
+    /// non-degenerate scope, and expire in the future.
+    pub fn create_grant(
+        &self,
+        task_id: &str,
+        run_id: Option<&str>,
+        scope: &GrantScope,
+        source: &str,
+        expires_at_ms: Option<i64>,
+    ) -> StoreResult<GrantRow> {
+        validate_grant_scope(scope)?;
+        let expires = require_grant_expiry(
+            expires_at_ms,
+            if run_id.is_some() {
+                "run grant"
+            } else {
+                "task grant"
+            },
+        )?;
+        let id = new_id("grant");
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        if get_task_tx(&tx, task_id)?.is_none() {
+            return Err(StoreError::NotFound(format!("task {task_id}")));
+        }
+        if let Some(run_id) = run_id {
+            let run = get_run_tx(&tx, run_id)?
+                .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
+            if run.task_id != task_id {
+                return Err(StoreError::Validation(format!(
+                    "run {run_id} does not belong to task {task_id}"
+                )));
+            }
+        }
+        tx.execute(
+            "INSERT INTO grants(id, task_id, run_id, scope_json, source, expires_at_ms, created_at_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                task_id,
+                run_id,
+                serde_json::to_string(scope).unwrap_or_else(|_| "{}".into()),
+                source,
+                expires,
+                now_ms()
+            ],
+        )?;
+        self.append_event_tx(
+            &tx,
+            Some(task_id),
+            run_id,
+            "grant.created",
+            "human",
+            None,
+            json!({"grant_id": id, "scope": scope, "source": source, "expires_at_ms": expires}),
+        )?;
+        let grant = get_grant_tx(&tx, &id)?.expect("inserted");
+        tx.commit()?;
+        Ok(grant)
+    }
+
+    pub fn get_grant(&self, grant_id: &str) -> StoreResult<Option<GrantRow>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT * FROM grants WHERE id = ?1",
+                params![grant_id],
+                grant_from_row,
+            )
+            .optional()?)
     }
 
     pub fn grants_for(&self, task_id: &str, run_id: &str) -> StoreResult<Vec<GrantRow>> {
@@ -1444,14 +2998,158 @@ impl KernelStore {
         Ok(out)
     }
 
+    /// Revoke a grant, appending a `grant.revoked` event in the
+    /// same transaction. Idempotent: revoking an already-revoked
+    /// grant returns false and appends nothing.
     pub fn revoke_grant(&self, grant_id: &str) -> StoreResult<bool> {
-        let conn = self.lock();
-        let changed = conn.execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let grant = get_grant_tx(&tx, grant_id)?;
+        let Some(grant) = grant else {
+            return Ok(false);
+        };
+        if grant.revoked_at_ms.is_some() {
+            return Ok(false);
+        }
+        tx.execute(
             "UPDATE grants SET revoked_at_ms = ?1 WHERE id = ?2 AND revoked_at_ms IS NULL",
             params![now_ms(), grant_id],
         )?;
-        Ok(changed > 0)
+        self.append_event_tx(
+            &tx,
+            grant.task_id.as_deref(),
+            grant.run_id.as_deref(),
+            "grant.revoked",
+            "human",
+            None,
+            json!({"grant_id": grant_id}),
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
+
+    /// Append a `grant.expired` event for every grant whose
+    /// expiry has passed and which has no expiry event yet
+    /// (H2/low). Grants stop matching at expiry regardless
+    /// (is_active); this makes the transition visible in the
+    /// event log exactly once. Called from boot recovery; the
+    /// scheduler may call it periodically. Returns grant ids
+    /// newly evented.
+    pub fn expire_grants(&self) -> StoreResult<Vec<String>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let expired = self.expire_grants_tx(&tx)?;
+        tx.commit()?;
+        Ok(expired)
+    }
+
+    fn expire_grants_tx(&self, tx: &Transaction) -> StoreResult<Vec<String>> {
+        let now = now_ms();
+        let grants: Vec<GrantRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT * FROM grants
+                 WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1
+                   AND revoked_at_ms IS NULL
+                   AND NOT EXISTS (
+                     SELECT 1 FROM events
+                     WHERE kind = 'grant.expired'
+                       AND json_extract(payload_json, '$.grant_id') = grants.id
+                   )
+                 ORDER BY expires_at_ms",
+            )?;
+            let rows = stmt.query_map(params![now], grant_from_row)?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut ids = Vec::new();
+        for grant in &grants {
+            self.append_event_tx(
+                tx,
+                grant.task_id.as_deref(),
+                grant.run_id.as_deref(),
+                "grant.expired",
+                "kernel",
+                None,
+                json!({"grant_id": grant.id, "expires_at_ms": grant.expires_at_ms}),
+            )?;
+            ids.push(grant.id.clone());
+        }
+        Ok(ids)
+    }
+}
+
+/// Decided scope must be a subset of the requested scope (H2):
+/// every dimension the request named must be named by the
+/// decision with an equal-or-narrower value (path may narrow to
+/// a subpath, cost cap may only shrink, capability must match
+/// exactly). Extra restriction dimensions (path, cost cap) may
+/// be added; extra authorization dimensions (capability, tool,
+/// risk, network) the request never named may not.
+fn validate_scope_subset(decided: &GrantScope, requested: &GrantScope) -> StoreResult<()> {
+    let wider = |dimension: &str| {
+        StoreError::Validation(format!(
+            "decided grant scope is wider than requested on {dimension}; only narrower scopes may be granted"
+        ))
+    };
+    if decided.capability != requested.capability {
+        return Err(wider("capability"));
+    }
+    for (dimension, decided_value, requested_value) in [
+        ("tool_name", &decided.tool_name, &requested.tool_name),
+        ("risk_class", &decided.risk_class, &requested.risk_class),
+        (
+            "network_destination",
+            &decided.network_destination,
+            &requested.network_destination,
+        ),
+    ] {
+        match (decided_value, requested_value) {
+            (Some(d), Some(r)) if d == r => {}
+            (None, None) => {}
+            _ => return Err(wider(dimension)),
+        }
+    }
+    match (&decided.path, &requested.path) {
+        (Some(d), Some(r)) => {
+            let decided_path = Path::new(d);
+            let requested_path = Path::new(r);
+            if !(decided_path == requested_path || decided_path.starts_with(requested_path)) {
+                return Err(wider("path"));
+            }
+        }
+        (Some(_), None) => {} // added restriction narrows
+        (None, Some(_)) => return Err(wider("path")),
+        (None, None) => {}
+    }
+    match (
+        decided.max_estimated_cost_usd,
+        requested.max_estimated_cost_usd,
+    ) {
+        (Some(d), Some(r)) if d <= r => {}
+        (Some(_), None) => {}
+        (None, None) => {}
+        _ => return Err(wider("max_estimated_cost_usd")),
+    }
+    Ok(())
+}
+
+fn get_approval_tx(tx: &Transaction, id: &str) -> StoreResult<Option<ApprovalRow>> {
+    Ok(tx
+        .query_row(
+            "SELECT * FROM approvals WHERE id = ?1",
+            params![id],
+            approval_from_row,
+        )
+        .optional()?)
+}
+
+fn get_grant_tx(tx: &Transaction, id: &str) -> StoreResult<Option<GrantRow>> {
+    Ok(tx
+        .query_row(
+            "SELECT * FROM grants WHERE id = ?1",
+            params![id],
+            grant_from_row,
+        )
+        .optional()?)
 }
 
 fn tool_call_from_row(row: &rusqlite::Row) -> rusqlite::Result<ToolCallRow> {
@@ -1841,8 +3539,13 @@ impl KernelStore {
     /// active runs become interrupted, running tool calls become
     /// interrupted_unknown (never replayed), previous-boot processes
     /// become interrupted_unknown and are never killed by pid,
-    /// expired pending approvals expire, waiting_approval runs with
-    /// a live pending approval stay waiting.
+    /// expired pending approvals expire (with events), expired
+    /// grants get their expiry event, cancel-requested
+    /// non-active runs reconcile to cancelled (H9),
+    /// waiting_approval runs with a live pending approval stay
+    /// waiting. Must only run under the instance lock (B3):
+    /// `Kernel::build` acquires it in `KernelStore::open` before
+    /// calling this.
     pub fn recover(&self, boot_id: &str) -> StoreResult<Value> {
         let now = now_ms();
         let mut conn = self.lock();
@@ -1943,10 +3646,39 @@ impl KernelStore {
                 json!({"process_id": process_id, "pid_killed": false, "reason": "identity not provable after restart"}),
             )?;
         }
-        let expired = tx.execute(
-            "UPDATE approvals SET status = 'expired', decided_at_ms = ?1 WHERE status = 'pending' AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
-            params![now],
-        )?;
+        // Cancel-requested runs that never transitioned (H9),
+        // including any just-interrupted above.
+        let reconciled_cancels = self.reconcile_cancel_requested_tx(&tx)?;
+        let expired_approvals: Vec<(String, Option<String>, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, task_id, run_id FROM approvals
+                 WHERE status = 'pending' AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+            )?;
+            let rows = stmt.query_map(params![now], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (approval_id, task_id, run_id) in &expired_approvals {
+            tx.execute(
+                "UPDATE approvals SET status = 'expired', decided_at_ms = ?1 WHERE id = ?2",
+                params![now, approval_id],
+            )?;
+            self.append_event_tx(
+                &tx,
+                task_id.as_deref(),
+                run_id.as_deref(),
+                "approval.expired",
+                "kernel",
+                None,
+                json!({"approval_id": approval_id}),
+            )?;
+        }
+        let expired_grants = self.expire_grants_tx(&tx)?;
         let waiting: i64 = tx.query_row(
             "SELECT COUNT(*) FROM runs WHERE status = 'waiting_approval'",
             [],
@@ -1957,7 +3689,9 @@ impl KernelStore {
             "interrupted_runs": interrupted_runs.len(),
             "interrupted_unknown_tool_calls": unknown_tools.len(),
             "interrupted_unknown_processes": unknown_processes.len(),
-            "expired_approvals": expired,
+            "expired_approvals": expired_approvals.len(),
+            "expired_grants": expired_grants.len(),
+            "reconciled_cancels": reconciled_cancels.len(),
             "waiting_approval_runs": waiting,
         });
         self.append_event_tx(
@@ -1978,7 +3712,12 @@ impl KernelStore {
         let count =
             |sql: &str| -> StoreResult<i64> { Ok(conn.query_row(sql, [], |row| row.get(0))?) };
         Ok(json!({
-            "schema_version": SCHEMA_VERSION,
+            // Actual DB version (M15), plus what this binary
+            // supports, so a downgrade/forward state is visible.
+            "schema_version": self.db_schema_version,
+            "binary_schema_version": SCHEMA_VERSION,
+            "read_only": self.read_only,
+            "instance_lock_holder_pid": self.instance_lock_holder_pid(),
             "store_path": self.home.join("kernel.sqlite3").display().to_string(),
             "queued_runs": count("SELECT COUNT(*) FROM runs WHERE status = 'queued'")?,
             "active_runs": count("SELECT COUNT(*) FROM runs WHERE status IN ('preparing','running','verifying')")?,

@@ -64,6 +64,36 @@ pub fn run_is_terminal(status: &str) -> bool {
 /// parks without consuming a permit (spec §7.4/§7.5).
 pub const RUN_ACTIVE: &[&str] = &["preparing", "running", "verifying"];
 
+/// Run statuses with an executor attached or queued to attach.
+/// Resuming from (or alongside) one of these would put two
+/// executors in one worktree (B4), and a session may have at
+/// most one run in these statuses (H11).
+pub const RUN_LIVE: &[&str] = &[
+    "queued",
+    "preparing",
+    "running",
+    "waiting_approval",
+    "verifying",
+];
+
+pub fn run_is_live(status: &str) -> bool {
+    RUN_LIVE.contains(&status)
+}
+
+/// Run statuses resumable without an explicit force flag.
+/// `succeeded_verified` / `failed_verification` need force:
+/// re-running a verified success or a verification failure is a
+/// deliberate act, not a retry.
+pub const RUN_RESUMABLE: &[&str] = &[
+    "interrupted",
+    "needs_attention",
+    "cancelled",
+    "succeeded_unverified",
+    "failed",
+];
+
+pub const RUN_FORCE_RESUMABLE: &[&str] = &["succeeded_verified", "failed_verification"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Budget {
     #[serde(default = "default_max_model_steps")]
@@ -103,7 +133,11 @@ impl Default for Budget {
     }
 }
 
+/// Unknown fields are rejected (B5/M9): a misspelled key like
+/// `command` must fail at create, not silently drop and surface
+/// later as a verification infrastructure failure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerificationSpec {
     pub name: String,
     #[serde(default)]
@@ -130,7 +164,10 @@ fn default_true() -> bool {
 
 pub use tools::definition::GrantScope;
 
+/// Unknown fields are rejected (B5/M9) so a misspelled key fails
+/// at create instead of silently changing task semantics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateTaskRequest {
     #[serde(default)]
     pub title: Option<String>,
@@ -145,6 +182,10 @@ pub struct CreateTaskRequest {
     pub workspace_mode: WorkspaceMode,
     #[serde(default)]
     pub base_ref: Option<String>,
+    /// Free-form routing hints. The typed routing fields below are
+    /// merged into this object when the task is stored, so the
+    /// executor reads one routing_json; typed fields win on
+    /// conflict.
     #[serde(default)]
     pub routing: Value,
     #[serde(default)]
@@ -153,19 +194,173 @@ pub struct CreateTaskRequest {
     pub verification: Vec<VerificationSpec>,
     #[serde(default)]
     pub priority: i64,
-    /// Explicit grants created with the task (cli flag / web turn).
+    /// Explicit grants created with the task (cli flag). Task
+    /// grants require `grant_expires_at_ms` (H2): no grant minted
+    /// through the store lives forever.
     #[serde(default)]
     pub grants: Vec<GrantScope>,
+    /// Expiry applied to every grant in `grants`. Required when
+    /// `grants` is non-empty; must be in the future at create.
+    #[serde(default)]
+    pub grant_expires_at_ms: Option<i64>,
     /// Session checkpoint to seed the first run with (web compat /
     /// session import). Stored in run_checkpoints, not the task row.
     #[serde(default, skip_serializing)]
     pub seed_session_json: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    // ---- typed routing constraints (M9) ----
+    /// Minimum capability tier: "weak" | "standard" | "strong".
+    /// Validated at create; anything else is a 400, never a
+    /// silent downgrade to no minimum.
+    #[serde(default)]
+    pub minimum_tier: Option<String>,
+    #[serde(default)]
+    pub allowed_entries: Vec<String>,
+    #[serde(default)]
+    pub denied_entries: Vec<String>,
+    #[serde(default)]
+    pub requires_vision: bool,
+    #[serde(default)]
+    pub minimum_context_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_attempts: Option<u64>,
+    #[serde(default)]
+    pub requested_model: Option<String>,
 }
 
 fn default_source_kind() -> String {
     "http".to_string()
+}
+
+impl Default for CreateTaskRequest {
+    fn default() -> Self {
+        Self {
+            title: None,
+            prompt: String::new(),
+            source_kind: default_source_kind(),
+            source_ref: None,
+            repo_path: None,
+            workspace_mode: WorkspaceMode::default(),
+            base_ref: None,
+            routing: Value::Object(Default::default()),
+            budget: Budget::default(),
+            verification: Vec::new(),
+            priority: 0,
+            grants: Vec::new(),
+            grant_expires_at_ms: None,
+            seed_session_json: None,
+            session_id: None,
+            minimum_tier: None,
+            allowed_entries: Vec::new(),
+            denied_entries: Vec::new(),
+            requires_vision: false,
+            minimum_context_tokens: None,
+            max_attempts: None,
+            requested_model: None,
+        }
+    }
+}
+
+impl CreateTaskRequest {
+    pub fn new(prompt: impl Into<String>) -> Self {
+        Self {
+            prompt: prompt.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Routing object as stored on the task/run rows: the
+    /// free-form `routing` value with typed constraint fields
+    /// merged over it. Non-object routing values are returned
+    /// untouched here and rejected by store validation.
+    pub fn merged_routing(&self) -> Value {
+        let mut routing = match &self.routing {
+            Value::Object(map) => Value::Object(map.clone()),
+            Value::Null => Value::Object(Default::default()),
+            other => return other.clone(),
+        };
+        let obj = routing.as_object_mut().expect("object");
+        if let Some(tier) = &self.minimum_tier {
+            obj.insert("minimum_tier".into(), Value::String(tier.clone()));
+        }
+        if !self.allowed_entries.is_empty() {
+            obj.insert(
+                "allowed_entries".into(),
+                Value::Array(
+                    self.allowed_entries
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        if !self.denied_entries.is_empty() {
+            obj.insert(
+                "denied_entries".into(),
+                Value::Array(
+                    self.denied_entries
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        if self.requires_vision {
+            obj.insert("requires_vision".into(), Value::Bool(true));
+        }
+        if let Some(tokens) = self.minimum_context_tokens {
+            obj.insert("minimum_context_tokens".into(), Value::from(tokens));
+        }
+        if let Some(attempts) = self.max_attempts {
+            obj.insert("max_attempts".into(), Value::from(attempts));
+        }
+        if let Some(model) = &self.requested_model {
+            obj.insert("requested_model".into(), Value::String(model.clone()));
+        }
+        routing
+    }
+}
+
+/// Valid `minimum_tier` values, matching the router's
+/// CapabilityTier spellings.
+pub const MINIMUM_TIERS: &[&str] = &["weak", "standard", "strong"];
+
+pub fn valid_minimum_tier(tier: &str) -> bool {
+    MINIMUM_TIERS.contains(&tier)
+}
+
+/// Parse stored task JSON strictly (M9): corrupt budget /
+/// verification / routing JSON is an error the executor turns
+/// into needs_attention, never a silent default. Returns a
+/// human-readable message; the store wraps it in a typed error.
+pub fn parse_budget_json(text: &str) -> Result<Budget, String> {
+    serde_json::from_str(text).map_err(|e| format!("corrupt budget_json: {e}"))
+}
+
+pub fn parse_verification_json(text: &str) -> Result<Vec<VerificationSpec>, String> {
+    serde_json::from_str(text).map_err(|e| format!("corrupt verification_json: {e}"))
+}
+
+pub fn parse_routing_json(text: &str) -> Result<Value, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| format!("corrupt routing_json: {e}"))?;
+    if !value.is_object() {
+        return Err("corrupt routing_json: not a JSON object".to_string());
+    }
+    if let Some(tier) = value.get("minimum_tier") {
+        match tier.as_str() {
+            Some(t) if valid_minimum_tier(t) => {}
+            _ => {
+                return Err(format!(
+                    "corrupt routing_json: invalid minimum_tier {tier}; expected one of {MINIMUM_TIERS:?}"
+                ))
+            }
+        }
+    }
+    Ok(value)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
