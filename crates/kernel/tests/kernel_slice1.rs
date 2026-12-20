@@ -1498,7 +1498,7 @@ fn m15_migration_downgrade_and_checksum_policy() {
     drop(store);
     sql(
         &home,
-        "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(2, 0, 'future')",
+        "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(3, 0, 'future')",
     );
     let err = KernelStore::open(&home, kernel::Redactor::default())
         .err()
@@ -1515,8 +1515,8 @@ fn m15_migration_downgrade_and_checksum_policy() {
         "UPDATE schema_migrations SET checksum = 'deadbeef' WHERE version = 1",
     );
     let store = KernelStore::open(&home, kernel::Redactor::default()).unwrap();
-    assert_eq!(store.schema_version(), 1);
-    assert_eq!(store.health_counts().unwrap()["schema_version"], json!(1));
+    assert_eq!(store.schema_version(), 2);
+    assert_eq!(store.health_counts().unwrap()["schema_version"], json!(2));
     let events = store.events_after(0, None, 100).unwrap();
     assert!(events.iter().any(|e| e.kind == "schema.checksum_updated"));
     drop(store);

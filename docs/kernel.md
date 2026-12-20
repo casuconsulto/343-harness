@@ -366,6 +366,93 @@ both run the bounded stop sequence below before exit (systemd
 stop included) and kernel shutdown's error is surfaced;
 `/health` reports 503 `status: "closed"` after shutdown.
 
+## views (slice 3 representation layer, kernel side)
+
+`crates/kernel/src/views.rs` is the kernel half of the view
+contract v1 (spec
+`slice-3-representation-spec-2026-12-20.md`); serving, shell,
+and cli are harness-cli's. A view is a client: snapshot +
+sequenced events in, commands through the same api out. The
+kernel stores bundles and never executes view code.
+
+- **registry** (schema migration 2, additive: `views`,
+  `view_versions`, `view_patches`, `view_sessions`, same
+  checksum discipline as migration 1; a v1 DB upgrades in
+  place, a checksum mismatch that does not verify refuses).
+  A view is a slug `view_id`, monotonic integer versions, at
+  most one pin, soft retire. Bundles are content-addressed
+  artifacts (kind `view_bundle`, sha256 of canonical bundle
+  JSON, deduped); registry row + artifact row + event commit
+  in one transaction. Events: `view.registered`,
+  `view.pinned`, `view.retired`, `view.patch_proposed`,
+  `view.patched`, `view.patch_rolled_back`. Rollback is a pin
+  move with its own event, never a history rewrite.
+- **no privileged built-in path.** `ensure_builtin_view`
+  registers the shipped base chat only when its hash changed
+  and pins only if no pin exists, so an operator pin
+  (including operator-patched versions) survives a binary
+  upgrade. Everything else is a generated bundle through the
+  same register/patch/pin loop.
+- **validation gate** (`validate_bundle`, default cap 2mb):
+  manifest schema + slug, contract version 1, capabilities
+  subset of `read|command|approve|registry` with `read`
+  required, no external urls/fonts, no
+  `eval`/`Function`/`importScripts`/`document.write`, no
+  color-only status hooks (protanomaly floor), vocabulary
+  component types or `code:true` + `sandboxed:true` +
+  label + focusable, unique ids, single reachable root,
+  children refs resolve. Capability widening past the pinned
+  manifest is flagged in the diff and refused at pin/apply
+  without explicit operator confirmation. Secret-like bundle
+  content is rejected named, never silently redacted into a
+  different bundle than the one hashed.
+- **patch loop.** `propose_view_patch` records description,
+  author, base version, and generating task before apply,
+  with the computed diff (`diff_bundles`: components by
+  layer, binding, capabilities, skin tokens, files, size
+  delta, `skin_only`). `apply_view_patch` creates the new
+  version and moves the pin atomically. If the pin moved
+  past the patch base, apply conflicts unless `rebase` is set
+  and changed component ids / skin tokens / files do not
+  overlap the intervening changes, in which case a three-way
+  merge preserves both. The `auto_skin` path is the
+  auto-apply gate: skin-only patches only; anything else
+  requires preview + operator confirm.
+- **generation format.** Compact component lines
+  (`root = Panel(children=[floor])`, `floor =
+  OfficeFloor(floors=2)`), parsed by
+  `parse_generation_lines` with line-named errors;
+  `prompt_from_vocabulary` generates the view-author brief's
+  vocabulary section from the component schemas (spec §6.3
+  list plus chat/input/output layer components), so prompt
+  and validator cannot drift.
+- **snapshot + fold.** `views_snapshot(all, tree_id, status)`
+  is one read transaction at a seq: trees (degraded solo
+  shape until slice 2 — `parent_task_id: null`, `tree_id` =
+  task id, `depth: 0`, present from v1), tasks, runs
+  (activity/provider/model/branch/budget derived from named
+  kernel truth), pending approvals, active grants,
+  processes, views with pins; redacted; default bound is
+  live + terminal-within-24h. `fold_snapshot_event` is the
+  pure fold: snapshot(S) + events(S+1..T) ≡ snapshot(T) for
+  contract fields (tested on seeded store events;
+  `taken_at_ms` does not fold). Render fields were added to
+  existing event payloads for this (`task.created`
+  budget/routing, approval scope/risk/expiry, run
+  started/finished, resumed provider/model/budget) — older
+  events render those fields unknown, never guessed.
+- **presence** (`presence_for_run`) maps run status/activity
+  + pending-approval truth to a presence claim with shape +
+  label, never color alone: raised hand iff a pending
+  approval row exists, empty cubicle for terminal runs with
+  the outcome as nameplate, unknown stays unknown.
+- **view sessions** (`mint_view_session` /
+  `validate_view_session` / `revoke_view_session`):
+  short-lived (60s–24h), scoped to view+version, carrying
+  only manifest-declared capabilities, revocable; only the
+  token hash is stored, and validation fails closed for
+  expired/revoked/retired alike.
+
 ## deploy / systemd stop
 
 set `TimeoutStopSec=30` explicitly in the unit. the stop

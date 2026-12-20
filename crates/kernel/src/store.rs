@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE IF NOT EXISTS tasks(
@@ -196,6 +196,72 @@ CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, expires_at_
 CREATE INDEX IF NOT EXISTS idx_artifacts_run ON artifacts(run_id, kind, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_processes_run ON processes(run_id, status);
 CREATE INDEX IF NOT EXISTS idx_verifications_run ON verifications(run_id, status);
+"#;
+
+/// Slice 3 (representation layer): view registry tables.
+/// Additive only; bundles live content-addressed in the artifact
+/// store (kind `view_bundle`), sessions store token hashes only.
+const MIGRATION_2: &str = r#"
+CREATE TABLE IF NOT EXISTS views(
+  view_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  author TEXT NOT NULL,
+  contract_version INTEGER NOT NULL,
+  capabilities_json TEXT NOT NULL,
+  binding_json TEXT NOT NULL DEFAULT '{}',
+  entry TEXT NOT NULL,
+  pinned_version INTEGER,
+  latest_version INTEGER NOT NULL,
+  retired INTEGER NOT NULL DEFAULT 0,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS view_versions(
+  view_id TEXT NOT NULL REFERENCES views(view_id),
+  version INTEGER NOT NULL,
+  manifest_json TEXT NOT NULL,
+  components_json TEXT NOT NULL,
+  skin_json TEXT NOT NULL DEFAULT '{}',
+  bundle_hash TEXT NOT NULL,
+  artifact_id TEXT REFERENCES artifacts(id),
+  byte_len INTEGER NOT NULL,
+  author TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  event_seq INTEGER NOT NULL,
+  PRIMARY KEY(view_id, version)
+);
+CREATE TABLE IF NOT EXISTS view_patches(
+  patch_id TEXT PRIMARY KEY,
+  view_id TEXT NOT NULL REFERENCES views(view_id),
+  base_version INTEGER NOT NULL,
+  description TEXT NOT NULL,
+  author TEXT NOT NULL,
+  task_id TEXT REFERENCES tasks(id),
+  status TEXT NOT NULL,
+  applied_version INTEGER,
+  diff_json TEXT NOT NULL DEFAULT '{}',
+  bundle_hash TEXT NOT NULL,
+  artifact_id TEXT REFERENCES artifacts(id),
+  bundle_json TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  applied_at_ms INTEGER,
+  event_seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS view_sessions(
+  session_id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  view_id TEXT NOT NULL REFERENCES views(view_id),
+  version INTEGER NOT NULL,
+  capabilities_json TEXT NOT NULL,
+  operator TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  expires_at_ms INTEGER NOT NULL,
+  revoked_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_view_versions_view ON view_versions(view_id, version);
+CREATE INDEX IF NOT EXISTS idx_view_patches_view ON view_patches(view_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_view_sessions_view ON view_sessions(view_id, expires_at_ms);
 "#;
 
 #[derive(Debug)]
@@ -610,7 +676,7 @@ impl KernelStore {
     /// gate linearizable: a mutator either holds the conn
     /// before the seal (commits before any successor can open)
     /// or acquires it after and refuses.
-    fn ensure_writable(&self) -> StoreResult<()> {
+    pub(crate) fn ensure_writable(&self) -> StoreResult<()> {
         if self.sealed.load(Ordering::SeqCst) {
             return Err(StoreError::Conflict(
                 "kernel store is shut down (generation sealed); mutations from a previous kernel instance are refused"
@@ -812,9 +878,9 @@ impl KernelStore {
         }
         let checksum = sha256_hex(MIGRATION_1.as_bytes());
         match recorded.iter().find(|(version, _)| *version == 1) {
-            Some((_, existing)) if *existing == checksum => Ok(SCHEMA_VERSION),
+            Some((_, existing)) if *existing == checksum => {}
             Some((_, existing)) => {
-                Self::verify_schema_objects(conn).map_err(|detail| {
+                Self::verify_schema_objects_for(conn, MIGRATION_1).map_err(|detail| {
                     anyhow!(
                         "kernel schema migration 1 checksum mismatch and schema does not verify ({detail}); refusing to open corrupt store"
                     )
@@ -838,7 +904,6 @@ impl KernelStore {
                 tracing::warn!(
                     "kernel schema migration 1 checksum updated after forward-migration verification"
                 );
-                Ok(SCHEMA_VERSION)
             }
             None => {
                 // No record: either a fresh DB, or tables exist
@@ -852,7 +917,7 @@ impl KernelStore {
                     |row| row.get(0),
                 )?;
                 if has_tasks {
-                    Self::verify_schema_objects(conn).map_err(|detail| {
+                    Self::verify_schema_objects_for(conn, MIGRATION_1).map_err(|detail| {
                         anyhow!(
                             "kernel store has schema objects but no migration record and they do not verify ({detail}); refusing to open"
                         )
@@ -873,24 +938,106 @@ impl KernelStore {
                         }),
                     )?;
                     tx.commit()?;
-                    return Ok(SCHEMA_VERSION);
+                } else {
+                    let tx = conn.transaction()?;
+                    tx.execute_batch(MIGRATION_1)?;
+                    tx.execute(
+                        "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(1, ?1, ?2)",
+                        params![now_ms(), checksum],
+                    )?;
+                    tx.commit()?;
                 }
+            }
+        }
+        Self::migrate_2(conn, &recorded)?;
+        Ok(SCHEMA_VERSION)
+    }
+
+    /// Migration 2 (slice 3 view registry), same checksum
+    /// discipline as migration 1: recorded+matching is done,
+    /// recorded+differing is accepted only if every expected
+    /// object verifies (checksum updated, event recorded),
+    /// absent applies the additive literal in one transaction
+    /// with its migration row. An absent record with partial
+    /// view tables present (interrupted apply under another
+    /// binary) must verify before adoption, never silently
+    /// adopt a wrong shape via IF NOT EXISTS.
+    fn migrate_2(conn: &mut Connection, recorded: &[(i64, String)]) -> Result<()> {
+        let checksum = sha256_hex(MIGRATION_2.as_bytes());
+        match recorded.iter().find(|(version, _)| *version == 2) {
+            Some((_, existing)) if *existing == checksum => Ok(()),
+            Some((_, existing)) => {
+                Self::verify_schema_objects_for(conn, MIGRATION_2).map_err(|detail| {
+                    anyhow!(
+                        "kernel schema migration 2 checksum mismatch and schema does not verify ({detail}); refusing to open corrupt store"
+                    )
+                })?;
                 let tx = conn.transaction()?;
-                tx.execute_batch(MIGRATION_1)?;
                 tx.execute(
-                    "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(1, ?1, ?2)",
-                    params![now_ms(), checksum],
+                    "UPDATE schema_migrations SET checksum = ?1 WHERE version = 2",
+                    params![checksum],
+                )?;
+                insert_schema_event_tx(
+                    &tx,
+                    "schema.checksum_updated",
+                    json!({
+                        "version": 2,
+                        "previous_checksum": existing,
+                        "checksum": checksum,
+                        "reason": "forward migration: integrity_check passed and schema objects verified",
+                    }),
                 )?;
                 tx.commit()?;
-                Ok(SCHEMA_VERSION)
+                tracing::warn!(
+                    "kernel schema migration 2 checksum updated after forward-migration verification"
+                );
+                Ok(())
+            }
+            None => {
+                let has_views: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='views')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if has_views {
+                    Self::verify_schema_objects_for(conn, MIGRATION_2).map_err(|detail| {
+                        anyhow!(
+                            "kernel store has view registry objects but no migration 2 record and they do not verify ({detail}); refusing to open"
+                        )
+                    })?;
+                }
+                let tx = conn.transaction()?;
+                tx.execute_batch(MIGRATION_2)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(2, ?1, ?2)",
+                    params![now_ms(), checksum],
+                )?;
+                if has_views {
+                    insert_schema_event_tx(
+                        &tx,
+                        "schema.checksum_updated",
+                        json!({
+                            "version": 2,
+                            "previous_checksum": Value::Null,
+                            "checksum": checksum,
+                            "reason": "adopted existing verified view registry schema with no migration record",
+                        }),
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
             }
         }
     }
 
-    /// Verify the live schema contains everything migration 1
-    /// declares (superset allowed: forward-migrated DBs may carry
-    /// extra columns/objects) and sqlite integrity holds.
-    fn verify_schema_objects(conn: &Connection) -> std::result::Result<(), String> {
+    /// Verify the live schema contains everything the given
+    /// migration declares (superset allowed: forward-migrated
+    /// DBs may carry extra columns/objects) and sqlite
+    /// integrity holds.
+    fn verify_schema_objects_for(
+        conn: &Connection,
+        migration: &str,
+    ) -> std::result::Result<(), String> {
         let integrity: String = conn
             .query_row("PRAGMA integrity_check", [], |row| row.get(0))
             .map_err(|e| e.to_string())?;
@@ -902,7 +1049,7 @@ impl KernelStore {
         // check can never drift from the migration.
         let expected = Connection::open_in_memory().map_err(|e| e.to_string())?;
         expected
-            .execute_batch(MIGRATION_1)
+            .execute_batch(migration)
             .map_err(|e| e.to_string())?;
         let expected_objects: Vec<(String, String)> = {
             let mut stmt = expected
@@ -953,7 +1100,7 @@ impl KernelStore {
         self.db_schema_version
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -962,7 +1109,7 @@ impl KernelStore {
     /// here, never `lock()` directly, so closed/sealed state
     /// that landed during pre-lock work or while blocked on
     /// the mutex is honored before any write.
-    fn lock_writable(&self) -> StoreResult<std::sync::MutexGuard<'_, Connection>> {
+    pub(crate) fn lock_writable(&self) -> StoreResult<std::sync::MutexGuard<'_, Connection>> {
         let conn = self.lock();
         self.ensure_writable()?;
         Ok(conn)
@@ -970,7 +1117,7 @@ impl KernelStore {
 
     /// Append one event inside an open transaction. Payload is
     /// redacted before it can reach disk.
-    fn append_event_tx(
+    pub(crate) fn append_event_tx(
         &self,
         tx: &Transaction,
         task_id: Option<&str>,
@@ -1038,7 +1185,7 @@ fn insert_schema_event_tx(tx: &Transaction, kind: &str, payload: Value) -> Resul
     Ok(())
 }
 
-fn set_owner_only(path: &Path) {
+pub(crate) fn set_owner_only(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1543,6 +1690,8 @@ impl KernelStore {
                 "source_ref": req.source_ref.as_deref().map(|v| self.redactor.redact(v)),
                 "repo_path": req.repo_path.as_deref().map(|v| self.redactor.redact(v)),
                 "workspace_mode": req.workspace_mode.as_str(),
+                "budget": req.budget,
+                "routing": req.merged_routing(),
                 "base_ref": req.base_ref,
                 "base_commit": base_commit,
                 "verification": req.verification.iter().map(|v| json!({"name": v.name, "required": v.required})).collect::<Vec<_>>(),
@@ -1736,6 +1885,8 @@ impl KernelStore {
             "previous_status": run.status,
             "new_status": new_status,
             "reason": reason,
+            "started_at_ms": started,
+            "finished_at_ms": finished,
         });
         if let (Some(obj), Some(extra_obj)) = (payload.as_object_mut(), extra.as_object()) {
             for (k, v) in extra_obj {
@@ -2133,6 +2284,8 @@ impl KernelStore {
             "previous_status": run.status,
             "new_status": new_status,
             "reason": reason,
+            "started_at_ms": run.started_at_ms,
+            "finished_at_ms": finished,
         });
         if let (Some(obj), Some(extra_obj)) = (payload.as_object_mut(), extra.as_object()) {
             for (k, v) in extra_obj {
@@ -2529,7 +2682,7 @@ impl KernelStore {
                     "run.claimed",
                     "kernel",
                     Some(worker_id),
-                    json!({"boot_id": boot_id, "lease_expires_at_ms": now + lease_ms}),
+                    json!({"boot_id": boot_id, "lease_expires_at_ms": now + lease_ms, "new_status": "preparing", "started_at_ms": now}),
                 )?;
                 let claimed = get_run_tx(&tx, &run.id)?.expect("claimed");
                 tx.commit()?;
@@ -3016,7 +3169,15 @@ impl KernelStore {
             "run.resumed",
             "human",
             None,
-            json!({"resumed_from_run_id": from.id, "attempt_index": next_attempt, "fresh_worktree": fresh_worktree, "force": force}),
+            json!({
+                    "resumed_from_run_id": from.id,
+                    "attempt_index": next_attempt,
+                    "fresh_worktree": fresh_worktree,
+                    "force": force,
+                    "provider_alias": serde_json::from_str::<Value>(&from.routing_json).ok().and_then(|r| r.get("provider").cloned()).unwrap_or(Value::Null),
+                    "model_alias": serde_json::from_str::<Value>(&from.routing_json).ok().and_then(|r| r.get("model").cloned()).unwrap_or(Value::Null),
+                    "budget": serde_json::from_str::<Value>(&from.budget_json).unwrap_or_else(|_| json!({})),
+                }),
         )?;
         self.append_event_tx(
             tx,
@@ -3239,7 +3400,15 @@ impl KernelStore {
             "tool.approval_requested",
             "kernel",
             None,
-            json!({"approval_id": id, "kind": kind, "summary": summary, "tool_call_id": tool_call_id}),
+            json!({
+                "approval_id": id,
+                "kind": kind,
+                "summary": summary,
+                "tool_call_id": tool_call_id,
+                "risk": detail.get("risk_class").and_then(|v| v.as_str()).unwrap_or(kind),
+                "requested_scope": requested_scope,
+                "expires_at_ms": expires_at_ms,
+            }),
         )?;
         tx.commit()?;
         drop(conn);
@@ -3633,6 +3802,7 @@ impl KernelStore {
                                 "grant_id": grant_id,
                                 "approval_id": approval_id,
                                 "grant_for": grant_for,
+                                "source": "approval",
                                 "scope": scope,
                                 "expires_at_ms": grant_expires_at_ms,
                             }),
