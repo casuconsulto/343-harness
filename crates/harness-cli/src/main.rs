@@ -2,7 +2,7 @@ use agy_session::discovery::list_agy_sessions;
 use agy_session::importer::import_agy_session;
 use agy_session::models::{CanonicalSession, PlanState, SessionSource};
 use agy_session::rules::load_system_rules;
-use agy_session::storage::{load_session, save_session};
+use agy_session::storage::{load_session, save_session_redacted};
 use clap::{Parser, Subcommand};
 use colored::*;
 use loop_runner::run_interactive_loop;
@@ -133,15 +133,10 @@ enum Commands {
     },
 }
 
-/// Build the durable kernel for serve/ui: state home resolution,
-/// [kernel] config from providers.toml, known secrets registered
-/// with the redactor (values never logged).
-fn build_kernel(
-    router: &RouterService,
+fn known_secrets_from(
     router_config: &router::config::RouterConfig,
-    config_path: Option<&std::path::Path>,
     api_token: &Option<String>,
-) -> anyhow::Result<kernel::Kernel> {
+) -> Vec<String> {
     let mut known_secrets: Vec<String> = router_config
         .pool
         .iter()
@@ -153,6 +148,46 @@ fn build_kernel(
             known_secrets.push(token.to_string());
         }
     }
+    known_secrets
+}
+
+/// Legacy paths set ledger known-secrets too, so redaction
+/// applies outside the kernel (seam: legacy known-secrets).
+fn router_with_known_secrets(
+    router_config: router::config::RouterConfig,
+) -> anyhow::Result<RouterService> {
+    let secrets = known_secrets_from(&router_config, &None);
+    let router = RouterService::try_new(router_config)?;
+    router.ledger().set_known_secrets(secrets);
+    Ok(router)
+}
+
+fn save_imported_redacted(
+    session: &CanonicalSession,
+    router_config: &router::config::RouterConfig,
+) -> anyhow::Result<PathBuf> {
+    let secrets = known_secrets_from(router_config, &None);
+    Ok(save_session_redacted(session, &|text| {
+        let mut out = text.to_string();
+        for secret in &secrets {
+            if secret.len() >= 6 {
+                out = out.replace(secret.as_str(), "[redacted]");
+            }
+        }
+        router::ledger::redact_secret_patterns(&out)
+    })?)
+}
+
+/// Build the durable kernel for serve/ui: state home resolution,
+/// [kernel] config from providers.toml, known secrets registered
+/// with the redactor (values never logged).
+fn build_kernel(
+    router: &RouterService,
+    router_config: &router::config::RouterConfig,
+    config_path: Option<&std::path::Path>,
+    api_token: &Option<String>,
+) -> anyhow::Result<kernel::Kernel> {
+    let known_secrets = known_secrets_from(router_config, api_token);
     // M3: the router ledger/health/502 path redacts with the same
     // known-secrets set as the kernel.
     router.ledger().set_known_secrets(known_secrets.clone());
@@ -167,7 +202,9 @@ fn build_kernel(
     };
     for candidate in candidates {
         if let Ok(text) = std::fs::read_to_string(&candidate) {
-            kernel_config = kernel::model::KernelConfig::from_toml_str(&text);
+            kernel_config = kernel::model::KernelConfig::from_toml_str(&text).map_err(|e| {
+                anyhow::anyhow!("invalid kernel config in {}: {e}", candidate.display())
+            })?;
             break;
         }
     }
@@ -238,10 +275,12 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 router::ledger::Ledger::open(Some(std::path::Path::new(":memory:")))?
             };
+            let secrets = known_secrets_from(&router_config, &None);
             let router = RouterService::builder(router_config)
                 .ledger(ledger)
                 .read_only(true)
                 .build()?;
+            router.ledger().set_known_secrets(secrets);
             print_pool_status(router.config(), &router.health_snapshot(), None);
             print_ledger_summary(router.ledger());
         }
@@ -250,6 +289,7 @@ async fn main() -> anyhow::Result<()> {
             let ws = workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
             let ledger_path = router::ledger::default_ledger_path(Some(&ws));
             let ledger = router::ledger::Ledger::load(Some(&ledger_path));
+            ledger.set_known_secrets(known_secrets_from(&router_config, &None));
             print_ledger_summary(&ledger);
         }
 
@@ -374,7 +414,7 @@ async fn main() -> anyhow::Result<()> {
                     Ok(s) => s,
                     Err(_) => {
                         let imported = import_agy_session(&sid, &ws)?;
-                        let _ = save_session(&imported);
+                        let _ = save_imported_redacted(&imported, &router_config);
                         imported
                     }
                 }
@@ -404,7 +444,7 @@ async fn main() -> anyhow::Result<()> {
                 .load_mcp_servers_trusting_global_user_config_only(&ws)
                 .await;
 
-            let router = RouterService::try_new(router_config)?;
+            let router = router_with_known_secrets(router_config)?;
 
             tui::run_tui(session, router, registry, provider).await?;
         }
@@ -421,7 +461,7 @@ async fn main() -> anyhow::Result<()> {
                 Err(_) => {
                     println!("Session not found locally in .harness. Attempting import from agy discovery...");
                     let imported = import_agy_session(&session_id, &ws)?;
-                    let p = save_session(&imported)?;
+                    let p = save_imported_redacted(&imported, &router_config)?;
                     println!("Imported and persisted to {:?}", p);
                     imported
                 }
@@ -437,7 +477,7 @@ async fn main() -> anyhow::Result<()> {
                 .load_mcp_servers_trusting_global_user_config_only(&ws)
                 .await;
 
-            let router = RouterService::try_new(router_config)?;
+            let router = router_with_known_secrets(router_config)?;
 
             run_interactive_loop(session, router, registry, None, provider).await?;
         }
@@ -475,7 +515,7 @@ async fn main() -> anyhow::Result<()> {
                 .load_mcp_servers_trusting_global_user_config_only(&ws)
                 .await;
 
-            let router = RouterService::try_new(router_config)?;
+            let router = router_with_known_secrets(router_config)?;
 
             run_interactive_loop(session, router, registry, prompt, provider).await?;
         }

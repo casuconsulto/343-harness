@@ -3,7 +3,7 @@ use crate::ui::{print_ledger_summary, print_pool_status};
 use agy_session::discovery::list_agy_sessions;
 use agy_session::importer::import_agy_session;
 use agy_session::models::CanonicalSession;
-use agy_session::storage::{load_session, save_session};
+use agy_session::storage::{load_session, save_session_redacted};
 use colored::*;
 use router::compactor::compact_session_if_needed;
 use router::service::{CancelToken, RouterService};
@@ -70,7 +70,8 @@ pub async fn run_interactive_loop(
             let parts: Vec<&str> = input.split_whitespace().collect();
             match parts[0] {
                 "/exit" | "/quit" => {
-                    let _ = save_session(&session);
+                    let _ =
+                        save_session_redacted(&session, &|text| router.ledger().redact_text(text));
                     println!("Exiting session. State saved.");
                     break;
                 }
@@ -160,13 +161,17 @@ pub async fn run_interactive_loop(
                 }
                 "/resume" => {
                     if let Some(target_id) = parts.get(1) {
-                        let _ = save_session(&session);
+                        let _ = save_session_redacted(&session, &|text| {
+                            router.ledger().redact_text(text)
+                        });
                         let ws = session.workspace_root.clone();
                         match load_session(&ws, target_id)
                             .or_else(|_| import_agy_session(target_id, &ws))
                         {
                             Ok(loaded) => {
-                                let _ = save_session(&loaded);
+                                let _ = save_session_redacted(&loaded, &|text| {
+                                    router.ledger().redact_text(text)
+                                });
                                 println!(
                                     "Switched to session {} ({} messages).",
                                     loaded.session_id.bright_cyan(),
@@ -207,7 +212,9 @@ pub async fn run_interactive_loop(
                     .await;
                     if compacted {
                         println!("{}", "Session successfully compacted.".green());
-                        let _ = save_session(&session);
+                        let _ = save_session_redacted(&session, &|text| {
+                            router.ledger().redact_text(text)
+                        });
                     } else {
                         println!("Session history does not require compaction.");
                     }
@@ -340,7 +347,9 @@ pub async fn run_interactive_loop(
                 if let Some(diff) = diff_preview {
                     println!("{}", diff);
                 }
-                print!("Allow? [y=yes / n=no / a=always for this session]: ");
+                print!(
+                    "Allow? [y=yes / n=no / a=always for this tool class, this session, 24h max]: "
+                );
                 let _ = io::stdout().flush();
                 let mut line = String::new();
                 if io::stdin().read_line(&mut line).is_ok() {

@@ -2,7 +2,7 @@ use crate::engine::{run_turn, AgentEvent, ApprovalDecision, PlanStep, TurnOption
 use agy_session::discovery::{list_agy_sessions, DiscoveredSession};
 use agy_session::importer::import_agy_session;
 use agy_session::models::{CanonicalSession, Role};
-use agy_session::storage::{load_session, save_session};
+use agy_session::storage::{load_session, save_session_redacted};
 use crossterm::{
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -375,7 +375,9 @@ pub async fn run_tui(
                         match key.code {
                             KeyCode::Char('c') | KeyCode::Char('q') => {
                                 if let Some(ref s) = idle_state {
-                                    let _ = save_session(s);
+                                    let _ = save_session_redacted(s, &|text| {
+                                        router.ledger().redact_text(text)
+                                    });
                                 }
                                 should_quit = true;
                                 continue;
@@ -450,7 +452,9 @@ pub async fn run_tui(
                                 match parts[0] {
                                     "/exit" | "/quit" => {
                                         if let Some(ref s) = idle_state {
-                                            let _ = save_session(s);
+                                            let _ = save_session_redacted(s, &|text| {
+                                                router.ledger().redact_text(text)
+                                            });
                                         }
                                         should_quit = true;
                                     }
@@ -517,13 +521,18 @@ pub async fn run_tui(
                                         if let (Some(target_id), Some(ref mut s)) =
                                             (parts.get(1), idle_state.as_mut())
                                         {
-                                            let _ = save_session(s);
+                                            let _ = save_session_redacted(s, &|text| {
+                                                router.ledger().redact_text(text)
+                                            });
                                             let ws = s.workspace_root.clone();
                                             match load_session(&ws, target_id)
                                                 .or_else(|_| import_agy_session(target_id, &ws))
                                             {
                                                 Ok(loaded) => {
-                                                    let _ = save_session(&loaded);
+                                                    let _ =
+                                                        save_session_redacted(&loaded, &|text| {
+                                                            router.ledger().redact_text(text)
+                                                        });
                                                     session_id_label = loaded.session_id.clone();
                                                     entries.clear();
                                                     entries.push(ChatEntry {
@@ -590,7 +599,9 @@ pub async fn run_tui(
                                                 kind: "system".to_string(),
                                                 header: "compact".to_string(),
                                                 body: if compacted {
-                                                    let _ = save_session(s);
+                                                    let _ = save_session_redacted(s, &|text| {
+                                                        router.ledger().redact_text(text)
+                                                    });
                                                     "Session history compacted.".to_string()
                                                 } else {
                                                     "Session does not require compaction."
@@ -1072,7 +1083,7 @@ fn draw_ui(
             ),
             Span::raw("   "),
             Span::styled(
-                " [A] Always allow session ",
+                " [A] Always: this tool class, this session, 24h max ",
                 Style::default()
                     .fg(Color::Black)
                     .bg(Color::Yellow)

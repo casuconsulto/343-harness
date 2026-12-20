@@ -5,7 +5,7 @@ use agy_session::models::{
     CanonicalMessage, CanonicalSession, ContentPart, PlanState, Role, SessionSource, ToolCall,
 };
 use agy_session::rules::load_system_rules;
-use agy_session::storage::{load_session, save_session};
+use agy_session::storage::{load_session, save_session_redacted};
 use axum::{
     extract::{Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode},
@@ -362,8 +362,11 @@ async fn handle_health(State(state): State<AppState>) -> Response {
         })
         .collect();
 
+    let kernel_closed = state.kernel.is_closed();
     Json(json!({
-        "status": "ok",
+        "ok": !kernel_closed,
+        "status": if kernel_closed { "closed" } else { "ok" },
+        "kernel": state.kernel.health(),
         "service": "343-harness",
         "ollama_first": r.config().routing.ollama_first,
         "active_inferences": r.active_inferences(),
@@ -565,14 +568,17 @@ async fn handle_load_session(
 
     let session = match req.session_id.filter(|s| !s.trim().is_empty()) {
         Some(sid) => {
-            // Check in-memory first, then local storage, then Agy import
-            let existing = state.sessions.lock().await.get(&sid).cloned();
-            if let Some(s) = existing {
+            // M12: checkpoint sync first (restart mid-turn:
+            // cache/file are stale), then cache, storage, import.
+            if let Some(synced) = kernel_api::sync_session_from_checkpoint(&state, &sid).await {
+                synced
+            } else if let Some(s) = state.sessions.lock().await.get(&sid).cloned() {
                 s
             } else {
                 match load_session(&ws, &sid).or_else(|_| import_agy_session(&sid, &ws)) {
                     Ok(loaded) => {
-                        let _ = save_session(&loaded);
+                        let ledger = state.router.ledger();
+                        let _ = save_session_redacted(&loaded, &|text| ledger.redact_text(text));
                         loaded
                     }
                     Err(e) => {
@@ -1064,7 +1070,11 @@ pub async fn run_server(
 ) -> anyhow::Result<()> {
     let api_token = normalize_api_token(api_token);
     let addr = validate_bind(host, port, api_token.as_deref(), allow_insecure)?;
-    kernel.start();
+    // Lane B: start failure must not serve.
+    kernel
+        .start()
+        .map_err(|e| anyhow::anyhow!("kernel start failed: {e}"))?;
+    let kernel_for_shutdown = kernel.clone();
     let state = AppState {
         router,
         kernel,
@@ -1188,7 +1198,16 @@ pub async fn run_server(
     println!("  GET  /health               (harness + Ollama liveness)");
     info!("Listening on http://{}", addr);
 
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    // Lane B: await kernel shutdown and surface its error.
+    kernel_for_shutdown
+        .shutdown()
+        .await
+        .map_err(|e| anyhow::anyhow!("kernel shutdown failed: {e}"))?;
     Ok(())
 }
 

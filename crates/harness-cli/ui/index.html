@@ -556,16 +556,37 @@ async function sendPrompt() {
   if (!text || state.activeTurnId) return;
   if (!state.sessionId) await newSession();
 
-  ta.value = '';
   document.getElementById('ac-box').style.display = 'none';
-  appendMessage('user', 'you', text);
   setBusy(true, 'Starting turn...');
 
-  const res = await api('/api/agent/turn', {
-    method: 'POST',
-    body: JSON.stringify({ session_id: state.sessionId, prompt: text, provider: state.selectedProvider }),
-  });
-  const { turn_id } = await res.json();
+  let data = null;
+  try {
+    const res = await api('/api/agent/turn', {
+      method: 'POST',
+      body: JSON.stringify({ session_id: state.sessionId, prompt: text, provider: state.selectedProvider }),
+    });
+    data = await res.json().catch(() => null);
+    if (!res.ok || !data || !data.turn_id) {
+      // Turn refused (e.g. 409 session_turn_active): keep the
+      // prompt text, show the error, open no EventSource.
+      const msg = (data && data.error && data.error.message) || `turn failed (${res.status})`;
+      appendMessage('error', 'Error', msg);
+      setBusy(false, 'Idle — ready');
+      ta.focus();
+      return;
+    }
+  } catch (e) {
+    appendMessage('error', 'Error', `turn request failed: ${e.message || e}`);
+    setBusy(false, 'Idle — ready');
+    ta.focus();
+    return;
+  }
+  const turn_id = data.turn_id;
+  ta.value = '';
+  appendMessage('user', 'you', text);
+  if (data.approval_mode === 'checkout_grant_24h') {
+    appendMessage('system', 'Approval mode', 'Benign write/shell in this checkout is covered by a recorded checkout grant (24h). Destructive/outside/secret actions still ask.');
+  }
   state.activeTurnId = turn_id;
 
   const es = new EventSource(`/api/agent/events?turn_id=${encodeURIComponent(turn_id)}${state.token ? `&token=${encodeURIComponent(state.token)}` : ''}`);
@@ -590,7 +611,7 @@ async function sendPrompt() {
         break;
       case 'tool_proposed':
         if (ev.needs_approval) {
-          showApproval(turn_id, ev.name, ev.summary, ev.diff_preview);
+          showApproval(turn_id, ev);
         } else {
           appendToolCard(ev.name, ev.summary, ev.diff_preview, null, undefined);
         }
@@ -619,28 +640,55 @@ async function sendPrompt() {
   };
 }
 
-function showApproval(turnId, name, summary, diffPreview) {
+function showApproval(turnId, ev) {
   const c = document.getElementById('approval-container');
+  const approvalId = ev.approval_id || '';
+  const checkout = !!ev.is_checkout_card;
+  const scopePath = (ev.requested_scope && ev.requested_scope.path) || '';
+  const title = checkout
+    ? `Checkout approval: benign write/shell in ${scopePath}`
+    : `Approval Required: ${ev.name}`;
+  const note = checkout
+    ? 'Once covers benign write/patch/shell/process in this checkout for this run. Always covers this checkout for 24h across turns. Destructive/outside/secret/protected actions always ask separately.'
+    : 'Always-run covers this exact tool/scope for this run (24h). Always-task covers this task/turn only (24h); the next web turn asks again.';
+  const buttons = checkout
+    ? `
+        <button class="btn primary" onclick="submitApproval('${turnId}','${approvalId}','approve')">Approve once for this run</button>
+        <button class="btn" onclick="submitApproval('${turnId}','${approvalId}','always_checkout')">Always for this checkout (24h)</button>
+        <button class="btn danger" onclick="submitApproval('${turnId}','${approvalId}','deny')">Deny</button>`
+    : `
+        <button class="btn primary" onclick="submitApproval('${turnId}','${approvalId}','approve')">Approve once</button>
+        <button class="btn" onclick="submitApproval('${turnId}','${approvalId}','always_run')">Always for this run — this tool/scope (24h)</button>
+        <button class="btn" onclick="submitApproval('${turnId}','${approvalId}','always_task')">Always for this task/turn (24h; next turn asks again)</button>
+        <button class="btn danger" onclick="submitApproval('${turnId}','${approvalId}','deny')">Deny</button>`;
   c.innerHTML = `
     <div class="approval-bar">
-      <strong>Approval Required: ${escapeHtml(name)}</strong>
-      <div style="font-family:var(--font-mono); margin-top:4px;">${escapeHtml(summary)}</div>
-      ${diffPreview ? `<pre style="margin-top:8px; max-height:180px; overflow:auto; background:#090c10; padding:8px; border-radius:6px;">${formatDiff(diffPreview)}</pre>` : ''}
-      <div class="approval-actions">
-        <button class="btn primary" onclick="submitApproval('${turnId}','approve')">Approve</button>
-        <button class="btn" onclick="submitApproval('${turnId}','always_run')">Always Allow For Run (24h)</button>
-        <button class="btn" onclick="submitApproval('${turnId}','always')">Always Allow For Task (24h)</button>
-        <button class="btn danger" onclick="submitApproval('${turnId}','deny')">Deny</button>
+      <strong>${escapeHtml(title)}</strong>
+      <div style="font-family:var(--font-mono); margin-top:4px;">${escapeHtml(ev.summary || '')}</div>
+      <div style="margin-top:4px; opacity:0.85;">${escapeHtml(note)}</div>
+      ${ev.diff_preview ? `<pre style="margin-top:8px; max-height:180px; overflow:auto; background:#090c10; padding:8px; border-radius:6px;">${formatDiff(ev.diff_preview)}</pre>` : ''}
+      <div class="approval-actions">${buttons}
       </div>
     </div>`;
 }
 
-async function submitApproval(turnId, decision) {
-  document.getElementById('approval-container').innerHTML = '';
-  await api('/api/agent/approve', {
-    method: 'POST',
-    body: JSON.stringify({ turn_id: turnId, decision }),
-  });
+async function submitApproval(turnId, approvalId, decision) {
+  const c = document.getElementById('approval-container');
+  try {
+    const res = await api('/api/agent/approve', {
+      method: 'POST',
+      body: JSON.stringify({ turn_id: turnId, approval_id: approvalId, decision }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || data.ok === false) {
+      const msg = (data && data.error && data.error.message) || `approval failed (${res.status})`;
+      appendMessage('error', 'Approval error', msg);
+      return; // keep the card visible; do not pretend it landed
+    }
+    c.innerHTML = '';
+  } catch (e) {
+    appendMessage('error', 'Approval error', `approval request failed: ${e.message || e}`);
+  }
 }
 
 async function cancelTurn() {

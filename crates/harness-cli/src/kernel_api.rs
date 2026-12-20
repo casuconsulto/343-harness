@@ -8,12 +8,21 @@
 //! or provenance. `source_kind` is derived from the surface that
 //! authenticated the request ("http" here, "web" for the compat
 //! turn), never from the request body. Web turns create an
-//! existing-checkout task with NO grants: writes/shell in the real
-//! checkout park on a real approval card (compat approve endpoint),
-//! and "always" decisions mint expiring run/task-scoped grants.
+//! existing-checkout task with NO silent grants: the first
+//! benign write/shell in the real checkout parks on one
+//! checkout approval card; "once" covers benign calls for
+//! that run, "always for this checkout (24h)" mints a
+//! task/run-NULL checkout grant covering benign calls in
+//! that checkout across turns. Destructive/outside/secret/
+//! protected calls always prompt per action. The only
+//! grant-at-create path is the explicit
+//! `grant_existing_checkout_write: true` flag (cli flag),
+//! which mints/reuses that same expiring checkout grant and
+//! records it; `harness ui --yes` is the same explicit mode
+//! for web turns.
 
 use crate::server::{check_auth, check_auth_with_query, AppState};
-use agy_session::storage::save_session;
+use agy_session::storage::save_session_redacted;
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -224,10 +233,6 @@ fn event_json(state: &AppState, event: &EventRow) -> Value {
     row_json(state, serde_json::to_value(event).unwrap_or(json!({})))
 }
 
-fn latest_seq(state: &AppState) -> Option<i64> {
-    state.kernel.store().latest_event_seq().ok()
-}
-
 fn idempotency_key(headers: &HeaderMap) -> Option<String> {
     headers
         .get("idempotency-key")
@@ -297,6 +302,10 @@ const CREATE_FIELDS: &[&str] = &[
     "minimum_context_tokens",
     "max_attempts",
     "requested_model",
+    // Explicit recorded checkout-grant-at-create flag (cli
+    // --grant-existing-checkout-write): mints/reuses the
+    // expiring checkout grant, never a silent grant.
+    "grant_existing_checkout_write",
 ];
 const VERIFICATION_FIELDS: &[&str] = &["name", "argv", "shell", "cwd", "timeout_secs", "required"];
 const BUDGET_FIELDS: &[&str] = &[
@@ -370,23 +379,17 @@ fn parse_http_create_task(state: &AppState, body: &Value) -> Result<CreateTaskRe
     } else {
         routing
     };
-    if let Some(tier) = routing.get("minimum_tier") {
-        if !tier.is_null() {
-            match tier.as_str() {
-                Some(t) if VALID_TIERS.contains(&t) => {}
-                _ => {
-                    return Err(bad_request(
-                        state,
-                        "invalid_minimum_tier",
-                        format!(
-                            "minimum_tier must be one of {}; got {}",
-                            VALID_TIERS.join("|"),
-                            cap_text(&tier.to_string(), 80)
-                        ),
-                    ))
-                }
-            }
-        }
+    // Nested routing keys allowlisted + typed (M9): unknown
+    // nested field / wrong-typed value is a named 400.
+    if let Err(message) = validate_routing_value(&routing) {
+        let code = if message.starts_with("unknown routing field") {
+            "unknown_field"
+        } else if message.contains("minimum_tier") {
+            "invalid_minimum_tier"
+        } else {
+            "invalid_routing"
+        };
+        return Err(bad_request(state, code, message));
     }
 
     // Budget: unknown keys rejected; an omitted cost cap defaults
@@ -610,6 +613,70 @@ fn parse_http_create_task(state: &AppState, body: &Value) -> Result<CreateTaskRe
         }
     };
 
+    // Wrong-typed priority/requires_vision are named 400s,
+    // never silent defaults (M9).
+    let priority = match obj.get("priority") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| bad_request(state, "invalid_request", "priority must be an integer"))?,
+    };
+    let requires_vision = match obj.get("requires_vision") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(bad_request(
+                state,
+                "invalid_routing",
+                "requires_vision must be a boolean",
+            ))
+        }
+    };
+    let grant_checkout = match obj.get("grant_existing_checkout_write") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(bad_request(
+                state,
+                "invalid_request",
+                "grant_existing_checkout_write must be a boolean",
+            ))
+        }
+    };
+    let repo_path = opt_string("repo_path")?;
+    let (grants, grant_expires_at_ms) = if grant_checkout {
+        if workspace_mode != WorkspaceMode::ExistingCheckout {
+            return Err(bad_request(
+                state,
+                "invalid_grant",
+                "grant_existing_checkout_write requires workspace_mode existing_checkout",
+            ));
+        }
+        let repo = repo_path.as_deref().ok_or_else(|| {
+            bad_request(
+                state,
+                "invalid_grant",
+                "grant_existing_checkout_write requires repo_path",
+            )
+        })?;
+        let canonical = FsPath::new(repo).canonicalize().map_err(|_| {
+            bad_request(
+                state,
+                "invalid_grant",
+                format!("repo_path {repo} is not an existing directory"),
+            )
+        })?;
+        (
+            vec![GrantScope {
+                capability: Some("existing_checkout_write".to_string()),
+                path: Some(canonical.display().to_string()),
+                ..Default::default()
+            }],
+            Some(now_ms() + DEFAULT_GRANT_TTL_MS),
+        )
+    } else {
+        (Vec::new(), None)
+    };
     Ok(CreateTaskRequest {
         title: opt_string("title")?.map(|t| redactor.redact(&t)),
         prompt,
@@ -617,24 +684,21 @@ fn parse_http_create_task(state: &AppState, body: &Value) -> Result<CreateTaskRe
         // client claims to be (H2).
         source_kind: "http".to_string(),
         source_ref: opt_string("source_ref")?.map(|t| redactor.redact(&t)),
-        repo_path: opt_string("repo_path")?,
+        repo_path,
         workspace_mode,
         base_ref: opt_string("base_ref")?,
         routing,
         budget,
         verification,
-        priority: obj.get("priority").and_then(|v| v.as_i64()).unwrap_or(0),
-        grants: Vec::new(),
-        grant_expires_at_ms: None,
+        priority,
+        grants,
+        grant_expires_at_ms,
         seed_session_json: None,
         session_id: None,
         minimum_tier,
         allowed_entries: string_list("allowed_entries")?,
         denied_entries: string_list("denied_entries")?,
-        requires_vision: obj
-            .get("requires_vision")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
+        requires_vision,
         minimum_context_tokens: opt_u64("minimum_context_tokens")?,
         max_attempts: opt_u64("max_attempts")?,
         requested_model: opt_string("requested_model")?,
@@ -838,26 +902,27 @@ async fn resume_run_response(
         }
         Err(e) => return store_error_response(state, e),
     };
-    // Idempotent replay: if this key already produced a run, the
-    // store returns it; the guard must not block the replay. The
-    // guard only blocks live/force-only states, and a successful
-    // first resume leaves the source in a resumable state, so
-    // checking the guard first is replay-safe except for
-    // force-only sources resumed with force — also fine, force is
-    // part of the replayed request shape the cli resends.
-    if let Some(resp) = resume_guard(state, &from, req.force) {
-        return resp;
+    // Idempotent replay before guards (B4/M11): with a key,
+    // the store checks replay before its guard, so a retry of
+    // a successful resume replays instead of 409ing on the
+    // now-live sibling run. Without a key the api guard maps
+    // the refusal to a 409 naming status/transitions; with a
+    // key the store guard still refuses non-replay resumes.
+    if key.is_none() {
+        if let Some(resp) = resume_guard(state, &from, req.force) {
+            return resp;
+        }
     }
-    match state.kernel.resume_run_with_options(
+    match state.kernel.resume_run_with_options_seq(
         from_run_id,
         key.as_deref(),
         req.fresh_worktree,
         req.force,
     ) {
-        Ok((run, replayed)) => Json(json!({
+        Ok((run, replayed, seq)) => Json(json!({
             "run": run_json(state, &run),
             "replayed": replayed,
-            "event_seq": latest_seq(state),
+            "event_seq": seq,
             "idempotency_key": key,
         }))
         .into_response(),
@@ -1150,10 +1215,13 @@ pub async fn handle_cancel_run(
         return resp;
     }
     let key = idempotency_key(&headers);
-    match state.kernel.cancel_run_with_key(&run_id, key.as_deref()) {
-        Ok(run) => Json(json!({
+    match state
+        .kernel
+        .cancel_run_with_key_seq(&run_id, key.as_deref())
+    {
+        Ok((run, seq)) => Json(json!({
             "run": run_json(&state, &run),
-            "event_seq": latest_seq(&state),
+            "event_seq": seq,
             "idempotency_key": key,
         }))
         .into_response(),
@@ -1236,53 +1304,7 @@ pub async fn handle_list_approvals(
 /// the decision; the decision may add path/cost pins, but may not
 /// invent a different capability/tool/risk/destination.
 pub(crate) fn grant_scope_is_subset(decided: &GrantScope, requested: &GrantScope) -> bool {
-    fn pinned_equal(decided: &Option<String>, requested: &Option<String>) -> bool {
-        match requested {
-            Some(req) => decided.as_deref() == Some(req.as_str()),
-            // Adding a pin where none was requested narrows, except
-            // capability, which names a different authority class.
-            None => true,
-        }
-    }
-    if decided.capability != requested.capability {
-        return false;
-    }
-    if !pinned_equal(&decided.tool_name, &requested.tool_name)
-        || !pinned_equal(&decided.risk_class, &requested.risk_class)
-        || !pinned_equal(&decided.network_destination, &requested.network_destination)
-        || !pinned_equal(&decided.command_hash, &requested.command_hash)
-    {
-        return false;
-    }
-    match (&decided.path, &requested.path) {
-        (Some(decided_path), Some(requested_path)) => {
-            let decided_path = FsPath::new(decided_path);
-            let requested_path = FsPath::new(requested_path);
-            if !(decided_path == requested_path || decided_path.starts_with(requested_path)) {
-                return false;
-            }
-        }
-        (None, Some(_)) => return false, // dropping the path pin widens
-        _ => {}
-    }
-    match (
-        decided.max_estimated_cost_usd,
-        requested.max_estimated_cost_usd,
-    ) {
-        (Some(decided_cap), Some(requested_cap)) => {
-            if !(decided_cap.is_finite() && decided_cap >= 0.0 && decided_cap <= requested_cap) {
-                return false;
-            }
-        }
-        (None, Some(_)) => return false,
-        (Some(decided_cap), None) => {
-            if !(decided_cap.is_finite() && decided_cap >= 0.0) {
-                return false;
-            }
-        }
-        (None, None) => {}
-    }
-    true
+    decided.is_subset_of(requested)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1290,7 +1312,7 @@ pub(crate) fn grant_scope_is_subset(decided: &GrantScope, requested: &GrantScope
 pub struct DecisionRequest {
     pub decision: String, // approve | deny
     #[serde(default)]
-    pub scope: Option<String>, // once | run | task
+    pub scope: Option<String>, // once | run | task | checkout
     #[serde(default)]
     pub note: Option<String>,
     /// Ignored: decided_by is derived from the authenticated
@@ -1336,18 +1358,22 @@ pub async fn handle_decide_approval(
         }
     };
     let scope = req.scope.as_deref().unwrap_or("once");
-    if !matches!(scope, "once" | "run" | "task") {
-        return bad_request(&state, "invalid_scope", "scope must be once|run|task");
+    if !matches!(scope, "once" | "run" | "task" | "checkout") {
+        return bad_request(
+            &state,
+            "invalid_scope",
+            "scope must be once|run|task|checkout",
+        );
     }
-    // Run/task grants require an explicit, bounded expiry (H2:
-    // no expiry-less grants from any surface).
+    // Run/task/checkout grants require an explicit, bounded
+    // expiry (H2: no expiry-less grants from any surface).
     if approve && scope != "once" {
         match req.grant_expires_at_ms {
             None => {
                 return bad_request(
                     &state,
                     "grant_expiry_required",
-                    "scope run|task requires grant_expires_at_ms (expiry-less grants are not minted)",
+                    "scope run|task|checkout requires grant_expires_at_ms (expiry-less grants are not minted)",
                 );
             }
             Some(exp) => {
@@ -1388,7 +1414,7 @@ pub async fn handle_decide_approval(
         }
     }
     let key = idempotency_key(&headers);
-    match state.kernel.decide_approval_with_key(
+    match state.kernel.decide_approval_with_key_seq(
         &approval_id,
         approve,
         "http",
@@ -1398,9 +1424,11 @@ pub async fn handle_decide_approval(
         req.grant_expires_at_ms,
         key.as_deref(),
     ) {
-        Ok(approval) => Json(json!({
+        Ok((approval, seq)) => Json(json!({
             "approval": row_json(&state, serde_json::to_value(&approval).unwrap_or(json!({}))),
-            "event_seq": latest_seq(&state),
+            "scope": scope,
+            "grant_expires_at_ms": req.grant_expires_at_ms,
+            "event_seq": seq,
             "idempotency_key": key,
         }))
         .into_response(),
@@ -1410,8 +1438,10 @@ pub async fn handle_decide_approval(
 
 #[derive(Debug, Deserialize)]
 pub struct GrantsQuery {
-    pub task_id: String,
-    pub run_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
 }
 
 pub async fn handle_list_grants(
@@ -1422,7 +1452,13 @@ pub async fn handle_list_grants(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    match state.kernel.store().grants_for(&q.task_id, &q.run_id) {
+    let grants = match (&q.task_id, &q.run_id) {
+        (Some(task_id), Some(run_id)) => state.kernel.store().grants_for(task_id, run_id),
+        // No task/run context: list all grants incl. checkout
+        // grants (task/run NULL) so they are listable/revocable.
+        _ => state.kernel.store().list_grants(1000),
+    };
+    match grants {
         Ok(grants) => Json(json!({
             "grants": grants
                 .iter()
@@ -1442,17 +1478,14 @@ pub async fn handle_revoke_grant(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    match state.kernel.revoke_grant(&grant_id) {
-        Ok(revoked) => {
-            let event_seq = if revoked { latest_seq(&state) } else { None };
-            Json(json!({
-                "ok": true,
-                "grant_id": grant_id,
-                "revoked": revoked,
-                "event_seq": event_seq,
-            }))
-            .into_response()
-        }
+    match state.kernel.revoke_grant_seq(&grant_id) {
+        Ok((revoked, event_seq)) => Json(json!({
+            "ok": true,
+            "grant_id": grant_id,
+            "revoked": revoked,
+            "event_seq": event_seq,
+        }))
+        .into_response(),
         Err(e) => store_error_response(&state, e),
     }
 }
@@ -1554,8 +1587,18 @@ pub async fn handle_process_input(
             );
         }
     };
-    match state.kernel.process_input(&process_id, &req.data).await {
-        Ok(()) => Json(json!({"ok": true, "event_seq": latest_seq(&state)})).into_response(),
+    let key = idempotency_key(&headers);
+    match state
+        .kernel
+        .process_input_with_key(&process_id, &req.data, key.as_deref())
+        .await
+    {
+        Ok(mut value) => {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("idempotency_key".to_string(), json!(key));
+            }
+            Json(state.kernel.store().redactor().redact_value(&value)).into_response()
+        }
         Err(e) => api_error(
             &state,
             StatusCode::CONFLICT,
@@ -1574,8 +1617,18 @@ pub async fn handle_process_kill(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    match state.kernel.process_kill(&process_id).await {
-        Ok(value) => Json(state.kernel.store().redactor().redact_value(&value)).into_response(),
+    let key = idempotency_key(&headers);
+    match state
+        .kernel
+        .process_kill_with_key(&process_id, key.as_deref())
+        .await
+    {
+        Ok(mut value) => {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("idempotency_key".to_string(), json!(key));
+            }
+            Json(state.kernel.store().redactor().redact_value(&value)).into_response()
+        }
         Err(e) => api_error(
             &state,
             StatusCode::CONFLICT,
@@ -1646,12 +1699,7 @@ pub async fn handle_cleanup_run(
         .kernel
         .cleanup_run_worktree(&run_id, req.delete_branch)
     {
-        Ok(mut value) => {
-            if let Some(obj) = value.as_object_mut() {
-                obj.insert("event_seq".to_string(), json!(latest_seq(&state)));
-            }
-            Json(value).into_response()
-        }
+        Ok(value) => Json(value).into_response(),
         Err(e) => store_error_response_for_run(&state, e, Some(&run_id)),
     }
 }
@@ -1734,6 +1782,8 @@ pub struct AgentTurnCompatRequest {
     pub prompt: String,
     #[serde(default)]
     pub provider: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 /// POST /api/agent/turn as kernel task/run creation. One active
@@ -1746,6 +1796,34 @@ pub struct AgentTurnCompatRequest {
 /// compat approve endpoint maps approve/always-run/always-task/
 /// deny, with "always" minting an expiring scoped grant. There is
 /// no silent self-grant and no expiry-less grant on this path.
+/// M12: sync the in-memory session cache from the latest
+/// kernel checkpoint for this session (restart mid-turn: the
+/// file cache is stale, the checkpoint is truth).
+pub(crate) async fn sync_session_from_checkpoint(
+    state: &AppState,
+    session_id: &str,
+) -> Option<agy_session::models::CanonicalSession> {
+    let run = state
+        .kernel
+        .store()
+        .latest_run_for_session(session_id)
+        .ok()??;
+    let checkpoint = state.kernel.store().load_checkpoint(&run.id).ok()??;
+    let session: agy_session::models::CanonicalSession = serde_json::from_str(&checkpoint).ok()?;
+    if session.session_id != session_id {
+        return None;
+    }
+    state
+        .sessions
+        .lock()
+        .await
+        .insert(session_id.to_string(), session.clone());
+    let _ = save_session_redacted(&session, &|text| {
+        state.kernel.store().redactor().redact(text)
+    });
+    Some(session)
+}
+
 pub async fn handle_agent_turn_compat(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1777,22 +1855,88 @@ pub async fn handle_agent_turn_compat(
             json!({}),
         );
     };
+    let key = idempotency_key(&headers).or_else(|| req.idempotency_key.clone());
     let _guard = state.command_lock.lock().await;
-    if let Ok(Some(active)) = state.kernel.store().active_run_for_session(&req.session_id) {
-        return api_error(
-            &state,
-            StatusCode::CONFLICT,
-            "session_turn_active",
-            "a turn is already active for this session",
-            json!({
-                "active_run_id": active.id,
-                "current_status": active.status,
-                "allowed_transitions": allowed_transitions(&active.status),
-            }),
-        );
+    // Replay before guard (B4): with a key, a retry of the
+    // turn that created the active run replays through the
+    // store instead of 409ing on its own run.
+    if key.is_none() {
+        if let Ok(Some(active)) = state.kernel.store().active_run_for_session(&req.session_id) {
+            return api_error(
+                &state,
+                StatusCode::CONFLICT,
+                "session_turn_active",
+                "a turn is already active for this session",
+                json!({
+                    "active_run_id": active.id,
+                    "current_status": active.status,
+                    "allowed_transitions": allowed_transitions(&active.status),
+                }),
+            );
+        }
     }
     let workspace = session.workspace_root.clone();
+    // Seed from checkpoint-synced state (M12): restart
+    // mid-turn must not seed the stale file cache.
+    let session = sync_session_from_checkpoint(&state, &req.session_id)
+        .await
+        .unwrap_or(session);
     let seed = serde_json::to_string(&session).ok();
+    // Approval mode (seam5): --yes (Auto) explicitly mints/
+    // reuses the recorded 24h checkout grant; Ask surfaces an
+    // already-active checkout grant honestly; otherwise
+    // per-action cards. Deny refuses the turn.
+    let canonical_workspace = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.clone());
+    let checkout_scope = GrantScope {
+        capability: Some("existing_checkout_write".to_string()),
+        path: Some(canonical_workspace.display().to_string()),
+        ..Default::default()
+    };
+    let (approval_mode, turn_grants): (&str, Vec<Value>) = match state.default_policy {
+        tools::gate::PermissionPolicy::Auto => {
+            match state.kernel.ensure_checkout_grant(
+                &checkout_scope,
+                "web_ui_yes",
+                Some(now_ms() + DEFAULT_GRANT_TTL_MS),
+            ) {
+                Ok((grant, _minted)) => (
+                    "checkout_grant_24h",
+                    vec![row_json(
+                        &state,
+                        serde_json::to_value(&grant).unwrap_or(json!({})),
+                    )],
+                ),
+                Err(e) => return store_error_response(&state, e),
+            }
+        }
+        tools::gate::PermissionPolicy::Deny => {
+            return api_error(
+                &state,
+                StatusCode::FORBIDDEN,
+                "approval_mode_deny",
+                "web turns are refused: default policy is deny",
+                json!({}),
+            );
+        }
+        tools::gate::PermissionPolicy::Ask => {
+            match state
+                .kernel
+                .store()
+                .active_checkout_grant("existing_checkout_write", &canonical_workspace)
+            {
+                Ok(Some(grant)) => (
+                    "checkout_grant_24h",
+                    vec![row_json(
+                        &state,
+                        serde_json::to_value(&grant).unwrap_or(json!({})),
+                    )],
+                ),
+                _ => ("per_action", Vec::new()),
+            }
+        }
+    };
     let create = CreateTaskRequest {
         title: Some(format!("web turn {}", req.session_id)),
         prompt: req.prompt.clone(),
@@ -1805,16 +1949,15 @@ pub async fn handle_agent_turn_compat(
         budget: Budget::default(),
         verification: Vec::new(),
         priority: 10,
-        // H1: no silent existing_checkout_write /
-        // shared_workspace_write grants. Approval cards gate
-        // write/shell in the real checkout.
+        // H1/seam5: no silent grants on the task. A checkout
+        // grant exists only via the explicit --yes mode above
+        // or an earlier approval card, recorded as such.
         grants: Vec::new(),
         grant_expires_at_ms: None,
         seed_session_json: seed,
         session_id: Some(req.session_id.clone()),
         ..Default::default()
     };
-    let key = idempotency_key(&headers);
     match state.kernel.create_task(&create, key.as_deref()) {
         Ok(created) => {
             // Sync the session cache from the checkpoint when the
@@ -1838,7 +1981,9 @@ pub async fn handle_agent_turn_compat(
                                     agy_session::models::CanonicalSession,
                                 >(&checkpoint)
                                 {
-                                    let _ = save_session(&session);
+                                    let _ = save_session_redacted(&session, &|text| {
+                                        kernel.store().redactor().redact(text)
+                                    });
                                     sessions.lock().await.insert(session_id.clone(), session);
                                 }
                             }
@@ -1856,8 +2001,10 @@ pub async fn handle_agent_turn_compat(
                 "event_seq": created.event_seq,
                 // Surfaced so the ui can say what will happen:
                 // existing-checkout writes/shell ask first.
-                "approval_mode": "per_action",
-                "grants": [],
+                "approval_mode": approval_mode,
+                "grants": turn_grants,
+                "replayed": created.replayed,
+                "idempotency_key": key,
             }))
             .into_response()
         }
@@ -1939,9 +2086,11 @@ fn translate_event(state: &AppState, event: &EventRow) -> Option<Value> {
                 .get_approval(approval_id)
                 .ok()
                 .flatten();
-            let (name, diff_preview) = match &approval {
+            let (name, diff_preview, approval_kind, requested_scope) = match &approval {
                 Some(a) => {
                     let detail: Value = serde_json::from_str(&a.detail_json).unwrap_or(json!({}));
+                    let scope: Value =
+                        serde_json::from_str(&a.requested_scope_json).unwrap_or(json!({}));
                     (
                         detail
                             .get("tool_name")
@@ -1949,10 +2098,17 @@ fn translate_event(state: &AppState, event: &EventRow) -> Option<Value> {
                             .unwrap_or(&a.kind)
                             .to_string(),
                         detail.get("diff_preview").cloned().unwrap_or(Value::Null),
+                        a.kind.clone(),
+                        scope,
                     )
                 }
-                None => (String::new(), Value::Null),
+                None => (String::new(), Value::Null, String::new(), json!({})),
             };
+            let is_checkout_card = requested_scope.get("tool_name").is_none()
+                && matches!(
+                    requested_scope.get("capability").and_then(|v| v.as_str()),
+                    Some("existing_checkout_write") | Some("shared_workspace_write")
+                );
             Some(json!({
                 "type": "tool_proposed",
                 "call_id": payload.get("tool_call_id").cloned().unwrap_or(json!("")),
@@ -1961,6 +2117,9 @@ fn translate_event(state: &AppState, event: &EventRow) -> Option<Value> {
                 "diff_preview": diff_preview,
                 "needs_approval": true,
                 "approval_id": approval_id,
+                "approval_kind": approval_kind,
+                "requested_scope": requested_scope,
+                "is_checkout_card": is_checkout_card,
             }))
         }
         "tool.finished" => Some(json!({
@@ -2140,6 +2299,10 @@ pub async fn handle_agent_events_compat(
 pub struct AgentApproveCompatRequest {
     pub turn_id: String,
     pub decision: String,
+    /// Seam7: exact approval card being decided. Required;
+    /// absent/stale/mismatched errors, never latest-pending.
+    #[serde(default)]
+    pub approval_id: Option<String>,
 }
 
 pub async fn handle_agent_approve_compat(
@@ -2160,12 +2323,26 @@ pub async fn handle_agent_approve_compat(
             );
         }
     };
-    // Legacy approve-always, scoped (parent default): "always" is a
-    // task-scoped grant, "always_run" a run-scoped one; both expire.
-    // Unknown decisions are rejected, never treated as deny.
+    let approval_id = match req.approval_id.as_deref() {
+        Some(a) if !a.trim().is_empty() => a.to_string(),
+        _ => {
+            return bad_request(
+                &state,
+                "approval_id_required",
+                "approval_id is required: decisions bind the exact approval card",
+            )
+        }
+    };
+    // Exact scopes, named in the ui labels: approve = once
+    // (checkout card: benign calls this run), always_run =
+    // this run, always_task = this task/turn (next web turn
+    // asks again), always_checkout / legacy always = this
+    // checkout for 24h across turns. Unknown decisions are
+    // rejected, never treated as deny.
     let (approve, scope) = match req.decision.to_lowercase().as_str() {
         "approve" | "yes" => (true, "once"),
-        "always" | "always_task" => (true, "task"),
+        "always" | "always_checkout" => (true, "checkout"),
+        "always_task" => (true, "task"),
         "always_run" => (true, "run"),
         "deny" | "no" => (false, "once"),
         other => {
@@ -2173,35 +2350,79 @@ pub async fn handle_agent_approve_compat(
                 &state,
                 "invalid_decision",
                 format!(
-                    "unknown decision '{}' (approve|always_run|always|deny)",
+                    "unknown decision '{}' (approve|always_run|always_task|always_checkout|deny)",
                     cap_text(other, 40)
                 ),
             );
         }
     };
-    let pending = state
-        .kernel
-        .store()
-        .pending_approval_for_run(&req.turn_id)
-        .ok()
-        .flatten();
-    let Some(approval) = pending else {
-        return Json(json!({"ok": false, "message": "No pending approval"})).into_response();
+    let approval = match state.kernel.store().get_approval(&approval_id) {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            return api_error(
+                &state,
+                StatusCode::NOT_FOUND,
+                "approval_not_found",
+                format!("approval {approval_id} not found"),
+                json!({"approval_id": approval_id}),
+            )
+        }
+        Err(e) => return store_error_response(&state, e),
     };
+    if approval.run_id.as_deref() != Some(req.turn_id.as_str()) {
+        return api_error(
+            &state,
+            StatusCode::CONFLICT,
+            "approval_turn_mismatch",
+            "approval does not belong to this turn; refusing to decide a different approval",
+            json!({"approval_id": approval_id}),
+        );
+    }
+    if approval.status != "pending" {
+        return api_error(
+            &state,
+            StatusCode::CONFLICT,
+            "approval_not_pending",
+            format!("approval is {}, not pending", approval.status),
+            json!({"approval_id": approval_id, "status": approval.status}),
+        );
+    }
+    if scope == "checkout" {
+        let requested: GrantScope =
+            serde_json::from_str(&approval.requested_scope_json).unwrap_or_default();
+        if !requested.is_checkout_scope() {
+            return bad_request(
+                &state,
+                "invalid_scope",
+                "always_checkout is only available on the checkout approval card",
+            );
+        }
+    }
     let expires = if approve && scope != "once" {
         Some(now_ms() + DEFAULT_GRANT_TTL_MS)
     } else {
         None
     };
-    match state
-        .kernel
-        .decide_approval(&approval.id, approve, "web", None, None, scope, expires)
-    {
-        Ok(_) => Json(json!({
+    let key = idempotency_key(&headers);
+    match state.kernel.decide_approval_with_key_seq(
+        &approval_id,
+        approve,
+        "web",
+        None,
+        None,
+        scope,
+        expires,
+        key.as_deref(),
+    ) {
+        Ok((decided, seq)) => Json(json!({
             "ok": true,
+            "approval_id": approval_id,
+            "decision": req.decision,
             "scope": scope,
             "grant_expires_at_ms": expires,
-            "event_seq": latest_seq(&state),
+            "status": decided.status,
+            "event_seq": seq,
+            "idempotency_key": key,
         }))
         .into_response(),
         Err(e) => store_error_response(&state, e),
@@ -2235,11 +2456,11 @@ pub async fn handle_agent_cancel_compat(
     let key = idempotency_key(&headers);
     match state
         .kernel
-        .cancel_run_with_key(&req.turn_id, key.as_deref())
+        .cancel_run_with_key_seq(&req.turn_id, key.as_deref())
     {
-        Ok(_) => Json(json!({
+        Ok((_, seq)) => Json(json!({
             "ok": true,
-            "event_seq": latest_seq(&state),
+            "event_seq": seq,
             "idempotency_key": key,
         }))
         .into_response(),
@@ -2765,5 +2986,305 @@ mod tests {
             ..requested.clone()
         };
         assert!(!grant_scope_is_subset(&invented_capability, &requested));
+    }
+    fn keyed(key: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("idempotency-key", key.parse().unwrap());
+        headers
+    }
+
+    #[tokio::test]
+    async fn m9_nested_routing_and_wrong_types_named_400() {
+        let state = test_state(None);
+        let ws = temp_workspace();
+        for (body, code) in [
+            (
+                json!({"prompt":"x","repo_path":ws.display().to_string(),"workspace_mode":"read_only_shared","routing":{"bogus_key":1}}),
+                "unknown_field",
+            ),
+            (
+                json!({"prompt":"x","repo_path":ws.display().to_string(),"workspace_mode":"read_only_shared","routing":{"requires_vision":"yes"}}),
+                "invalid_routing",
+            ),
+            (
+                json!({"prompt":"x","repo_path":ws.display().to_string(),"workspace_mode":"read_only_shared","priority":"high"}),
+                "invalid_request",
+            ),
+            (
+                json!({"prompt":"x","repo_path":ws.display().to_string(),"workspace_mode":"read_only_shared","requires_vision":"yes"}),
+                "invalid_routing",
+            ),
+        ] {
+            let resp =
+                handle_create_task(AxumState(state.clone()), HeaderMap::new(), Json(body)).await;
+            let (status, value) = body_json(resp).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+            assert_eq!(value["error"]["code"], code, "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grant_at_create_flag_mints_checkout_grant_and_replays() {
+        let state = test_state(None);
+        let ws = temp_workspace();
+        // Wrong mode refuses named.
+        let resp = handle_create_task(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"prompt":"x","repo_path":ws.display().to_string(),"workspace_mode":"read_only_shared","grant_existing_checkout_write":true})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["code"], "invalid_grant");
+        let body = json!({"prompt":"x","repo_path":ws.display().to_string(),"workspace_mode":"existing_checkout","grant_existing_checkout_write":true});
+        let resp = handle_create_task(
+            AxumState(state.clone()),
+            keyed("grant-create-1"),
+            Json(body.clone()),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let grants = state.kernel.store().list_grants(10).unwrap();
+        assert_eq!(grants.len(), 1);
+        assert!(grants[0].task_id.is_none() && grants[0].run_id.is_none());
+        assert!(grants[0].expires_at_ms.is_some());
+        // Same-key retry replays (expiry excluded from hash).
+        let resp = handle_create_task(
+            AxumState(state.clone()),
+            keyed("grant-create-1"),
+            Json(body),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert!(status.is_success(), "{value}");
+        assert_eq!(state.kernel.store().list_grants(10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn seam7_compat_approve_binds_approval_id() {
+        let state = test_state(None);
+        let ws = temp_workspace();
+        seed_session(&state, "sess-approve", ws.clone()).await;
+        let resp = handle_agent_turn_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"session_id":"sess-approve","prompt":"hello"})),
+        )
+        .await;
+        let (_, value) = body_json(resp).await;
+        let turn_id = value["turn_id"].as_str().unwrap().to_string();
+        let task_id = value["task_id"].as_str().unwrap().to_string();
+        let canonical = ws.canonicalize().unwrap();
+        let checkout = GrantScope {
+            capability: Some("existing_checkout_write".to_string()),
+            path: Some(canonical.display().to_string()),
+            ..Default::default()
+        };
+        let approval = state
+            .kernel
+            .store()
+            .create_approval(
+                &task_id,
+                &turn_id,
+                None,
+                "checkout",
+                "card",
+                json!({}),
+                &checkout,
+                None,
+            )
+            .unwrap();
+        // Missing id: named 400, nothing decided.
+        let resp = handle_agent_approve_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"turn_id":turn_id,"decision":"always_checkout"})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["code"], "approval_id_required");
+        // Stale/unknown id: 404, never latest.
+        let resp = handle_agent_approve_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"turn_id":turn_id,"approval_id":"nope","decision":"always_checkout"})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+        // Mismatched turn: 409.
+        let resp = handle_agent_approve_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"turn_id":"other-run","approval_id":approval.id,"decision":"always_checkout"})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"]["code"], "approval_turn_mismatch");
+        // Exact id + always_checkout mints checkout grant.
+        let resp = handle_agent_approve_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"turn_id":turn_id,"approval_id":approval.id,"decision":"always_checkout"})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["scope"], "checkout");
+        assert!(value["event_seq"].as_i64().is_some());
+        let grants = state.kernel.store().list_grants(10).unwrap();
+        assert_eq!(grants.len(), 1);
+        assert!(grants[0].task_id.is_none());
+        // Deciding again: not pending, error not latest.
+        let resp = handle_agent_approve_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"turn_id":turn_id,"approval_id":approval.id,"decision":"approve"})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"]["code"], "approval_not_pending");
+    }
+
+    #[tokio::test]
+    async fn b4_web_turn_and_resume_replay_before_guards() {
+        let state = test_state(None);
+        let ws = temp_workspace();
+        seed_session(&state, "sess-replay", ws).await;
+        let body = json!({"session_id":"sess-replay","prompt":"hello","idempotency_key":"turn-1"});
+        let resp = handle_agent_turn_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(body.clone()),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let turn_id = value["turn_id"].as_str().unwrap().to_string();
+        // Retry while run active: replay, not 409.
+        let resp =
+            handle_agent_turn_compat(AxumState(state.clone()), HeaderMap::new(), Json(body)).await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["turn_id"], turn_id);
+        assert_eq!(value["replayed"], true);
+        // Resume replay.
+        state
+            .kernel
+            .store()
+            .transition_run(&turn_id, "interrupted", "kernel", "test", json!({}))
+            .unwrap();
+        let resp = handle_resume_run(
+            AxumState(state.clone()),
+            keyed("resume-1"),
+            Path(turn_id.clone()),
+            Some(Json(json!({}))),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert!(status.is_success(), "{value}");
+        let resp = handle_resume_run(
+            AxumState(state.clone()),
+            keyed("resume-1"),
+            Path(turn_id),
+            Some(Json(json!({}))),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert!(status.is_success(), "{value}");
+        assert_eq!(value["replayed"], true);
+    }
+
+    #[tokio::test]
+    async fn ui_yes_mints_recorded_checkout_grant() {
+        let mut state = test_state(None);
+        state.default_policy = tools::gate::PermissionPolicy::Auto;
+        let ws = temp_workspace();
+        seed_session(&state, "sess-yes", ws).await;
+        let resp = handle_agent_turn_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"session_id":"sess-yes","prompt":"hello"})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["approval_mode"], "checkout_grant_24h");
+        assert_eq!(value["grants"].as_array().unwrap().len(), 1);
+        let grants = state.kernel.store().list_grants(10).unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].source, "web_ui_yes");
+        assert!(grants[0].task_id.is_none() && grants[0].expires_at_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn seam6_http_decide_probes() {
+        let state = test_state(None);
+        let ws = temp_workspace();
+        let resp = handle_create_task(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"prompt":"x","repo_path":ws.display().to_string(),"workspace_mode":"existing_checkout"})),
+        )
+        .await;
+        let (_, value) = body_json(resp).await;
+        let task_id = value["task"]["id"].as_str().unwrap().to_string();
+        let run_id = value["run"]["id"].as_str().unwrap().to_string();
+        let destructive = GrantScope {
+            tool_name: Some("run_shell".to_string()),
+            risk_class: Some("destructive".to_string()),
+            path: Some(ws.display().to_string()),
+            command_hash: Some("hash-a".to_string()),
+            ..Default::default()
+        };
+        let approval = state
+            .kernel
+            .store()
+            .create_approval(
+                &task_id,
+                &run_id,
+                None,
+                "tool",
+                "destructive",
+                json!({}),
+                &destructive,
+                None,
+            )
+            .unwrap();
+        // Changed hash subset rejects.
+        let resp = handle_decide_approval(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(approval.id.clone()),
+            Json(json!({"decision":"approve","scope":"run","grant_expires_at_ms":now_ms()+60_000,"grant_scope":{"tool_name":"run_shell","risk_class":"destructive","path":ws.display().to_string(),"command_hash":"hash-b"}})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        // 100y expiry rejects.
+        let resp = handle_decide_approval(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(approval.id.clone()),
+            Json(json!({"decision":"approve","scope":"run","grant_expires_at_ms":now_ms()+100*365*86_400_000i64})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        // Root-path capability-only scope rejects.
+        let resp = handle_decide_approval(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(approval.id.clone()),
+            Json(json!({"decision":"approve","scope":"checkout","grant_expires_at_ms":now_ms()+60_000,"grant_scope":{"capability":"existing_checkout_write","path":"/"}})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
     }
 }

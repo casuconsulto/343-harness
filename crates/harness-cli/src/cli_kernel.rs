@@ -71,11 +71,11 @@ pub enum TaskCommands {
         max_attempts: Option<u64>,
         #[arg(long)]
         requested_model: Option<String>,
-        /// Ask for an existing-checkout write grant up front.
-        /// Currently refused with instructions: grants are minted
-        /// by approval decisions (expiring, scoped), never silently
-        /// at create time over http (H1/H2). Approve the first
-        /// write with scope run/task instead.
+        /// Explicitly mint/reuse the recorded 24h checkout
+        /// grant for this repo (benign write/patch/shell/process
+        /// in this checkout only; destructive/outside/secret/
+        /// protected still prompt). Requires --mode existing.
+        /// Recorded as a checkout grant, revocable via grants.
         #[arg(long)]
         grant_existing_checkout_write: bool,
         /// Idempotency key (generated and printed when omitted)
@@ -171,10 +171,10 @@ pub enum ApprovalCommands {
         approve: bool,
         #[arg(long)]
         deny: bool,
-        /// once | run | task (run/task mint an expiring grant)
+        /// once | run | task | checkout (run/task/checkout mint an expiring grant; checkout only from a checkout card)
         #[arg(long, default_value = "once")]
         scope: String,
-        /// Grant lifetime in hours for scope run|task
+        /// Grant lifetime in hours for scope run|task|checkout (checkout: benign calls in that checkout across tasks)
         #[arg(long, default_value_t = 24)]
         grant_expires_hours: u64,
         #[arg(long)]
@@ -480,10 +480,8 @@ pub async fn run_task_command(cmd: TaskCommands) -> anyhow::Result<()> {
             grant_existing_checkout_write,
             idempotency_key,
         } => {
-            if grant_existing_checkout_write {
-                anyhow::bail!(
-                    "--grant-existing-checkout-write is not minted at create time: grants come from approval decisions so they are scoped and expiring (H1/H2). Create with --mode existing, then approve the first write with `harness approval decide <id> --approve --scope run` (or task)."
-                );
+            if grant_existing_checkout_write && mode != "existing" {
+                anyhow::bail!("--grant-existing-checkout-write requires --mode existing");
             }
             let budget = budget_body(
                 max_cost_usd,
@@ -493,7 +491,7 @@ pub async fn run_task_command(cmd: TaskCommands) -> anyhow::Result<()> {
                 max_input_tokens,
                 max_output_tokens,
             )?;
-            let body = create_task_body(
+            let mut body = create_task_body(
                 &repo,
                 &prompt,
                 title.as_deref(),
@@ -528,6 +526,9 @@ pub async fn run_task_command(cmd: TaskCommands) -> anyhow::Result<()> {
                     extra
                 },
             )?;
+            if grant_existing_checkout_write {
+                body["grant_existing_checkout_write"] = json!(true);
+            }
             let key = new_idempotency_key(idempotency_key);
             let value = daemon_request_keyed("POST", "/api/tasks", Some(body), Some(&key)).await?;
             print_keyed(value, &key);
@@ -815,8 +816,8 @@ pub async fn run_approval_command(cmd: ApprovalCommands) -> anyhow::Result<()> {
             if !approve && !deny {
                 anyhow::bail!("pass --approve or --deny");
             }
-            if !matches!(scope.as_str(), "once" | "run" | "task") {
-                anyhow::bail!("unknown scope '{}' (once|run|task)", scope);
+            if !matches!(scope.as_str(), "once" | "run" | "task" | "checkout") {
+                anyhow::bail!("unknown scope '{}' (once|run|task|checkout)", scope);
             }
             if grant_expires_hours == 0 || grant_expires_hours > 24 * 30 {
                 anyhow::bail!("--grant-expires-hours must be between 1 and {}", 24 * 30);

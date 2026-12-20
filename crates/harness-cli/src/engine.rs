@@ -1,5 +1,5 @@
 use agy_session::models::{CanonicalMessage, CanonicalSession, ProviderEvent, Role};
-use agy_session::storage::save_session;
+use agy_session::storage::save_session_redacted;
 use chrono::Utc;
 use router::service::{
     CancelToken, InferencePriority, InferenceRequest, InferenceTurnKind, RouterService,
@@ -450,7 +450,9 @@ pub async fn run_turn<F, Fut>(
         }
     }
 
-    if let Ok(saved_path) = save_session(session) {
+    if let Ok(saved_path) =
+        save_session_redacted(session, &|text| router.ledger().redact_text(text))
+    {
         let filename = saved_path
             .file_name()
             .map(|f| f.to_string_lossy().to_string())

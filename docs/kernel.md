@@ -10,8 +10,8 @@ writing runs, a managed process runtime, and verification gates.
 - writing runs get one worktree + branch
   `harness/<task-short>-<run-short>`; no auto-commit, no
   auto-merge; diff captured as artifacts.
-- unknown tools (including MCP tools without declared risk)
-  require approval. grants are scoped (run/task, tool/risk,
+- unknown tools require approval; kernel runs load no MCP
+  (below). grants are scoped (run/task/checkout, tool/risk,
   path, capability, expiry) and revocable.
 - waiting-approval runs park without consuming scheduler
   permits; approvals survive restart.
@@ -28,17 +28,38 @@ These are the defaults chosen for the slice-1 review's
 oz-decision items. Each is a named, reversible call, not a
 silent behavior:
 
-1. **web-turn existing-checkout = real approval card.** a web
-   turn creates an existing-checkout task with no grants;
-   write/shell in the real checkout parks on an approval card.
-   no silent self-grant, ever. the only alternative shape is an
-   explicit per-turn user confirmation recorded as an expiring
-   run-scoped grant surfaced in the ui response — not built;
-   the approval card is the default.
-2. **legacy approve-always is scoped task/run.** "always" in
-   the web ui is a task-scoped grant, "always for run" a
-   run-scoped one; both expire (24h from the compat endpoint).
-   there is no session-wide or expiry-less approve-always.
+1. **web-turn existing-checkout = one checkout card.**
+   a web turn creates an existing-checkout task with no silent
+   grants. the first benign write/shell parks on one checkout
+   approval card (capability + canonical checkout path, a
+   well-formed scope). "approve once for this run" covers
+   benign write/patch/shell/process calls in that checkout for
+   that run only. "always for this checkout (24h)" mints a
+   recorded checkout grant (task/run NULL, capability + path,
+   24h expiry) covering the same benign calls in that checkout
+   across web turns/tasks until expiry/revoke — a typical
+   edit+test turn is one card. destructive, external,
+   outside-workspace, secret, protected, unknown, keep-alive,
+   and process-kill calls are never covered by a checkout
+   grant and prompt per action. `harness ui --yes` is the
+   explicit recorded form of the same grant: each web turn
+   mints/reuses the 24h checkout grant for the session's
+   checkout (source `web_ui_yes`, surfaced as
+   `approval_mode: "checkout_grant_24h"` with the grant in the
+   response); it is not a silent bypass and destructive/etc.
+   still prompt. `--grant-existing-checkout-write` on task
+   create mints/reuses that same grant explicitly
+   (`grant_existing_checkout_write: true`, existing mode only).
+2. **approve-always labels name their exact scope.** web
+   checkout card: once-for-this-run / always-for-this-checkout
+   (24h). web tool card: once / always-for-this-run (this
+   tool/scope, 24h) / always-for-this-task/turn (24h; next web
+   turn asks again). cli `--scope once|run|task|checkout`
+   (checkout only from a checkout card). legacy tui/cli
+   approve-always is this tool class, this session/process,
+   24h max, never persisted; destructive/external/secret/
+   protected classes record nothing. there is no
+   session-wide-forever or expiry-less approve-always.
 3. **runs naming kept.** the cli command is `harness runs`
    because interactive `harness run` keeps its name; no `run`
    alias for kernel runs, since it would shadow the interactive
@@ -79,30 +100,59 @@ silent behavior:
   tokenless; non-loopback without a token refuses to start
   unless `--allow-insecure-local-network` is passed.
 - **no privileged fields over http.** `POST /api/tasks` rejects
-  `grants`, `seed_session_json`, `source_kind`, `session_id`,
-  and any unknown field (including a verification `command`
-  key — use `shell` or `argv`) with a 400 naming the fields.
-  provenance (`source_kind`) is derived from the authenticated
-  surface (`http`, `web`), never asserted by the client.
-  `decided_by` likewise comes from the surface.
-- **grants.** minted only by approval decisions. decided scope
-  must be a subset of the requested scope (every pinned
-  dimension stays pinned, path/cost may narrow, capability may
-  not be invented). run/task grants require an explicit expiry
-  (max 30 days); expiry-less grants are not minted from any
-  surface. grants are revocable (`POST /api/grants/{id}/revoke`,
-  `harness approval revoke`), listable per run
-  (`GET /api/grants?task_id=&run_id=`, `harness runs grants`),
-  and revocation is recorded in the event log. a narrower
-  decided scope is enforced on the pending call itself by the
-  executor, not just on future calls.
-- **MCP trust.** workspace-configured MCP servers are
-  untrusted code: they do not spawn without an explicit
-  approval/grant naming server + command + args, never in
-  read-only mode without that grant, and spawn with an env
-  allowlist. MCP tool names may not collide with builtin or
-  kernel-reserved names; risk comes from the tool's declared
-  risk class, not its name.
+  `grants`, `grant_expires_at_ms`, `seed_session_json`,
+  `source_kind`, `session_id`, and any unknown top-level field
+  (including a verification `command` key — use `shell` or
+  `argv`) with a 400 naming the field. nested `routing` keys
+  are allowlisted and typed: an unknown nested key or a
+  wrong-typed value (`routing.requires_vision`, top-level
+  `priority`/`requires_vision`, …) is a named 400, never a
+  silent default. budget keys are likewise closed. the one
+  grant-shaped create field is the explicit boolean
+  `grant_existing_checkout_write` (above). provenance
+  (`source_kind`) is derived from the authenticated surface
+  (`http`, `web`), never asserted by the client. `decided_by`
+  likewise comes from the surface.
+- **grants.** minted only by approval decisions or the two
+  explicit recorded checkout-grant paths above. a grant scope
+  must be well-formed: tool+risk pinned (path/capability/
+  command_hash as the risk requires — destructive/external/
+  unknown/process-kill bind a command hash), or the checkout
+  shape (checkout capability + absolute non-root path, benign
+  calls only). capability-only, root-path, and non-checkout
+  capability+path scopes are rejected everywhere (store,
+  executor, http) and cover nothing if already persisted;
+  no-expiry and >30-day grants likewise cover nothing.
+  decided scope must be a subset of the requested scope in
+  every dimension (tool/risk/capability/network/command_hash
+  exact, path/cost may only narrow, no invented pins); a tool
+  card cannot widen to a checkout grant. run/task/checkout
+  grants require an explicit expiry (max 30 days, default
+  24h). grants are revocable
+  (`POST /api/grants/{id}/revoke`, `harness approval revoke`)
+  and listable (`GET /api/grants` lists all incl. checkout
+  grants; `?task_id=&run_id=` scopes to that run plus checkout
+  grants covering its repo; `harness runs grants`).
+  revocation is recorded in the event log. a narrower decided
+  scope is enforced on the live pending call itself: the call
+  executes under the decided scope and re-parks/denies if it
+  exceeds it; approval expiry and run cancellation are
+  rechecked after any admission/slot wait, before execution.
+  web approve binds the exact `approval_id` end to end:
+  missing/stale/mismatched/not-pending ids error and never
+  decide the latest pending approval.
+- **MCP trust.** kernel runs load no MCP servers, ever:
+  there is no MCP approval/grant path in the kernel and no
+  grant enables one; MCP-shaped tool calls in a kernel run
+  are unknown tools. legacy cli/tui MCP is separate: only
+  trusted global-user-config servers load, workspace-configured
+  servers do not spawn, and spawn cwd is never inside the
+  workspace (global servers run from their config dir,
+  otherwise home/temp) — so a relative command, `python -m`,
+  or `npx` no longer resolves against repo-controlled files
+  (behavior change, re-review B1: servers that relied on
+  workspace cwd must use absolute paths). spawn env is
+  allowlisted with cwd-relative PATH entries dropped.
 - **single instance.** one kernel owns a state home: an
   exclusive advisory lock (`kernel.lock` in the state home) is
   held for the kernel's lifetime and a second build against
@@ -116,9 +166,16 @@ silent behavior:
   send an `Idempotency-Key` — generated when not supplied with
   `--idempotency-key` — and print it in the response json, so a
   retry replays instead of duplicating. the api accepts the
-  header on create/resume/queue/cancel/decision/message and
-  echoes it; command responses include `event_seq` where one
-  exists.
+  header on create/resume/queue/cancel/decision/message,
+  process input/kill, and the web compat turn/approve/cancel,
+  and echoes it. replay is checked before guards: a same-key
+  retry of a successful resume/web turn replays the original
+  result instead of 409ing on its own now-active run. process
+  input/kill with a key record the command (input: byte count
+  only, never the data) and replay without re-applying; same
+  key with different input data conflicts. command responses
+  carry `event_seq` naming the command's own event (the
+  replayed original's seq on replay), not the latest seq.
 - resume/queue of a queued/preparing/running/waiting-approval/
   verifying run, or of a task with another active run, is a
   409 `invalid_transition` naming `current_status` and
@@ -147,8 +204,14 @@ api: `/api/tasks`, `/api/tasks/{id}/runs`, `/api/runs`
 (+`/{id}/revoke`), `/api/artifacts`, `/api/processes`,
 `/api/kernel/health`, `/api/kernel/recover/dry-run`. web ui
 turns create kernel task+runs (turn_id = run_id) with
-`approval_mode: "per_action"` and no grants; one active run
-per session.
+`approval_mode: "per_action"` and no grants, or
+`"checkout_grant_24h"` with the recorded grant when one is
+active / `--yes` minted it; one active run per session.
+session load/turn seed sync from the latest kernel checkpoint
+first, so a restart mid-turn does not seed the stale file
+cache. process output artifacts are bounded head+tail
+windows (head + omission marker + tail) with true byte totals
+in metadata — not the full stream.
 
 cli: `harness task create|list|show`, `harness runs
 list|show|events|cancel|resume|message|grants|cleanup|
@@ -160,11 +223,11 @@ export-session`, `harness approval list|decide|revoke`,
 `--max-model-steps`, `--max-tool-calls`, `--max-wall-secs`,
 `--max-input-tokens`, `--max-output-tokens`), `--priority`,
 and `--idempotency-key`. approval decide takes
-`--scope once|run|task` with `--grant-expires-hours` for
-run/task grants. `--grant-existing-checkout-write` exists but
-is refused with instructions: grants are minted by approval
-decisions (scoped, expiring), never silently at create over
-http — approve the first write with scope run/task instead.
+`--scope once|run|task|checkout` with `--grant-expires-hours`
+for run/task/checkout grants (checkout only from a checkout
+card). `--grant-existing-checkout-write` (existing mode only)
+explicitly mints/reuses the recorded 24h checkout grant for
+the repo; raw client-supplied grants over http stay rejected.
 mutations go through the daemon (`HARNESS_URL`, default
 `http://127.0.0.1:8085`); `--direct` is read-only store
 inspection and refuses to create the state home/database for
@@ -174,13 +237,25 @@ inspection. `events --follow` terminates on terminal,
 mutating state, via daemon or `--direct`.
 
 session export is `harness runs export-session <run_id>
-[--out file]` (checkpoint session json). session import is
-deferred: seeding a session is a privileged operation that
-must not ride the http create shape (H2), and there is no
-local-only command channel yet for a cli-only import that
-keeps scheduler/single-instance coherence. when that channel
-exists, import lands there, not as an http field.
+[--out file]` (checkpoint session json). session import stays
+deferred (M13): seeding a session is a privileged operation
+that must not ride the http create shape (H2). it requires a
+local-only command channel (same-machine, authenticated as
+the operator, not the http api) that keeps
+scheduler/single-instance coherence; until that channel
+exists there is no import path, and import will land there,
+not as an http field. legacy session saves are redacted
+(known secrets + secret patterns) before writing; shell logs
+name program + cwd + length, never command args.
 
 config: optional `[kernel]` in providers.toml
 (`max_concurrent_runs`, `max_concurrent_writing_runs_per_repo`,
-`lease_secs`, `heartbeat_secs`, `approval_timeout_secs`).
+`lease_secs`, `heartbeat_secs`, `approval_timeout_secs`,
+`verification_repair_loops`). unknown keys, wrong types, and
+out-of-range values are named startup errors
+(`invalid kernel config in <path>: [kernel] <key> …`), never
+silent defaults. `verification_repair_loops` is global kernel
+config (default 1, 0 disables repair loops), not a per-task
+policy. kernel start failure refuses to serve; shutdown is
+awaited and its error surfaced; health reports
+`ok: false` / `status: "closed"` after shutdown.
