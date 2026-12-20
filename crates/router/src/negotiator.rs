@@ -477,12 +477,24 @@ impl ModelNegotiator {
                     return None;
                 }
             }
-            let cached = self.cached_model(&entry.name, configured).await;
+            let mut cached = self.cached_model(&entry.name, configured).await;
+            let mut pricing = self
+                .pricing_for_cached_model(&entry.name, &entry.protocol, configured)
+                .await;
+            if pricing.input_cost_per_m.is_none() && entry.protocol != "ollama" {
+                // Config-pinned model with unknown pricing: populate
+                // the model cache once so cost-capped requests can
+                // price it instead of rejecting every candidate
+                // (slice-1 budget caps hit this immediately).
+                let _ = self.models_for_entry_with_status(client, entry).await;
+                cached = self.cached_model(&entry.name, configured).await;
+                pricing = self
+                    .pricing_for_cached_model(&entry.name, &entry.protocol, configured)
+                    .await;
+            }
             return Some(ResolvedModel {
                 id: configured.to_string(),
-                pricing: self
-                    .pricing_for_cached_model(&entry.name, &entry.protocol, configured)
-                    .await,
+                pricing,
                 context_length: cached
                     .as_ref()
                     .and_then(|m| m.context_length)

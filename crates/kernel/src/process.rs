@@ -670,7 +670,7 @@ fn kill_tree(pid: u32, force: bool) {
         let signal = if force { "-KILL" } else { "-TERM" };
         // Negative pid targets the process group created at spawn.
         let _ = std::process::Command::new("kill")
-            .args([signal, &format!("-{}", pid)])
+            .args([signal, "--", &format!("-{}", pid)])
             .output();
         let _ = std::process::Command::new("kill")
             .args([signal, &pid.to_string()])
