@@ -13,8 +13,9 @@
 //! checkout approval card; "once" covers benign calls for
 //! that run, "always for this checkout (24h)" mints a
 //! task/run-NULL checkout grant covering benign calls in
-//! that checkout across turns. Destructive/outside/secret/
-//! protected calls always prompt per action. The only
+//! that checkout across turns. Destructive/outside/secret
+//! calls always prompt per action; protected-path writes are
+//! denied outright. The only
 //! grant-at-create path is the explicit
 //! `grant_existing_checkout_write: true` flag (cli flag),
 //! which mints/reuses that same expiring checkout grant and
@@ -1451,14 +1452,12 @@ pub struct DecisionRequest {
 /// read back from the grant row so a replayed decision
 /// reports the original expiry, not a freshly computed one.
 fn grant_expiry_for_approval(state: &AppState, approval_id: &str) -> Option<i64> {
-    state
-        .kernel
-        .store()
-        .list_grants(1000)
-        .ok()?
-        .into_iter()
-        .find(|g| g.approval_id.as_deref() == Some(approval_id))
-        .and_then(|g| g.expires_at_ms)
+    // exact provenance: the approval row persists the minted OR
+    // reused grant_id, so reused grants (whose approval_id points
+    // at an earlier decision) still read back their expiry.
+    let store = state.kernel.store();
+    let grant_id = store.get_approval(approval_id).ok()??.grant_id?;
+    store.get_grant(&grant_id).ok()??.expires_at_ms
 }
 
 pub async fn handle_decide_approval(
