@@ -440,7 +440,10 @@ pub fn capture_diff(workspace: &Path, base_commit: Option<&str>, cap_bytes: usiz
     // name and secret bytes (verdict 5). One lazy filter for
     // the whole capture; the identity scan runs only if a
     // multi-link file is actually met.
-    let mut hardlinks = HardlinkSecretFilter::new(workspace, workspace);
+    // Capture mode: no .git/target/node_modules skips in the
+    // identity scan (spot re-review blocker 2), lazy on the
+    // first multi-link file, once per capture.
+    let mut hardlinks = HardlinkSecretFilter::new_capture(workspace, workspace);
     let mut all_tracked: BTreeSet<String> = BTreeSet::new();
     all_tracked.extend(committed_files.iter().cloned());
     all_tracked.extend(uncommitted_files.iter().cloned());
@@ -546,6 +549,12 @@ pub fn capture_diff(workspace: &Path, base_commit: Option<&str>, cap_bytes: usiz
     changed_set.extend(untracked.iter().cloned());
     let changed: Vec<String> = changed_set.into_iter().collect();
 
+    if hardlinks.scan_truncated() {
+        errors.push(
+            "hardlink identity scan hit its entry bound; multi-link files excluded fail-closed"
+                .to_string(),
+        );
+    }
     let truncated = patch.len() > cap_bytes;
     if truncated {
         patch.truncate(cap_bytes);
@@ -850,6 +859,51 @@ mod tests {
             "alias named as excluded: {}",
             capture.summary
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_untracked_hardlink_to_skipped_dir_secret_excluded() {
+        // Spot re-review blocker 2 probe: untracked notes.txt
+        // hardlinked to node_modules/pkg/.env leaked secret
+        // bytes into the patch artifact because the identity
+        // scan skipped node_modules.
+        let repo = make_repo("diff-hardlink-skipped-dir");
+        let base = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+        std::fs::write(
+            repo.join("node_modules/pkg/.env"),
+            "dummy-skipped-dir-content-99999\n",
+        )
+        .unwrap();
+        std::fs::hard_link(repo.join("node_modules/pkg/.env"), repo.join("notes.txt")).unwrap();
+        // Benign multi-link inside node_modules stays included.
+        std::fs::write(repo.join("node_modules/pkg/readme.txt"), "plain readme\n").unwrap();
+        std::fs::hard_link(
+            repo.join("node_modules/pkg/readme.txt"),
+            repo.join("node_modules/pkg/readme-copy.txt"),
+        )
+        .unwrap();
+
+        let capture = capture_diff(&repo, Some(&base), 1024 * 1024);
+        let patch = String::from_utf8_lossy(&capture.patch).to_string();
+        assert!(
+            !patch.contains("dummy-skipped-dir-content-99999"),
+            "skipped-dir secret alias must not enter the artifact:\n{patch}"
+        );
+        let untracked = capture.summary["untracked"].as_array().unwrap();
+        let notes = untracked.iter().find(|u| u["path"] == "notes.txt").unwrap();
+        assert_eq!(notes["secret_like"], true, "{notes}");
+        assert_eq!(notes["content_included"], false, "{notes}");
+        for name in [
+            "node_modules/pkg/readme.txt",
+            "node_modules/pkg/readme-copy.txt",
+        ] {
+            let entry = untracked.iter().find(|u| u["path"] == name).unwrap();
+            assert_eq!(entry["secret_like"], false, "{entry}");
+            assert_eq!(entry["content_included"], true, "{entry}");
+        }
+        assert!(patch.contains("plain readme"), "benign included:\n{patch}");
     }
 
     #[test]
