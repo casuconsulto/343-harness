@@ -3,7 +3,7 @@ use crate::config::{default_quota_caps, QuotaCapConfig};
 use crate::health::{EntryHealth, RouterState};
 use anyhow::{Context, Result};
 use chrono::{Datelike, TimeZone, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -392,6 +392,11 @@ const CREATE_SCHEMA_SQL: &str = "
         updated_at_ms INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS router_state_imports (
+        marker TEXT PRIMARY KEY,
+        imported_at_ms INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS key_health (
         provider_entry TEXT NOT NULL,
         key_alias TEXT NOT NULL,
@@ -520,6 +525,24 @@ impl Ledger {
         };
         ledger.seed_quotas_from_config(&default_quota_caps(), &HashSet::new());
         Ok(ledger)
+    }
+
+    /// Open an existing ledger without creating, migrating, or seeding.
+    /// For read-only inspection (`harness status`): a missing database is
+    /// an error here; callers that want an empty view use in-memory.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("Failed to open SQLite ledger read-only at {:?}", path))?;
+        let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            db_path: path.to_path_buf(),
+            quotas_from_file: Arc::new(Mutex::new(HashSet::new())),
+            runtime_quota_overrides: Arc::new(Mutex::new(HashSet::new())),
+        })
     }
 
     /// Backwards-compatible loader (falls back to in-memory SQLite only if disk open fails).
@@ -799,13 +822,45 @@ impl Ledger {
         state
     }
 
+    /// Whether the legacy state.json import already landed in this
+    /// ledger. The marker, not the rename, is the once-only record: a
+    /// failed rename must not cause a re-import that clobbers newer
+    /// sqlite health on the next boot.
+    pub fn legacy_state_imported(&self) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT COUNT(*) FROM router_state_imports WHERE marker = ?1",
+            params![crate::health::LEGACY_STATE_IMPORT_MARKER],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|count| count > 0)
+        .unwrap_or(false)
+    }
+
     pub fn import_router_state(&self, state: &RouterState) -> Result<()> {
+        self.import_router_state_once(state).map(|_| ())
+    }
+
+    /// Import legacy health and record the marker in the same
+    /// transaction. Returns `false` without touching health rows when
+    /// the marker already exists.
+    pub fn import_router_state_once(&self, state: &RouterState) -> Result<bool> {
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("ledger lock poisoned"))?;
         let tx = conn.transaction()?;
         let now_ms = Utc::now().timestamp_millis();
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO router_state_imports (marker, imported_at_ms) VALUES (?1, ?2)",
+            params![crate::health::LEGACY_STATE_IMPORT_MARKER, now_ms],
+        )?;
+        if inserted == 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
         for (entry, health) in &state.entries {
             tx.execute(
                 "INSERT INTO provider_health
@@ -856,7 +911,7 @@ impl Ledger {
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn provider_health(&self, provider_entry: &str) -> Option<EntryHealth> {

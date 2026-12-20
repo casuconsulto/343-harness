@@ -217,6 +217,10 @@ struct CachedLiveness {
 #[derive(Clone)]
 pub struct ModelNegotiator {
     cache: Arc<RwLock<HashMap<String, CachedProviderModels>>>,
+    /// Short negative cache: a failed/empty refresh is shared with
+    /// concurrent waiters (and briefly with later callers) instead of
+    /// every waiter serially re-fetching against a failing entry.
+    failure_cache: Arc<RwLock<HashMap<String, Instant>>>,
     ollama_liveness: Arc<RwLock<HashMap<String, CachedLiveness>>>,
     refresh_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     liveness_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
@@ -225,6 +229,7 @@ pub struct ModelNegotiator {
     stale_ttl: Duration,
     liveness_up_ttl: Duration,
     liveness_down_ttl: Duration,
+    failure_ttl: Duration,
 }
 
 impl Default for ModelNegotiator {
@@ -241,6 +246,7 @@ impl ModelNegotiator {
     pub fn with_fetcher(fetcher: Arc<dyn ModelFetcher>) -> Self {
         Self {
             cache: Arc::new(RwLock::new(HashMap::new())),
+            failure_cache: Arc::new(RwLock::new(HashMap::new())),
             ollama_liveness: Arc::new(RwLock::new(HashMap::new())),
             refresh_locks: Arc::new(Mutex::new(HashMap::new())),
             liveness_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -249,6 +255,7 @@ impl ModelNegotiator {
             stale_ttl: Duration::from_secs(60 * 60),
             liveness_up_ttl: Duration::from_secs(60),
             liveness_down_ttl: Duration::from_secs(30),
+            failure_ttl: Duration::from_secs(5),
         }
     }
 
@@ -320,6 +327,10 @@ impl ModelNegotiator {
             };
         }
 
+        if let Some(shared) = self.shared_failure_result(entry).await {
+            return shared;
+        }
+
         let lock = Self::lock_for(&self.refresh_locks, &entry.name).await;
         let _guard = lock.lock().await;
         if let Some(cached) = self.fresh_cached_models(&entry.name).await {
@@ -328,6 +339,11 @@ impl ModelNegotiator {
                 stale: false,
                 detail: None,
             };
+        }
+        // The leader may have just failed while we queued on the lock:
+        // share that failure instead of re-fetching serially.
+        if let Some(shared) = self.shared_failure_result(entry).await {
+            return shared;
         }
 
         let fetch_started = Instant::now();
@@ -343,6 +359,10 @@ impl ModelNegotiator {
                 entry.protocol,
                 fetch_started.elapsed().as_millis()
             );
+            self.failure_cache
+                .write()
+                .await
+                .insert(entry.name.clone(), Instant::now());
             if let Some(stale) = self.stale_cached_models(&entry.name).await {
                 return ModelListResult {
                     models: stale,
@@ -370,6 +390,7 @@ impl ModelNegotiator {
             models.len(),
             fetch_started.elapsed().as_millis()
         );
+        self.failure_cache.write().await.remove(&entry.name);
         self.cache.write().await.insert(
             entry.name.clone(),
             CachedProviderModels {
@@ -382,6 +403,37 @@ impl ModelNegotiator {
             stale: false,
             detail: None,
         }
+    }
+
+    /// If a refresh for this entry failed within `failure_ttl`, return
+    /// the shared result (stale models when available, else empty)
+    /// without fetching again.
+    async fn shared_failure_result(&self, entry: &PoolEntry) -> Option<ModelListResult> {
+        let failed_at = {
+            let cache = self.failure_cache.read().await;
+            *cache.get(&entry.name)?
+        };
+        if failed_at.elapsed() >= self.failure_ttl {
+            return None;
+        }
+        if let Some(stale) = self.stale_cached_models(&entry.name).await {
+            return Some(ModelListResult {
+                models: stale,
+                stale: true,
+                detail: Some(format!(
+                    "using stale model metadata for entry '{}' after refresh returned no models (shared failure)",
+                    entry.name
+                )),
+            });
+        }
+        Some(ModelListResult {
+            models: Vec::new(),
+            stale: false,
+            detail: Some(format!(
+                "model negotiation returned no models for entry '{}' (shared failure)",
+                entry.name
+            )),
+        })
     }
 
     async fn fresh_cached_models(&self, entry_name: &str) -> Option<Vec<NegotiatedModel>> {
@@ -1217,5 +1269,45 @@ mod tests {
         assert!(result.stale);
         assert_eq!(result.models[0].id, "cached-model");
         assert!(result.detail.unwrap().contains("stale model metadata"));
+    }
+
+    #[tokio::test]
+    async fn test_negotiator_singleflight_shares_failure() {
+        let fetcher = Arc::new(FakeFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            barrier: Some(Arc::new(tokio::sync::Barrier::new(2))),
+            fail: std::sync::atomic::AtomicBool::new(true),
+        });
+        let neg = ModelNegotiator::with_fetcher(fetcher.clone());
+        let entry = cloud_entry("entry-a");
+        let client = Client::new();
+        let first = {
+            let neg = neg.clone();
+            let entry = entry.clone();
+            let client = client.clone();
+            tokio::spawn(async move { neg.models_for_entry_with_status(&client, &entry).await })
+        };
+        tokio::task::yield_now().await;
+        let second = {
+            let neg = neg.clone();
+            let entry = entry.clone();
+            let client = client.clone();
+            tokio::spawn(async move { neg.models_for_entry_with_status(&client, &entry).await })
+        };
+        tokio::task::yield_now().await;
+        fetcher.barrier.as_ref().unwrap().wait().await;
+        let first = first.await.unwrap();
+        let second = second.await.unwrap();
+        assert!(first.models.is_empty());
+        assert!(second.models.is_empty());
+        assert_eq!(
+            fetcher.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "concurrent waiters must share one failed fetch, not re-fetch serially"
+        );
+        // A later caller inside the negative-cache window also shares it.
+        let third = neg.models_for_entry_with_status(&client, &entry).await;
+        assert!(third.models.is_empty());
+        assert_eq!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

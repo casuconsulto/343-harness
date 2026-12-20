@@ -366,6 +366,25 @@ struct AdmissionPermit {
     gate: Arc<AdmissionGate>,
 }
 
+/// Removes a queued waiter if the acquire future is dropped (client
+/// disconnect, timeout wrapper, task abort) before it is granted or
+/// returns through a cancel/deadline branch. Without this, a dropped
+/// waiter stays queued forever, ages to interactive, and wedges
+/// admission for every later request until restart.
+struct AdmissionWaiterGuard {
+    gate: Arc<AdmissionGate>,
+    ticket: u64,
+    armed: bool,
+}
+
+impl Drop for AdmissionWaiterGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.remove_waiter(self.ticket);
+        }
+    }
+}
+
 impl Drop for AdmissionPermit {
     fn drop(&mut self) {
         if let Ok(mut state) = self.gate.state.lock() {
@@ -411,6 +430,11 @@ impl AdmissionGate {
             });
             ticket
         };
+        let mut waiter_guard = AdmissionWaiterGuard {
+            gate: self.clone(),
+            ticket,
+            armed: true,
+        };
 
         loop {
             if cancel.is_cancelled() {
@@ -432,6 +456,7 @@ impl AdmissionGate {
                 if state.active < self.limit && self.is_next_locked(&state, ticket, now) {
                     state.waiters.retain(|w| w.ticket != ticket);
                     state.active += 1;
+                    waiter_guard.armed = false;
                     return Ok(AdmissionPermit { gate: self.clone() });
                 }
             }
@@ -705,6 +730,7 @@ pub struct RouterServiceBuilder {
     adapters: Option<AdapterRegistry>,
     client: Option<reqwest::Client>,
     state_json_path: Option<Option<PathBuf>>,
+    read_only: bool,
 }
 
 impl RouterServiceBuilder {
@@ -716,6 +742,7 @@ impl RouterServiceBuilder {
             adapters: None,
             client: None,
             state_json_path: None,
+            read_only: false,
         }
     }
 
@@ -746,19 +773,34 @@ impl RouterServiceBuilder {
         self
     }
 
-    pub fn build(self) -> Result<RouterService> {
+    /// Read-only construction for inspection commands (`harness status`):
+    /// no quota seeding, no legacy state.json import or rename. Pair with
+    /// a read-only ledger for a fully non-mutating status path.
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    pub fn build(mut self) -> Result<RouterService> {
         let adapters = self.adapters.unwrap_or_else(AdapterRegistry::production);
+        normalize_protocol_aliases(&mut self.config);
         validate_config(&self.config, &adapters)?;
 
         let ledger = match self.ledger {
             Some(ledger) => ledger,
             None => Ledger::open(None).context("failed to open router ledger")?,
         };
-        ledger.seed_quotas_from_config(&self.config.quotas, &self.config.quotas_from_file);
+        if !self.read_only {
+            ledger.seed_quotas_from_config(&self.config.quotas, &self.config.quotas_from_file);
+        }
 
-        let state_path = match self.state_json_path {
-            Some(path) => path,
-            None => Some(crate::health::default_state_path()),
+        let state_path = if self.read_only {
+            None
+        } else {
+            match self.state_json_path {
+                Some(path) => path,
+                None => Some(crate::health::default_state_path()),
+            }
         };
         if let Some(path) = state_path {
             if let Err(err) = crate::health::import_state_json_if_present(&ledger, &path) {
@@ -796,6 +838,53 @@ fn default_http_client() -> reqwest::Client {
         .timeout(Duration::from_secs(120))
         .build()
         .unwrap_or_default()
+}
+
+/// Legacy protocol aliases that the parent router dispatched to the
+/// OpenAI adapter. Parent `adapters/openai.rs` named the shared path:
+/// "every `openai`-protocol entry — groq, openrouter, mistral, cerebras,
+/// cohere, nvidia, cloudflare — because `pool.rs` dispatches any protocol
+/// that is not anthropic/gemini/ollama to this adapter." Those strings in
+/// existing configs therefore mean `openai`; map them with a warning
+/// instead of refusing to start. True unknowns still fail validation.
+const OPENAI_PROTOCOL_ALIASES: &[&str] = &[
+    "groq",
+    "openrouter",
+    "mistral",
+    "cerebras",
+    "cohere",
+    "nvidia",
+    "cloudflare",
+];
+
+fn normalize_protocol_aliases(config: &mut RouterConfig) {
+    for entry in &mut config.pool {
+        let normalized = entry.protocol.trim().to_ascii_lowercase();
+        let canonical = if OPENAI_PROTOCOL_ALIASES.contains(&normalized.as_str()) {
+            Some("openai")
+        } else if matches!(
+            normalized.as_str(),
+            "openai" | "anthropic" | "gemini" | "ollama"
+        ) {
+            Some(match normalized.as_str() {
+                "openai" => "openai",
+                "anthropic" => "anthropic",
+                "gemini" => "gemini",
+                _ => "ollama",
+            })
+        } else {
+            None
+        };
+        if let Some(canonical) = canonical {
+            if entry.protocol != canonical {
+                warn!(
+                    "[router] pool entry '{}' protocol '{}' normalized to '{}'; update providers.toml to silence this warning",
+                    entry.name, entry.protocol, canonical
+                );
+                entry.protocol = canonical.to_string();
+            }
+        }
+    }
 }
 
 fn validate_config(config: &RouterConfig, adapters: &AdapterRegistry) -> Result<()> {
@@ -839,11 +928,12 @@ impl RouterService {
     /// Compatibility constructor. Prefer `try_new` at startup so unknown
     /// protocols fail immediately; this still fails named at first use
     /// rather than silently falling through to another adapter.
-    pub fn new(config: RouterConfig) -> Self {
+    pub fn new(mut config: RouterConfig) -> Self {
         match Self::try_new(config.clone()) {
             Ok(service) => service,
             Err(err) => {
                 warn!("[router] invalid router config: {:#}", err);
+                normalize_protocol_aliases(&mut config);
                 // Build with validation bypassed only for construction;
                 // candidate generation re-checks protocol registration.
                 let ledger = Ledger::open(None).unwrap_or_else(|_| {
@@ -1232,7 +1322,7 @@ impl RouterService {
         request: &InferenceRequest,
         requires_tools: bool,
         requires_vision: bool,
-    ) -> std::result::Result<(ResolvedModel, bool, bool), (AttemptOutcome, String)> {
+    ) -> std::result::Result<(ResolvedModel, bool, bool, bool), (AttemptOutcome, String)> {
         let constraints = &request.constraints;
         let config_model = entry.model.trim();
         let config_exact = !config_model.is_empty() && !config_model.eq_ignore_ascii_case("auto");
@@ -1258,7 +1348,7 @@ impl RouterService {
                             format!("could not resolve pinned model '{}'", pinned_model),
                         )
                     })?;
-                return Ok((resolved, true, true));
+                return Ok((resolved, true, true, true));
             }
             let list = self
                 .inner
@@ -1268,6 +1358,7 @@ impl RouterService {
             if let Some(found) = list.models.into_iter().find(|m| m.id == pinned_model) {
                 return Ok((
                     resolved_from_negotiated(found, entry, list.stale, list.detail),
+                    true,
                     true,
                     true,
                 ));
@@ -1287,6 +1378,7 @@ impl RouterService {
                     stale_metadata: list.stale,
                     detail: list.detail,
                 },
+                true,
                 true,
                 true,
             ));
@@ -1309,7 +1401,7 @@ impl RouterService {
                 .as_deref()
                 .map(|m| m == resolved.id)
                 .unwrap_or(false);
-            return Ok((resolved, true, requested_match));
+            return Ok((resolved, true, requested_match, requested_match));
         }
 
         let list = self
@@ -1342,6 +1434,7 @@ impl RouterService {
                         resolved_from_negotiated(found, entry, list.stale, list.detail),
                         true,
                         true,
+                        true,
                     ));
                 }
             }
@@ -1359,6 +1452,7 @@ impl RouterService {
                 })?;
         Ok((
             resolved_from_negotiated(picked, entry, list.stale, list.detail),
+            false,
             false,
             false,
         ))
@@ -1464,6 +1558,24 @@ impl RouterService {
                 );
                 continue;
             }
+            if entry.protocol == "ollama" {
+                // Liveness gate for every ollama entry, config-exact
+                // models included: a dead local endpoint must fail over
+                // now, not after the explicit-model timeout. Cached
+                // probe (30s down / 60s up), singleflight per base url.
+                let live = self
+                    .inner
+                    .negotiator
+                    .check_ollama_liveness(&entry.base_url)
+                    .await;
+                if !live.up {
+                    skip(
+                        format!("ollama endpoint {} is down", entry.base_url),
+                        AttemptOutcome::ProviderUnavailable,
+                    );
+                    continue;
+                }
+            }
             if !self
                 .inner
                 .ledger
@@ -1563,7 +1675,7 @@ impl RouterService {
         }
         let mut resolved_entries: Vec<(
             PoolEntry,
-            std::result::Result<(ResolvedModel, bool, bool), (AttemptOutcome, String)>,
+            std::result::Result<(ResolvedModel, bool, bool, bool), (AttemptOutcome, String)>,
         )> = Vec::new();
         while let Some(joined) = join_set.join_next().await {
             if let Ok(pair) = joined {
@@ -1580,27 +1692,28 @@ impl RouterService {
         > = HashMap::new();
 
         for (entry, resolved_result) in resolved_entries {
-            let (resolved, explicit_model, requested_match) = match resolved_result {
-                Ok(tuple) => tuple,
-                Err((outcome, reason)) => {
-                    skip_reasons.push(format!("{}: {}", entry.name, reason));
-                    pre_attempts.push(InferenceAttempt::new(
-                        0,
-                        &entry.name,
-                        None,
-                        None,
-                        outcome,
-                        reason,
-                    ));
-                    continue;
-                }
-            };
+            let (resolved, explicit_model, caller_explicit_model, requested_match) =
+                match resolved_result {
+                    Ok(tuple) => tuple,
+                    Err((outcome, reason)) => {
+                        skip_reasons.push(format!("{}: {}", entry.name, reason));
+                        pre_attempts.push(InferenceAttempt::new(
+                            0,
+                            &entry.name,
+                            None,
+                            None,
+                            outcome,
+                            reason,
+                        ));
+                        continue;
+                    }
+                };
 
             let tier = entry.capability_tier_for_model(&resolved.id);
             let mut tier_bypassed = false;
             if let Some(minimum) = constraints.minimum_tier {
                 if tier < minimum {
-                    if explicit_model {
+                    if caller_explicit_model {
                         tier_bypassed = true;
                     } else {
                         let reason = format!(
@@ -2631,7 +2744,14 @@ impl RouterService {
 
     /// Wait for a concurrency permit or quota reservation to release.
     /// Returns false on cancel/deadline/queue-timeout.
+    ///
+    /// The poll cap matters: the busy check happens before this wait
+    /// registers on `Notify`, so a permit released in between is a lost
+    /// wakeup. Returning `true` on the poll tick makes the caller
+    /// regenerate candidates and recheck capacity instead of sleeping
+    /// the full queue window beside a free permit.
     async fn wait_for_capacity(&self, request: &InferenceRequest, queue_deadline: Instant) -> bool {
+        const CAPACITY_POLL: Duration = Duration::from_millis(250);
         let wake_at = queue_deadline.min(request.deadline.unwrap_or(queue_deadline));
         let wait = wake_at.saturating_duration_since(Instant::now());
         if wait.is_zero() {
@@ -2643,6 +2763,7 @@ impl RouterService {
         tokio::pin!(reservation_wait);
         tokio::select! {
             _ = request.cancel.cancelled() => false,
+            _ = tokio::time::sleep(wait.min(CAPACITY_POLL)) => Instant::now() < wake_at,
             _ = &mut concurrency_wait => Instant::now() < wake_at,
             _ = &mut reservation_wait => Instant::now() < wake_at,
         }
@@ -2923,6 +3044,7 @@ mod tests {
 
     struct FakeFetcher {
         models: HashMap<String, Vec<NegotiatedModel>>,
+        ollama_up: bool,
     }
 
     #[async_trait]
@@ -2950,9 +3072,13 @@ mod tests {
 
         async fn check_ollama_liveness(&self, base_url: &str) -> OllamaLiveness {
             OllamaLiveness {
-                up: true,
+                up: self.ollama_up,
                 base_url: base_url.to_string(),
-                models: vec!["llama3.1:8b".to_string()],
+                models: if self.ollama_up {
+                    vec!["llama3.1:8b".to_string()]
+                } else {
+                    Vec::new()
+                },
                 checked_at_unix: 0,
             }
         }
@@ -2997,6 +3123,15 @@ mod tests {
         state: Arc<FakeState>,
         models: HashMap<String, Vec<NegotiatedModel>>,
     ) -> RouterService {
+        test_service_ollama(config, state, models, true)
+    }
+
+    fn test_service_ollama(
+        config: RouterConfig,
+        state: Arc<FakeState>,
+        models: HashMap<String, Vec<NegotiatedModel>>,
+        ollama_up: bool,
+    ) -> RouterService {
         let adapters = AdapterRegistry::new()
             .with_adapter(Arc::new(FakeAdapter {
                 protocol: "fake".to_string(),
@@ -3014,6 +3149,7 @@ mod tests {
             .ledger(Ledger::open(Some(Path::new(":memory:"))).unwrap())
             .negotiator(ModelNegotiator::with_fetcher(Arc::new(FakeFetcher {
                 models,
+                ollama_up,
             })))
             .adapters(adapters)
             .state_json_path(None)
@@ -3832,6 +3968,9 @@ mod tests {
         );
         let service = test_service(test_config(vec![entry]), FakeState::new(), models);
         let mut request = test_request();
+        // Caller-explicit model: this, not the config-exact model, is
+        // what bypasses minimum_tier.
+        request.constraints.pinned_model = Some("entry-a-model".to_string());
         request.constraints.minimum_tier = Some(CapabilityTier::Strong);
         request.constraints.max_estimated_cost_usd = Some(1.0);
         request.constraints.allow_unknown_cost = true;
@@ -3952,5 +4091,215 @@ mod tests {
             entry.capability_tier_for_model("small-model"),
             CapabilityTier::Standard
         );
+    }
+
+    #[tokio::test]
+    async fn dropped_admission_waiter_does_not_wedge_gate() {
+        let gate = Arc::new(AdmissionGate::new(1));
+        let cancel = CancelToken::new();
+        let first = gate
+            .acquire(
+                InferencePriority::Dev,
+                Instant::now(),
+                Instant::now() + Duration::from_secs(10),
+                None,
+                &cancel,
+            )
+            .await
+            .unwrap();
+
+        // Queue a waiter, then drop its future (client disconnect).
+        let queued = {
+            let gate = gate.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                gate.acquire(
+                    InferencePriority::Background,
+                    Instant::now(),
+                    Instant::now() + Duration::from_secs(60),
+                    None,
+                    &cancel,
+                )
+                .await
+            })
+        };
+        for _ in 0..500 {
+            if gate.state.lock().unwrap().waiters.len() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(gate.state.lock().unwrap().waiters.len(), 1);
+        queued.abort();
+        let _ = queued.await;
+        assert!(
+            gate.state.lock().unwrap().waiters.is_empty(),
+            "dropped waiter must be reaped by the drop guard"
+        );
+
+        drop(first);
+        // Admission still works immediately; no ghost blocks the queue.
+        let permit = tokio::time::timeout(
+            Duration::from_secs(2),
+            gate.acquire(
+                InferencePriority::Dev,
+                Instant::now(),
+                Instant::now() + Duration::from_secs(10),
+                None,
+                &cancel,
+            ),
+        )
+        .await
+        .expect("admission wedged by ghost waiter")
+        .unwrap();
+        drop(permit);
+    }
+
+    #[tokio::test]
+    async fn capacity_wait_polls_instead_of_sleeping_full_window() {
+        // No release notification ever arrives (the lost-wakeup shape:
+        // permit freed between busy check and wait registration). The
+        // poll cap must return for a capacity recheck long before the
+        // queue deadline.
+        let service = test_service(
+            test_config(vec![test_entry("entry-a", "fake", 10, &["key-a"])]),
+            FakeState::new(),
+            HashMap::new(),
+        );
+        let request = test_request();
+        let started = Instant::now();
+        let proceed = tokio::time::timeout(
+            Duration::from_secs(5),
+            service.wait_for_capacity(&request, Instant::now() + Duration::from_secs(60)),
+        )
+        .await
+        .expect("capacity wait slept past the poll cap");
+        assert!(proceed);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn legacy_protocol_aliases_normalize_to_openai() {
+        for alias in [
+            "cloudflare",
+            "groq",
+            "openrouter",
+            "mistral",
+            "cerebras",
+            "cohere",
+            "nvidia",
+            "Cloudflare",
+            " OpenAI ",
+        ] {
+            let config = test_config(vec![test_entry("entry-a", alias, 10, &["key-a"])]);
+            let service = RouterService::builder(config)
+                .ledger(Ledger::open(Some(Path::new(":memory:"))).unwrap())
+                .state_json_path(None)
+                .build()
+                .unwrap_or_else(|err| panic!("alias {alias:?} must start: {err:#}"));
+            assert_eq!(
+                service.config().pool[0].protocol,
+                "openai",
+                "alias {alias:?}"
+            );
+        }
+        // True unknowns still fail named.
+        let config = test_config(vec![test_entry("entry-a", "mystery", 10, &["key-a"])]);
+        let err = RouterService::builder(config)
+            .ledger(Ledger::open(Some(Path::new(":memory:"))).unwrap())
+            .state_json_path(None)
+            .build()
+            .unwrap_err();
+        assert!(err.to_string().contains("mystery"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn dead_ollama_config_exact_model_fails_over_without_call() {
+        let state = FakeState::new();
+        let mut ollama = test_entry("local-ollama", "ollama", 10, &[]);
+        ollama.model = "llama3.1:8b".to_string();
+        let mut config = test_config(vec![ollama, test_entry("entry-b", "fake", 20, &["key-b"])]);
+        config.routing.ollama_first = true;
+        let service = test_service_ollama(config, state.clone(), HashMap::new(), false);
+
+        let routed = tokio::time::timeout(Duration::from_secs(5), service.infer(test_request()))
+            .await
+            .expect("dead ollama must not eat the explicit-model timeout")
+            .unwrap();
+        assert_eq!(routed.provider_entry, "entry-b");
+        assert!(
+            state.calls().iter().all(|c| c.entry != "local-ollama"),
+            "dead ollama must not be called: {:?}",
+            state.calls()
+        );
+        assert!(
+            routed
+                .attempts
+                .iter()
+                .any(|a| a.detail.contains("is down")),
+            "skip reason must name ollama down: {:?}",
+            routed.attempts
+        );
+    }
+
+    #[tokio::test]
+    async fn config_exact_model_does_not_bypass_minimum_tier() {
+        let mut weak = test_entry("weak-entry", "fake", 10, &["key-a"]);
+        weak.capability_tier = Some(CapabilityTier::Weak);
+        weak.model = "weak-entry-model".to_string();
+        let mut strong = test_entry("strong-entry", "fake", 20, &["key-b"]);
+        strong.capability_tier = Some(CapabilityTier::Strong);
+        let service = test_service(
+            test_config(vec![weak, strong]),
+            FakeState::new(),
+            HashMap::new(),
+        );
+        let mut request = test_request();
+        request.constraints.minimum_tier = Some(CapabilityTier::Strong);
+        let routed = service.infer(request).await.unwrap();
+        assert_eq!(routed.provider_entry, "strong-entry");
+        assert!(!routed.attempts.iter().any(|a| a.tier_bypassed));
+    }
+
+    #[tokio::test]
+    async fn read_only_build_does_not_import_or_rename_state_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "harness-read-only-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("state.json");
+        std::fs::write(
+            &state_path,
+            r#"{"entries":{"groq":{"cooldown_until_unix":9999999999,"consecutive_failures":2,"last_error":"old","last_status":429}},"keys":{}}"#,
+        )
+        .unwrap();
+        let ledger = Ledger::open(Some(Path::new(":memory:"))).unwrap();
+        let _service = RouterService::builder(test_config(vec![test_entry(
+            "entry-a",
+            "fake",
+            10,
+            &["key-a"],
+        )]))
+        .ledger(ledger.clone())
+        .adapters(AdapterRegistry::new().with_adapter(Arc::new(FakeAdapter {
+            protocol: "fake".to_string(),
+            state: FakeState::new(),
+        })))
+        .state_json_path(Some(state_path.clone()))
+        .read_only(true)
+        .build()
+        .unwrap();
+        assert!(
+            state_path.exists(),
+            "read-only build must not rename state.json"
+        );
+        assert!(
+            ledger.provider_health("groq").is_none(),
+            "read-only build must not import health"
+        );
+        assert!(!ledger.legacy_state_imported());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
