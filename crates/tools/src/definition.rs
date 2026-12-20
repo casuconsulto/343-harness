@@ -415,6 +415,21 @@ fn path_within(path: Option<&str>, bound: Option<&str>) -> bool {
 pub type ArtifactSink = Arc<dyn Fn(&str, &str, &[u8]) -> Result<String, String> + Send + Sync>;
 pub type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
+/// Kernel callback for child-agent tools (slice 2 §4/§6):
+/// `(tool_name, arguments) -> result`. The kernel installs
+/// this per run; it is the only path from a child tool to
+/// kernel state, and it carries no store handle — ancestry,
+/// caps, budget, and attenuation are checked kernel-side.
+pub type ChildToolCallback = Arc<
+    dyn Fn(
+            String,
+            Value,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = ToolExecutionResult> + Send>,
+        > + Send
+        + Sync,
+>;
+
 /// Explicit execution context (spec §7.8).
 #[derive(Clone)]
 pub struct ToolContext {
@@ -426,6 +441,10 @@ pub struct ToolContext {
     pub cancel: CancelToken,
     pub artifact_sink: Option<ArtifactSink>,
     pub event_sink: Option<EventSink>,
+    /// Kernel-mediated child-tool execution (slice 2 §6);
+    /// `None` outside kernel runs, where child tools fail by
+    /// name.
+    pub child_callback: Option<ChildToolCallback>,
 }
 
 impl ToolContext {
@@ -439,6 +458,7 @@ impl ToolContext {
             cancel: CancelToken::new(),
             artifact_sink: None,
             event_sink: None,
+            child_callback: None,
         }
     }
 }

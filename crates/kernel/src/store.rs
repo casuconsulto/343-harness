@@ -1248,6 +1248,24 @@ impl OwnerStore {
     pub fn waiting_approval_runs(&self) -> StoreResult<Vec<RunRow>> {
         self.inner.waiting_approval_runs()
     }
+    pub fn waiting_children_runs(&self) -> StoreResult<Vec<RunRow>> {
+        self.inner.waiting_children_runs()
+    }
+    pub fn terminal_children_without_handoff(
+        &self,
+        limit: i64,
+    ) -> StoreResult<Vec<(TaskRow, RunRow)>> {
+        self.inner.terminal_children_without_handoff(limit)
+    }
+    pub fn latest_provider_entry_for_run(
+        &self,
+        run_id: &str,
+    ) -> StoreResult<Option<String>> {
+        self.inner.latest_provider_entry_for_run(run_id)
+    }
+    pub fn integration_accepted_unverified(&self, child_task_id: &str) -> StoreResult<bool> {
+        self.inner.integration_accepted_unverified(child_task_id)
+    }
     pub fn spawn_child(
         &self,
         parent_run_id: &str,
@@ -1623,6 +1641,18 @@ impl ReadOnlyStore {
     }
     pub fn waiting_approval_runs(&self) -> StoreResult<Vec<RunRow>> {
         self.inner.waiting_approval_runs()
+    }
+    pub fn waiting_children_runs(&self) -> StoreResult<Vec<RunRow>> {
+        self.inner.waiting_children_runs()
+    }
+    pub fn latest_provider_entry_for_run(
+        &self,
+        run_id: &str,
+    ) -> StoreResult<Option<String>> {
+        self.inner.latest_provider_entry_for_run(run_id)
+    }
+    pub fn integration_accepted_unverified(&self, child_task_id: &str) -> StoreResult<bool> {
+        self.inner.integration_accepted_unverified(child_task_id)
     }
     // Slice 2 tree/budget queries (defined in child_store.rs).
     pub fn children_of(&self, task_id: &str) -> StoreResult<Vec<TaskRow>> {
@@ -2417,7 +2447,31 @@ impl KernelStore {
         actor_id: Option<&str>,
         payload: Value,
     ) -> StoreResult<i64> {
-        let payload = self.redactor.redact_value(&payload);
+        let mut payload = self.redactor.redact_value(&payload);
+        // Slice 2 §12.2: existing task/run/approval/process
+        // events gain root/parent/depth in payload (additive).
+        // Enriched centrally here so no call site can forget;
+        // payloads that already carry tree fields (child_store)
+        // are left untouched.
+        if self.db_schema_version >= 2 {
+            if let (Some(task_id), Some(obj)) = (task_id, payload.as_object_mut()) {
+                if !obj.contains_key("root_task_id") {
+                    let tree: Option<(String, Option<String>, i64)> = tx
+                        .query_row(
+                            "SELECT root_task_id, parent_task_id, depth FROM tasks WHERE id = ?1",
+                            params![task_id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .optional()
+                        .unwrap_or(None);
+                    if let Some((root_task_id, parent_task_id, depth)) = tree {
+                        obj.insert("root_task_id".into(), json!(root_task_id));
+                        obj.insert("parent_task_id".into(), json!(parent_task_id));
+                        obj.insert("depth".into(), json!(depth));
+                    }
+                }
+            }
+        }
         tx.execute(
             "INSERT INTO events(id, task_id, run_id, kind, schema_version, actor_kind, actor_id, payload_json, created_at_ms)
              VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8)",
@@ -3217,6 +3271,16 @@ impl KernelStore {
             payload,
         )?;
         self.release_child_budget_on_terminal_tx(&tx, &run.task_id, new_status)?;
+        if new_status == "cancelled" {
+            // A wait_children park tool call on a cancelled run
+            // is denied, never left waiting/interrupted_unknown:
+            // its outcome is known (the wait was cancelled).
+            tx.execute(
+                "UPDATE tool_calls SET status = 'denied', finished_at_ms = ?1
+                 WHERE run_id = ?2 AND status = 'waiting'",
+                params![now, run_id],
+            )?;
+        }
         let updated = get_run_tx(&tx, run_id)?.expect("exists");
         tx.commit()?;
         Ok(updated)
@@ -3674,6 +3738,13 @@ impl KernelStore {
             payload,
         )?;
         self.release_child_budget_on_terminal_tx(tx, &run.task_id, new_status)?;
+        if new_status == "cancelled" {
+            tx.execute(
+                "UPDATE tool_calls SET status = 'denied', finished_at_ms = ?1
+                 WHERE run_id = ?2 AND status = 'waiting'",
+                params![now, run.id],
+            )?;
+        }
         Ok(())
     }
 
@@ -3834,9 +3905,14 @@ impl KernelStore {
             return Ok(Admission::Terminal(run.status));
         }
         let already_active = matches!(run.status.as_str(), "preparing" | "running" | "verifying");
-        if !already_active && run.status != "waiting_approval" {
+        // Slice 2 §9.3: waiting_children parents re-enter
+        // through the same admission as waiting_approval —
+        // park released every slot, re-entry re-acquires
+        // global + writing bucket + per-tree share atomically.
+        if !already_active && !matches!(run.status.as_str(), "waiting_approval" | "waiting_children")
+        {
             return Err(StoreError::InvalidTransition(format!(
-                "run {run_id} is {}; only waiting_approval runs re-enter through admission",
+                "run {run_id} is {}; only waiting_approval/waiting_children runs re-enter through admission",
                 run.status
             )));
         }
@@ -3857,6 +3933,26 @@ impl KernelStore {
             }
             let task = get_task_tx(&tx, &run.task_id)?
                 .ok_or_else(|| StoreError::NotFound(run.task_id.clone()))?;
+            // Per-tree share (§9.3): a tree at its cap queues
+            // its re-entry; unrelated trees are unaffected
+            // (claim skips tree-capped candidates the same way).
+            if let Some(tree_cap) = self.kernel_config().max_concurrent_runs_per_tree {
+                let tree_active: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM runs r JOIN tasks t ON t.id = r.task_id
+                     WHERE t.root_task_id = ?1 AND r.id != ?2
+                       AND r.status IN ('preparing','running','verifying')",
+                    params![task.root_task_id, run_id],
+                    |row| row.get(0),
+                )?;
+                if tree_active as usize >= tree_cap {
+                    tx.commit()?;
+                    return Ok(Admission::Queued {
+                        reason: format!(
+                            "per-tree max_concurrent_runs_per_tree {tree_cap} reached ({tree_active} active in tree)"
+                        ),
+                    });
+                }
+            }
             if let Some((bucket, limit)) = writing_bucket(
                 &task.workspace_mode,
                 task.repo_key.as_deref(),
@@ -3991,11 +4087,29 @@ impl KernelStore {
             tx.commit()?;
             return Ok(None);
         }
+        // Per-tree share (§9.3): active counts by root, read
+        // inside the claim transaction. A tree-capped
+        // candidate is skipped, never head-of-line blocking
+        // unrelated trees behind it.
+        let tree_cap = self.kernel_config().max_concurrent_runs_per_tree;
+        let tree_active: std::collections::HashMap<String, i64> = if tree_cap.is_some() {
+            let mut stmt = tx.prepare(
+                "SELECT t.root_task_id, COUNT(*) FROM runs r JOIN tasks t ON t.id = r.task_id
+                 WHERE r.status IN ('preparing','running','verifying')
+                 GROUP BY t.root_task_id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        } else {
+            std::collections::HashMap::new()
+        };
         let mut offset: i64 = 0;
         loop {
-            let candidates: Vec<(RunRow, String, Option<String>, Option<String>)> = {
+            let candidates: Vec<(RunRow, String, Option<String>, Option<String>, String)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT r.*, t.workspace_mode AS t_mode, t.repo_key AS t_repo_key, t.repo_path AS t_repo_path
+                    "SELECT r.*, t.workspace_mode AS t_mode, t.repo_key AS t_repo_key, t.repo_path AS t_repo_path, t.root_task_id AS t_root
                      FROM runs r JOIN tasks t ON t.id = r.task_id
                      WHERE r.status = 'queued' AND r.cancel_requested = 0
                      ORDER BY r.priority DESC, r.created_at_ms ASC, r.rowid ASC LIMIT 64 OFFSET ?1",
@@ -4006,6 +4120,7 @@ impl KernelStore {
                         row.get::<_, String>("t_mode")?,
                         row.get::<_, Option<String>>("t_repo_key")?,
                         row.get::<_, Option<String>>("t_repo_path")?,
+                        row.get::<_, String>("t_root").unwrap_or_default(),
                     ))
                 })?;
                 rows.collect::<std::result::Result<_, _>>()?
@@ -4017,7 +4132,13 @@ impl KernelStore {
                 return Ok(None);
             }
             let batch_len = candidates.len() as i64;
-            for (run, mode, repo_key, repo_path) in candidates {
+            for (run, mode, repo_key, repo_path, root_task_id) in candidates {
+                if let Some(tree_cap) = tree_cap {
+                    let active_in_tree = tree_active.get(&root_task_id).copied().unwrap_or(0);
+                    if active_in_tree as usize >= tree_cap {
+                        continue;
+                    }
+                }
                 if let Some((bucket, limit)) = writing_bucket(
                     &mode,
                     repo_key.as_deref(),
@@ -4984,6 +5105,43 @@ impl KernelStore {
         }
         let approval = get_approval_tx(&tx, approval_id)?
             .ok_or_else(|| StoreError::NotFound(format!("approval {approval_id}")))?;
+        // Slice 2 §9.2: the parent agent is never an approver.
+        // Agent-surface provenance (decided_by naming an agent,
+        // the parent task/run, or any ancestor) is refused at
+        // the store for descendant approvals, whatever surface
+        // presents it. User surfaces derive decided_by from
+        // auth (http/cli/human); kernel expiry passes "kernel".
+        {
+            let agent_surface = decided_by == "agent"
+                || decided_by.starts_with("agent:")
+                || decided_by.starts_with("agent/")
+                || decided_by == "parent_agent";
+            let ancestor_surface = match &approval.task_id {
+                Some(task_id) => {
+                    let mut cursor = get_task_tx(&tx, task_id)?;
+                    let mut found = false;
+                    while let Some(task) = cursor {
+                        if task.parent_task_id.as_deref() == Some(decided_by)
+                            || task.parent_run_id.as_deref() == Some(decided_by)
+                        {
+                            found = true;
+                            break;
+                        }
+                        cursor = match &task.parent_task_id {
+                            Some(parent_id) => get_task_tx(&tx, parent_id)?,
+                            None => None,
+                        };
+                    }
+                    found
+                }
+                None => false,
+            };
+            if agent_surface || ancestor_surface {
+                return Err(StoreError::Validation(format!(
+                    "agent_decide_refused: approvals bubble to the user; decided_by '{decided_by}' is an agent/ancestor surface and cannot decide approval {approval_id}"
+                )));
+            }
+        }
         match approval.status.as_str() {
             "approved" | "denied" | "expired" => {
                 if let Some(key) = idempotency_key {
@@ -6421,6 +6579,15 @@ impl KernelStore {
             [],
             |row| row.get(0),
         )?;
+        // Slice 2 §10.3: waiting_children parents recover as
+        // parked rows (no executor to interrupt); the
+        // scheduler reconciles children states and re-admits
+        // when the wait settles. Counted, never transitioned.
+        let waiting_children: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM runs WHERE status = 'waiting_children'",
+            [],
+            |row| row.get(0),
+        )?;
         let report = json!({
             "boot_id": boot_id,
             "interrupted_runs": interrupted_runs.len(),
@@ -6430,6 +6597,7 @@ impl KernelStore {
             "expired_grants": expired_grants.len(),
             "reconciled_cancels": reconciled_cancels.len(),
             "waiting_approval_runs": waiting,
+            "waiting_children_runs": waiting_children,
         });
         self.append_event_tx(
             &tx,
@@ -6459,6 +6627,7 @@ impl KernelStore {
             "queued_runs": count("SELECT COUNT(*) FROM runs WHERE status = 'queued'")?,
             "active_runs": count("SELECT COUNT(*) FROM runs WHERE status IN ('preparing','running','verifying')")?,
             "waiting_approval_runs": count("SELECT COUNT(*) FROM runs WHERE status = 'waiting_approval'")?,
+            "waiting_children_runs": count("SELECT COUNT(*) FROM runs WHERE status = 'waiting_children'")?,
             "pending_approvals": count("SELECT COUNT(*) FROM approvals WHERE status = 'pending'")?,
             "latest_event_seq": count("SELECT COALESCE(MAX(seq),0) FROM events")?,
         }))
@@ -6516,6 +6685,102 @@ impl KernelStore {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Parents parked in `waiting_children` (slice 2 §9.3):
+    /// rows, not held permits. The scheduler checks wait
+    /// readiness and re-admits through `try_admit_run`.
+    pub fn waiting_children_runs(&self) -> StoreResult<Vec<RunRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT * FROM runs WHERE status = 'waiting_children' ORDER BY created_at_ms",
+        )?;
+        let rows = stmt.query_map([], run_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Terminal child tasks whose latest run has no
+    /// `child_handoff` artifact yet (slice 2 §12.1): direct
+    /// store transitions (queued/parked cancel cascade,
+    /// recovery reconcile) bypass the executor finish path,
+    /// so the scheduler sweeps these and writes the handoff.
+    /// Returns (task, latest run) pairs, bounded by `limit`.
+    pub fn terminal_children_without_handoff(
+        &self,
+        limit: i64,
+    ) -> StoreResult<Vec<(TaskRow, RunRow)>> {
+        if self.db_schema_version < 2 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT t.*, r.id AS latest_run_id FROM tasks t
+             JOIN runs r ON r.task_id = t.id
+             WHERE t.parent_task_id IS NOT NULL
+               AND t.status IN ('succeeded_verified','succeeded_unverified','failed','failed_verification','cancelled')
+               AND r.attempt_index = (SELECT MAX(attempt_index) FROM runs WHERE task_id = t.id)
+               AND r.status IN ('succeeded_verified','succeeded_unverified','failed','failed_verification','cancelled')
+               AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.run_id = r.id AND a.kind = 'child_handoff')
+             ORDER BY t.updated_at_ms LIMIT ?1",
+        )?;
+        let rows: Vec<(TaskRow, String)> = stmt
+            .query_map(params![limit], |row| {
+                Ok((task_from_row(row)?, row.get::<_, String>("latest_run_id")?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+        let mut out = Vec::new();
+        for (task, run_id) in rows {
+            if let Some(run) = conn
+                .query_row("SELECT * FROM runs WHERE id = ?1", params![run_id], run_from_row)
+                .optional()?
+            {
+                out.push((task, run));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Provider entry of a run's latest finished inference
+    /// (slice 2 §10.1 prefer_distinct_entry sibling check).
+    pub fn latest_provider_entry_for_run(
+        &self,
+        run_id: &str,
+    ) -> StoreResult<Option<String>> {
+        let conn = self.lock();
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM events WHERE run_id = ?1 AND kind = 'inference.finished'
+                 ORDER BY seq DESC LIMIT 1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(payload.and_then(|text| {
+            serde_json::from_str::<Value>(&text)
+                .ok()?
+                .get("provider_entry")?
+                .as_str()
+                .map(str::to_string)
+        }))
+    }
+
+    /// Whether an integration marking for this child recorded
+    /// explicit accept_unverified (slice 2 §11.2 parent gate).
+    pub fn integration_accepted_unverified(&self, child_task_id: &str) -> StoreResult<bool> {
+        let conn = self.lock();
+        let found: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE task_id = ?1
+               AND kind = 'child.integration_marked'
+               AND payload_json LIKE '%\"accept_unverified\":true%')",
+            params![child_task_id],
+            |row| row.get(0),
+        )?;
+        Ok(found)
     }
 }
 

@@ -310,6 +310,33 @@ pub fn classify(
             PolicyDecision::Allow
         }
         "update_steps" | "update_focus" => PolicyDecision::Allow,
+        // Slice 2 child tools (§6): kernel-mediated; ancestry,
+        // caps, budget, grant/routing attenuation, and the
+        // approve_each / existing-workspace / secret-context
+        // cards are enforced in the executor callback and the
+        // spawn transaction, not by a grant-coverable policy
+        // scope. The one policy-level rule is workspace
+        // attenuation: a read-only parent cannot spawn a
+        // writing child (a child never gets a wider workspace
+        // than its parent had at spawn, §4).
+        "spawn_child" => {
+            let child_mode = args
+                .get("workspace_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("worktree");
+            if mode == WorkspaceMode::ReadOnlyShared
+                && !matches!(child_mode, "read_only" | "read_only_shared")
+            {
+                return PolicyDecision::Deny(format!(
+                    "workspace_attenuation: read-only parent cannot spawn a '{child_mode}' child; a child never widens its workspace beyond the parent's"
+                ));
+            }
+            PolicyDecision::Allow
+        }
+        "wait_children" | "message_child" | "cancel_child" | "list_children"
+        | "topup_child" | "mark_integrated" | "resume_child" | "finish" => {
+            PolicyDecision::Allow
+        }
         // Known tool with declared risk but no builtin semantics
         // (e.g. an external tool): approval, bound to its args.
         _ => approve(

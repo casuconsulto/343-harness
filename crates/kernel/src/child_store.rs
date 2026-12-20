@@ -2604,13 +2604,19 @@ impl KernelStore {
                 replayed: true,
             });
         }
+        // §11.2: integrating any child that did not succeed
+        // verified (failed_verification, succeeded_unverified,
+        // failed, cancelled, still live) requires explicit
+        // accept_unverified with a recorded reason; the parent
+        // succeeded_verified gate reads that record back.
         if status == IntegrationStatus::Integrated
-            && child.status == "failed_verification"
+            && child.status != "succeeded_verified"
             && !accept_unverified
         {
-            return Err(StoreError::Validation(
-                "accept_unverified_required: integrating a failed_verification child requires accept_unverified with a recorded reason".into(),
-            ));
+            return Err(StoreError::Validation(format!(
+                "accept_unverified_required: integrating a {} child requires accept_unverified with a recorded reason",
+                child.status
+            )));
         }
         if accept_unverified && note.map(|text| text.trim().is_empty()).unwrap_or(true) {
             return Err(StoreError::Validation(

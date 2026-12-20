@@ -4,8 +4,8 @@
 //! discovery alone spawns nothing (review B1).
 
 use crate::builtin::{
-    GlobSearchTool, GrepSearchTool, ListDirTool, PatchFileTool, ReadFileTool, RunShellTool,
-    UpdateFocusTool, UpdateStepsTool, WriteFileTool,
+    child_tools, GlobSearchTool, GrepSearchTool, ListDirTool, PatchFileTool, ReadFileTool,
+    RunShellTool, UpdateFocusTool, UpdateStepsTool, WriteFileTool,
 };
 use crate::definition::{Tool, ToolContext, ToolExecutionResult};
 use crate::gate::{ApprovalRequirement, GateEvaluation, PermissionGate, PermissionPolicy};
@@ -70,6 +70,14 @@ impl ToolRegistry {
             Arc::new(UpdateStepsTool),
             Arc::new(UpdateFocusTool),
         ] {
+            let name = tool.name().to_string();
+            self.tools.insert(name.clone(), tool);
+            self.origins.insert(name, ToolOrigin::Builtin);
+        }
+        // Slice 2 child-agent tools: definitions + declared
+        // risk only; execution is kernel-mediated through
+        // ToolContext::child_callback (no store handle here).
+        for tool in child_tools() {
             let name = tool.name().to_string();
             self.tools.insert(name.clone(), tool);
             self.origins.insert(name, ToolOrigin::Builtin);

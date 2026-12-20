@@ -216,6 +216,17 @@ impl PermissionGate {
 
         match tool_name {
             "update_steps" | "update_focus" => GateEvaluation::allowed(),
+            // Slice 2 child tools are kernel-mediated; the
+            // legacy gate has no kernel to mediate through, so
+            // they prompt here and then fail by name at execute
+            // time outside a kernel run.
+            "spawn_child" | "wait_children" | "message_child" | "cancel_child"
+            | "list_children" | "topup_child" | "mark_integrated" | "resume_child"
+            | "finish" => GateEvaluation::needs_approval(
+                format!("{} (kernel-mediated child tool)", tool_name),
+                None,
+                None,
+            ),
             "read_file" | "list_dir" | "glob_search" | "grep_search" => {
                 let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
                 let resolved = resolve_tool_path(workspace_root, raw);

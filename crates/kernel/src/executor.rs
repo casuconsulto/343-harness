@@ -47,7 +47,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tools::definition::{ToolContext, ToolExecutionResult};
 
@@ -83,6 +83,70 @@ pub(crate) async fn scheduler_loop(inner: Arc<KernelInner>) {
                         "lease expired with no live executor",
                         json!({}),
                     );
+                }
+            }
+        }
+        // Cancel reconciliation (crash mid-cascade, §9.4):
+        // flagged queued/parked runs transition cancelled;
+        // claim/admission also reconcile, this keeps parked
+        // parents from lingering when nothing claims.
+        let _ = inner.store.reconcile_cancel_requested();
+        // Handoff sweep (§12.1): terminal children whose
+        // transition bypassed an executor finish path
+        // (queued/parked cancel cascade) still get their
+        // kernel-computed handoff artifact + event. Bounded
+        // per pass; parked/executor load stays flat.
+        if let Ok(pending) = inner.store.terminal_children_without_handoff(16) {
+            for (task, run) in pending {
+                write_child_handoff(&inner, &task, &run, None, None);
+            }
+        }
+        // Waiting-children re-entry (§9.3): parked parents are
+        // rows holding no slot and no executor task. When the
+        // wait settles (children terminal/needs_attention or
+        // timeout), re-admit through try_admit_run BEFORE
+        // waiting-approval adoption and fresh claim, so an
+        // admissible waiting re-entry reserves ahead of fresh
+        // work. Not-ready parents cost one bounded query pass.
+        if let Ok(waiting) = inner.store.waiting_children_runs() {
+            for run in waiting {
+                if inner.is_closed() {
+                    return;
+                }
+                let attached = executor_attached(
+                    &inner.active.lock().unwrap_or_else(|e| e.into_inner()),
+                    &run.id,
+                );
+                if attached {
+                    continue;
+                }
+                if wait_readiness(&inner, &run).is_none() {
+                    continue;
+                }
+                match inner.store.try_admit_run(
+                    &run.id,
+                    "preparing",
+                    &format!("worker-{}", inner.boot_id),
+                    &inner.boot_id,
+                    lease_ms(&inner),
+                    inner.config.max_concurrent_runs,
+                    inner.config.max_concurrent_writing_runs_per_repo,
+                    "waiting_children settled; re-acquired admission",
+                ) {
+                    Ok(crate::store::Admission::Admitted(admitted)) => {
+                        spawn_executor(&inner, admitted)
+                    }
+                    Ok(crate::store::Admission::Queued { .. }) => {}
+                    Ok(
+                        crate::store::Admission::Cancelled | crate::store::Admission::Terminal(_),
+                    ) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            "kernel waiting-children admission failed for {}: {}",
+                            run.id,
+                            inner.store.redactor().redact(&e.to_string())
+                        )
+                    }
                 }
             }
         }
@@ -330,10 +394,16 @@ fn spawn_executor(inner: &Arc<KernelInner>, run: RunRow) {
     active.insert(active_key, handle);
 }
 
-/// Wall-budget clock. Approval park time is excluded: `pause`
-/// banks the elapsed segment, `resume` starts a new one.
+/// Wall-budget clock. Approval/wait park time is excluded:
+/// `pause` banks the elapsed segment, `resume` starts a new
+/// one. Interior-shared so the child-tool callback (spawn
+/// approval cards) pauses the same clock the loop reads.
 #[derive(Clone)]
 struct WallClock {
+    inner: Arc<Mutex<WallInner>>,
+}
+
+struct WallInner {
     accumulated: Duration,
     segment_start: Option<Instant>,
 }
@@ -341,30 +411,60 @@ struct WallClock {
 impl WallClock {
     fn new(seeded_secs: u64) -> Self {
         Self {
-            accumulated: Duration::from_secs(seeded_secs),
-            segment_start: Some(Instant::now()),
+            inner: Arc::new(Mutex::new(WallInner {
+                accumulated: Duration::from_secs(seeded_secs),
+                segment_start: Some(Instant::now()),
+            })),
         }
     }
     fn used(&self) -> Duration {
-        self.accumulated
-            + self
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.accumulated
+            + inner
                 .segment_start
                 .map(|t| t.elapsed())
                 .unwrap_or(Duration::ZERO)
     }
-    fn pause(&mut self) {
-        if let Some(start) = self.segment_start.take() {
-            self.accumulated += start.elapsed();
+    fn pause(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(start) = inner.segment_start.take() {
+            inner.accumulated += start.elapsed();
         }
     }
-    fn resume(&mut self) {
-        if self.segment_start.is_none() {
-            self.segment_start = Some(Instant::now());
+    fn resume(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.segment_start.is_none() {
+            inner.segment_start = Some(Instant::now());
         }
     }
     fn remaining(&self, budget: &Budget) -> Duration {
         Duration::from_secs(budget.max_wall_secs).saturating_sub(self.used())
     }
+}
+
+/// Agent-declared completion via the `finish` tool (§12.1):
+/// summary/next_suggested are agent text (bounded/redacted
+/// into the handoff, never trusted for state);
+/// abandon_children is the recorded parent-completion-gate
+/// escape (§10.2).
+#[derive(Clone, Default)]
+struct FinishState {
+    summary: String,
+    next_suggested: Option<String>,
+    abandon_children: bool,
+    abandon_reason: Option<String>,
+}
+
+/// A wait_children park requested during a tool batch. The
+/// park transition lands after the batch completes so no
+/// sibling tool call in the same assistant message is left
+/// dangling, and the scheduler can never admit the parent
+/// while its executor is still in the batch.
+#[derive(Clone)]
+struct PendingWait {
+    tool_call_id: String,
+    child_task_ids: Vec<String>,
+    timeout_secs: Option<u64>,
 }
 
 struct RunContext {
@@ -389,6 +489,11 @@ struct RunContext {
     /// rereview2 verdict 4). A narrower decided scope covers
     /// only what it names.
     checkout_authorization: Option<CheckoutAuthorization>,
+    /// Set by the `finish` tool through the child callback.
+    finish_state: Arc<Mutex<Option<FinishState>>>,
+    /// wait_children park to land at batch end (§9.3).
+    /// Shared with the child-tool callback.
+    pending_wait: Arc<Mutex<Option<PendingWait>>>,
 }
 
 #[derive(Default, Clone)]
@@ -592,6 +697,23 @@ fn grant_row_covers(grant: &GrantRow, requested: &GrantScope) -> bool {
     grant.is_enforceable(now_ms()) && grant.scope.matches(requested)
 }
 
+/// Grants effective for this run, executor-rechecked at use
+/// (§9.1): `grants_for` already voids inherited grants whose
+/// source chain died; additionally a child never implicitly
+/// inherits task/run-NULL checkout grants — reliance must be
+/// recorded at spawn as a task-bound inherited grant, or the
+/// child's own prep/tool call cards. Roots keep the slice-1
+/// checkout-grant behavior.
+fn effective_grants(inner: &KernelInner, task: &TaskRow, run_id: &str) -> Vec<GrantRow> {
+    inner
+        .store
+        .grants_for(&task.id, run_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|grant| task.parent_task_id.is_none() || grant.task_id.is_some())
+        .collect()
+}
+
 async fn execute_run_inner(
     inner: Arc<KernelInner>,
     task: TaskRow,
@@ -616,7 +738,7 @@ async fn execute_run_inner(
     }
 
     // ---- workspace preparation ----
-    let grants = store.grants_for(&task.id, &run.id).unwrap_or_default();
+    let grants = effective_grants(&inner, &task, &run.id);
     let repo_canonical = PathBuf::from(&repo_path)
         .canonicalize()
         .unwrap_or_else(|_| PathBuf::from(&repo_path));
@@ -952,7 +1074,16 @@ async fn execute_run_inner(
         true
     };
     if should_append_prompt {
-        let mut message = user_message(&task.prompt);
+        // Child first message = composed stand-alone brief
+        // (§5): brief + workspace facts + allocation + policy
+        // + context attachments, recorded as an artifact.
+        // Roots keep the plain task prompt.
+        let prompt_text = if task.parent_task_id.is_some() {
+            compose_child_brief(&inner, &task, &run, &workspace, mode)
+        } else {
+            task.prompt.clone()
+        };
+        let mut message = user_message(&prompt_text);
         message.id = prompt_marker;
         session.messages.push(message);
         let _ = store.append_event(
@@ -1068,6 +1199,8 @@ async fn execute_run_inner(
         delivered_message_seqs: load_delivered_message_seqs(&inner, &task.id),
         checkpoint_error: None,
         checkout_authorization: checkout_authorization.clone(),
+        finish_state: Arc::new(Mutex::new(None)),
+        pending_wait: Arc::new(Mutex::new(None)),
     };
     checkpoint_ctx(&mut ctx)?;
 
@@ -1090,10 +1223,23 @@ async fn execute_run_inner(
         }
     }
 
+    // A wait_children park this executor is re-entering:
+    // deliver the settled wait result (or re-park if a race
+    // un-settled it) before reconcile can mistake the
+    // waiting call for an interrupted unknown.
+    if let Some(outcome) = handle_waiting_tool_call(&mut ctx).await? {
+        match outcome {
+            LoopOutcome::Cancelled => return finish_cancelled_ctx(&mut ctx).await,
+            LoopOutcome::Parked => return Ok(()),
+            LoopOutcome::Continue => {}
+        }
+    }
+
     // Handle a tool call left awaiting approval across a restart.
     if let Some(outcome) = handle_pending_tool_call(&mut ctx, &registry).await? {
         match outcome {
             LoopOutcome::Cancelled => return finish_cancelled_ctx(&mut ctx).await,
+            LoopOutcome::Parked => return Ok(()),
             LoopOutcome::Continue => {}
         }
     }
@@ -1414,6 +1560,9 @@ fn recheck_approved(inner: &Arc<KernelInner>, run_id: &str, approval_id: &str) -
 enum LoopOutcome {
     Continue,
     Cancelled,
+    /// Parked in waiting_children by state transition +
+    /// checkpoint; the executor exits and holds nothing.
+    Parked,
 }
 
 /// Persist approval, park without holding locks, wait for decision.
@@ -1428,10 +1577,41 @@ async fn request_approval_and_park(
     detail: Value,
     scope: &GrantScope,
     cancel: &CancelToken,
-    wall: Option<&mut WallClock>,
+    wall: Option<&WallClock>,
     force_fresh: bool,
 ) -> Result<ApprovalOutcome> {
     let store = &inner.store;
+    // Approval bubbling (§9.2): every card in a tree is
+    // labeled with its tree path (root → … → child, depth,
+    // role) in summary and detail. The parent agent has no
+    // decide path; the store refuses agent-surface decides.
+    let (summary_owned, detail) = {
+        let path = store.ancestry_path(&task.id).unwrap_or_default();
+        if path.len() > 1 || task.parent_task_id.is_some() {
+            let titles: Vec<String> = path
+                .iter()
+                .map(|t| t.title.clone().unwrap_or_else(|| t.id.clone()))
+                .collect();
+            let label = format!(
+                "[tree: {} (depth {}, role {})] ",
+                titles.join(" → "),
+                task.depth,
+                task.role.as_deref().unwrap_or("-")
+            );
+            let mut detail = detail;
+            if let Some(obj) = detail.as_object_mut() {
+                obj.insert("tree_path".into(), json!(titles));
+                obj.insert("root_task_id".into(), json!(task.root_task_id));
+                obj.insert("parent_task_id".into(), json!(task.parent_task_id));
+                obj.insert("depth".into(), json!(task.depth));
+                obj.insert("role".into(), json!(task.role));
+            }
+            (format!("{label}{summary}"), detail)
+        } else {
+            (summary.to_string(), detail)
+        }
+    };
+    let summary = summary_owned.as_str();
     // Reuse an existing approval for this logical step
     // (restart: pending stays answerable under its original
     // expiry, approved-before-crash is reused instead of
@@ -1495,12 +1675,11 @@ async fn request_approval_and_park(
         json!({"approval_id": approval.id}),
     );
     // Approval park time does not count against the wall budget.
-    let mut wall = wall;
-    if let Some(wall) = wall.as_deref_mut() {
+    if let Some(wall) = wall {
         wall.pause();
     }
     let outcome = park_for_approval(inner, &run.id, &approval.id, scope, cancel).await;
-    if let Some(wall) = wall.as_deref_mut() {
+    if let Some(wall) = wall {
         wall.resume();
     }
     outcome
@@ -1706,7 +1885,7 @@ async fn handle_pending_tool_call(
             json!({"tool_name": tc.tool_name, "arguments": args}),
             &scope,
             &ctx.cancel.clone(),
-            Some(&mut ctx.wall),
+            Some(&ctx.wall),
             false,
         )
         .await?;
@@ -1793,21 +1972,62 @@ fn tool_message(tool_call_id: &str, content: &str) -> CanonicalMessage {
 }
 
 fn budget_for(task: &TaskRow) -> Budget {
+    // Allocation for children, task budget for roots.
     // Validated strictly at loop start (validate_task_config);
     // corrupt stored json never silently becomes defaults there.
-    parse_budget_json(&task.budget_json).unwrap_or_default()
+    task.effective_budget().unwrap_or_default()
+}
+
+/// Effective own-spend cap right now (§8.1 subdivision): what
+/// this task has consumed plus its unreserved remainder.
+/// Active child allocations are carved out, so a parent
+/// cannot spend budget it allocated to children; a topup
+/// raises a child's cap live; released children charge only
+/// their consumption. This is also the tree wall cap in
+/// accounting form: allocations subdivide the root wall, so
+/// no subtree can outlive it while park time stays excluded.
+fn effective_budget(inner: &KernelInner, task: &TaskRow, usage: &Usage) -> Budget {
+    let allocated = budget_for(task);
+    let Some(remainder) = inner
+        .store
+        .parent_remainder(&task.id)
+        .ok()
+        .flatten()
+    else {
+        return allocated;
+    };
+    Budget {
+        max_model_steps: usage.model_steps.saturating_add(remainder.max_model_steps),
+        max_tool_calls: usage.tool_calls.saturating_add(remainder.max_tool_calls),
+        max_wall_secs: usage.wall_secs.saturating_add(remainder.max_wall_secs),
+        max_estimated_cost_usd: remainder
+            .max_estimated_cost_usd
+            .map(|left| usage.estimated_cost_usd + left),
+        max_input_tokens: remainder
+            .max_input_tokens
+            .map(|left| usage.input_tokens.saturating_add(left)),
+        max_output_tokens: remainder
+            .max_output_tokens
+            .map(|left| usage.output_tokens.saturating_add(left)),
+    }
 }
 
 /// M9: corrupt stored budget/verification/routing json fails
 /// preparation loudly instead of silently downgrading.
 fn validate_task_config(task: &TaskRow) -> std::result::Result<(), String> {
     parse_budget_json(&task.budget_json)?;
+    task.effective_budget()?;
     parse_verification_json(&task.verification_json)?;
     parse_routing_json(&task.routing_json)?;
     Ok(())
 }
 
-fn routing_constraints(task: &TaskRow, budget: &Budget, usage: &Usage) -> RoutingConstraints {
+fn routing_constraints(
+    inner: &KernelInner,
+    task: &TaskRow,
+    budget: &Budget,
+    usage: &Usage,
+) -> RoutingConstraints {
     let routing: Value = parse_routing_json(&task.routing_json).unwrap_or_else(|_| json!({}));
     let mut constraints = RoutingConstraints {
         requires_tools: true,
@@ -1880,6 +2100,39 @@ fn routing_constraints(task: &TaskRow, budget: &Budget, usage: &Usage) -> Routin
         (Some(a), None) => Some(a),
         (None, b) => b,
     };
+    // prefer_distinct_entry (§10.1): soft-penalize entries
+    // already running siblings. Sibling entry = latest
+    // finished inference of an active sibling run; unknown
+    // entries penalize nothing.
+    if routing
+        .get("prefer_distinct_entry")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        if let Some(parent_id) = &task.parent_task_id {
+            let mut avoid: Vec<String> = Vec::new();
+            for sibling in inner.store.children_of(parent_id).unwrap_or_default() {
+                if sibling.id == task.id {
+                    continue;
+                }
+                let active_run = inner
+                    .store
+                    .runs_for_task(&sibling.id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .rev()
+                    .find(|run| matches!(run.status.as_str(), "preparing" | "running" | "verifying"));
+                if let Some(run) = active_run {
+                    if let Ok(Some(entry)) = inner.store.latest_provider_entry_for_run(&run.id) {
+                        if !avoid.contains(&entry) {
+                            avoid.push(entry);
+                        }
+                    }
+                }
+            }
+            constraints.avoid_entries = avoid;
+        }
+    }
     constraints
 }
 
@@ -1939,6 +2192,18 @@ fn tool_definitions(registry: &tools::registry::ToolRegistry) -> Vec<ToolDefinit
             }),
         });
     }
+    // Child tools are kernel-mediated: definitions are
+    // offered even if a custom registry factory omitted the
+    // tool objects; dispatch routes them to the callback.
+    for tool in tools::builtin::child_tools() {
+        if !defs.iter().any(|d| d.name == tool.name()) {
+            defs.push(ToolDefinition {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                parameters: tool.schema(),
+            });
+        }
+    }
     defs.sort_by(|a, b| a.name.cmp(&b.name));
     defs
 }
@@ -1978,7 +2243,11 @@ async fn run_agent_loop(
     if let Err(error) = validate_task_config(&ctx.task) {
         return finish_attention_ctx(ctx, "corrupt_task_config", &error).await;
     }
-    let budget = budget_for(&ctx.task);
+    // Effective cap refreshes as allocations move (§8.1):
+    // spawning carves out, topup/release grows back. Assigned
+    // at the top of every model iteration before any read.
+    #[allow(unused_assignments)]
+    let mut budget = effective_budget(&ctx.inner, &ctx.task, &ctx.usage);
     let verification_specs: Vec<VerificationSpec> =
         parse_verification_json(&ctx.task.verification_json).unwrap_or_default();
     let mut repair_loops_used = 0usize;
@@ -1994,6 +2263,7 @@ async fn run_agent_loop(
                 return finish_attention_ctx(ctx, "checkpoint_failed", &error).await;
             }
             drain_queued_messages(ctx);
+            budget = effective_budget(&ctx.inner, &ctx.task, &ctx.usage);
             if let Some(reason) = budget_exhausted(ctx, &budget) {
                 return finish_attention_ctx(ctx, "budget_exhausted", &reason).await;
             }
@@ -2011,7 +2281,7 @@ async fn run_agent_loop(
             inference.run_id = Some(ctx.run.id.clone());
             inference.tools = tool_definitions(registry);
             inference.cancel = ctx.cancel.clone();
-            inference.constraints = routing_constraints(&ctx.task, &budget, &ctx.usage);
+            inference.constraints = routing_constraints(&ctx.inner, &ctx.task, &budget, &ctx.usage);
             // H14: inference deadline from remaining wall budget.
             inference.deadline = Some(Instant::now() + ctx.wall.remaining(&budget));
             let request_id = inference.request_id.clone();
@@ -2151,6 +2421,7 @@ async fn run_agent_loop(
                 if ctx.cancel.is_cancelled() || cancel_requested(ctx) {
                     return finish_cancelled_ctx(ctx).await;
                 }
+                budget = effective_budget(&ctx.inner, &ctx.task, &ctx.usage);
                 if ctx.usage.tool_calls >= budget.max_tool_calls {
                     return finish_attention_ctx(
                         ctx,
@@ -2164,7 +2435,32 @@ async fn run_agent_loop(
                 match handle_tool_call(ctx, registry, tc).await? {
                     LoopOutcome::Continue => {}
                     LoopOutcome::Cancelled => return finish_cancelled_ctx(ctx).await,
+                    LoopOutcome::Parked => return Ok(()),
                 }
+            }
+            // Batch end: a wait_children park lands now, after
+            // every sibling call in the batch has its result.
+            if ctx
+                .pending_wait
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+            {
+                if ctx.cancel.is_cancelled() || cancel_requested(ctx) {
+                    return finish_cancelled_ctx(ctx).await;
+                }
+                return park_waiting_children(ctx).await;
+            }
+            // `finish` tool: agent-declared completion with
+            // summary (§12.1). Same gates as a final message.
+            let finish = ctx
+                .finish_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(finish) = finish {
+                final_summary = finish.summary.clone();
+                break;
             }
         }
 
@@ -2179,6 +2475,23 @@ async fn run_agent_loop(
                 "\n\n(note: queued human messages arrived during the final step but the budget is exhausted; they remain in the event log)",
             );
         }
+
+        // Parent completion gate (§10.2): no succeeded_* with
+        // live descendants; abandon is explicit and recorded,
+        // otherwise loop back with the live list.
+        match parent_completion_gate(ctx).await {
+            GateOutcome::Proceed => {}
+            GateOutcome::LoopBack => {
+                *ctx.finish_state.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                checkpoint_ctx(ctx)?;
+                continue 'outer;
+            }
+            GateOutcome::Attention(kind, detail) => {
+                return finish_attention_ctx(ctx, &kind, &detail).await;
+            }
+            GateOutcome::Cancelled => return finish_cancelled_ctx(ctx).await,
+        }
+        budget = effective_budget(&ctx.inner, &ctx.task, &ctx.usage);
 
         // H7: required background processes gate completion.
         match settle_required_processes(ctx, &budget).await {
@@ -2306,10 +2619,14 @@ async fn run_agent_loop(
                 .await;
             }
             status => {
+                // Integrated-verified gate (§11.2): verified
+                // requires every integrated child verified or
+                // explicitly accepted-unverified at mark time.
+                let (status, gate_suffix) = integrated_verified_gate(ctx, status);
                 return finish_terminal(
                     ctx,
                     status,
-                    &format!("{}{}", final_summary, optional_suffix),
+                    &format!("{}{}{}", final_summary, optional_suffix, gate_suffix),
                 )
                 .await;
             }
@@ -2709,20 +3026,18 @@ fn classify_tool(
             }
         }
     }
+    let kernel_mediated = matches!(
+        tool_name,
+        "run_process" | "process_control" | "propose_verification"
+    ) || tools::builtin::is_child_tool(tool_name);
     let knowledge = ToolKnowledge {
-        known: registry.has_tool(tool_name)
-            || matches!(
-                tool_name,
-                "run_process" | "process_control" | "propose_verification"
-            ),
+        known: registry.has_tool(tool_name) || kernel_mediated,
         // Declared risk from the tool object, never derived from
         // the name (B2): an MCP tool named like a builtin must
-        // not inherit its trust. Kernel-reserved tools declare
-        // via builtin_risk.
-        declared_risk: if matches!(
-            tool_name,
-            "run_process" | "process_control" | "propose_verification"
-        ) {
+        // not inherit its trust. Kernel-reserved and
+        // kernel-mediated child tools declare via builtin_risk
+        // (external registration of those names is refused).
+        declared_risk: if kernel_mediated {
             policy::builtin_risk(tool_name)
         } else {
             registry.tool_risk_class(tool_name)
@@ -2797,11 +3112,7 @@ async fn handle_tool_call(
             risk_class,
             scope,
         } => {
-            let grants = ctx
-                .inner
-                .store
-                .grants_for(&ctx.task.id, &ctx.run.id)
-                .unwrap_or_default();
+            let grants = effective_grants(&ctx.inner, &ctx.task, &ctx.run.id);
             if grants.iter().any(|g| grant_row_covers(g, &scope))
                 || checkout_authorization_covers(ctx, &scope)
             {
@@ -2869,7 +3180,7 @@ async fn park_and_execute(
             detail,
             &scope,
             &cancel,
-            Some(&mut ctx.wall),
+            Some(&ctx.wall),
             force_fresh || attempt > 0,
         )
         .await?;
@@ -3022,11 +3333,7 @@ async fn execute_tool_call(
                 // itself proves nothing.
                 Authorization::GrantCovered(approved) => {
                     scope_covers(approved, &scope)
-                        && (ctx
-                            .inner
-                            .store
-                            .grants_for(&ctx.task.id, &ctx.run.id)
-                            .unwrap_or_default()
+                        && (effective_grants(&ctx.inner, &ctx.task, &ctx.run.id)
                             .iter()
                             .any(|g| grant_row_covers(g, &scope))
                             || checkout_authorization_covers(ctx, &scope))
@@ -3056,6 +3363,31 @@ async fn execute_tool_call(
     let mut result = dispatch_tool(ctx, registry, row, args, authorization).await;
     result.started_at_ms = started;
     result.finished_at_ms = now_ms();
+    // wait_children park (§9.3): the callback recorded the
+    // pending wait; the tool call stays "waiting" with no
+    // tool message until re-entry delivers the settled
+    // result. The park transition lands at batch end.
+    if ctx
+        .pending_wait
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|wait| wait.tool_call_id == row.id)
+        .unwrap_or(false)
+    {
+        let _ = ctx.inner.store.update_tool_call(
+            &row.id,
+            "waiting",
+            None,
+            None,
+            &ctx.task.id,
+            &ctx.run.id,
+            Some("tool.waiting"),
+            json!({"tool_call_id": row.id, "tool_name": row.tool_name}),
+        );
+        checkpoint_ctx_best_effort(ctx);
+        return Ok(ExecuteOutcome::Done);
+    }
     // Bound model-visible output; full output to artifact.
     let cap = ctx.inner.config.model_output_cap_bytes;
     if result.output.len() > cap {
@@ -3135,11 +3467,7 @@ async fn dispatch_tool(
         "process_control" => process_control_tool(ctx, args).await,
         "propose_verification" => propose_verification_tool(ctx, args),
         _ => {
-            let grants = ctx
-                .inner
-                .store
-                .grants_for(&ctx.task.id, &ctx.run.id)
-                .unwrap_or_default()
+            let grants = effective_grants(&ctx.inner, &ctx.task, &ctx.run.id)
                 .into_iter()
                 .filter(|g| g.is_enforceable(now_ms()))
                 .map(|g| g.scope)
@@ -3161,6 +3489,32 @@ async fn dispatch_tool(
                         .map(|a| a.id)
                         .map_err(|e| e.to_string())
                 });
+            // Kernel-mediated child tools (§6): the callback
+            // carries kernel state (store/scheduler/approvals)
+            // so the tools crate never holds a store handle.
+            let env = ChildToolEnv {
+                inner: ctx.inner.clone(),
+                task: ctx.task.clone(),
+                run: ctx.run.clone(),
+                workspace: ctx.workspace.clone(),
+                mode: ctx.mode,
+                cancel: ctx.cancel.clone(),
+                wall: ctx.wall.clone(),
+                finish_state: ctx.finish_state.clone(),
+                pending_wait: ctx.pending_wait.clone(),
+                tool_call_id: row.id.clone(),
+                provider_tool_call_id: row.provider_tool_call_id.clone(),
+            };
+            let child_callback: tools::definition::ChildToolCallback =
+                Arc::new(move |name: String, args: Value| {
+                    let env = env.clone();
+                    Box::pin(async move { child_tool_dispatch(env, name, args).await })
+                });
+            if tools::builtin::is_child_tool(&row.tool_name)
+                && !registry.has_tool(&row.tool_name)
+            {
+                return child_callback(row.tool_name.clone(), args.clone()).await;
+            }
             let tool_ctx = ToolContext {
                 task_id: ctx.task.id.clone(),
                 run_id: ctx.run.id.clone(),
@@ -3170,6 +3524,7 @@ async fn dispatch_tool(
                 cancel: ctx.cancel.clone(),
                 artifact_sink: Some(artifact_sink),
                 event_sink: None,
+                child_callback: Some(child_callback),
             };
             registry
                 .execute_ctx(&row.tool_name, args.clone(), &tool_ctx)
@@ -3230,7 +3585,7 @@ fn propose_verification_tool(ctx: &RunContext, args: &Value) -> ToolExecutionRes
 /// Model timeout clamped to a sane range and capped at
 /// remaining wall (H14 + review low).
 fn clamped_timeout(ctx: &RunContext, requested_secs: u64, default_secs: u64) -> Duration {
-    let budget = budget_for(&ctx.task);
+    let budget = effective_budget(&ctx.inner, &ctx.task, &ctx.usage);
     let requested = if requested_secs == 0 {
         default_secs
     } else {
@@ -3298,10 +3653,7 @@ fn process_spec_from_args(
         .map(|scope| scope.capability.as_deref() == Some("keep_alive_after_run"))
         .unwrap_or(false)
         || has_capability_at(
-            &ctx.inner
-                .store
-                .grants_for(&ctx.task.id, &ctx.run.id)
-                .unwrap_or_default(),
+            &effective_grants(&ctx.inner, &ctx.task, &ctx.run.id),
             "keep_alive_after_run",
             &ctx.workspace,
         );
@@ -3550,11 +3902,7 @@ async fn authorize_verification(
     tool_name: &str,
     args: &Value,
 ) -> std::result::Result<Authorization, String> {
-    let grants = ctx
-        .inner
-        .store
-        .grants_for(&ctx.task.id, &ctx.run.id)
-        .unwrap_or_default();
+    let grants = effective_grants(&ctx.inner, &ctx.task, &ctx.run.id);
     let verification_grant = has_capability_at(&grants, "verification_execute", &ctx.workspace)
         || grants.iter().any(|g| {
             g.is_enforceable(now_ms())
@@ -3615,7 +3963,7 @@ async fn authorize_verification(
         verification_approval_detail(spec, ctx.mode, &ctx.workspace, &command_text),
         &scope,
         &cancel,
-        Some(&mut ctx.wall),
+        Some(&ctx.wall),
         false,
     )
     .await
@@ -3893,6 +4241,37 @@ async fn finish_terminal(ctx: &mut RunContext, status: &str, summary: &str) -> R
     if status.starts_with("succeeded") && (ctx.cancel.is_cancelled() || cancel_requested(ctx)) {
         return finish_cancelled_ctx(ctx).await;
     }
+    // Parent completion gate backstop (§10.2): a descendant
+    // spawned during verification/finish must not be orphaned
+    // by a succeeded_* transition. The loop gate handles the
+    // normal path; this catches the race.
+    if status.starts_with("succeeded") {
+        let live = live_descendants(&ctx.inner, &ctx.task.id);
+        if !live.is_empty() {
+            return finish_attention_ctx(
+                ctx,
+                "parent_completion_gate",
+                &format!(
+                    "cannot finish {status} with live descendants: {}",
+                    live.iter()
+                        .map(|t| format!("{} ({})", t.id, t.status))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )
+            .await;
+        }
+    }
+    // Integrated-verified gate backstop (§11.2).
+    let (status_owned, gate_suffix) = integrated_verified_gate(ctx, status);
+    let status = status_owned;
+    let summary_owned;
+    let summary = if gate_suffix.is_empty() {
+        summary
+    } else {
+        summary_owned = format!("{summary}{gate_suffix}");
+        &summary_owned
+    };
     // Final task-wide required-process gate (verdict 4): a
     // succeeded_* transition must never land while any run of
     // the task has a required process that is not exited 0 —
@@ -3940,6 +4319,7 @@ async fn finish_terminal(ctx: &mut RunContext, status: &str, summary: &str) -> R
             "cancelled",
             json!({}),
         );
+        write_child_handoff(&ctx.inner, &ctx.task, &ctx.run, None, None);
         ctx.inner.notify.notify_waiters();
         return Ok(());
     }
@@ -3962,8 +4342,33 @@ async fn finish_terminal(ctx: &mut RunContext, status: &str, summary: &str) -> R
         "run finished",
         json!({"usage": ctx.usage.to_json()}),
     );
+    // Handoff summary is the agent's finish summary verbatim,
+    // not the kernel-augmented result summary.
+    let handoff_summary = ctx
+        .finish_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|finish| finish.summary.clone())
+        .unwrap_or_else(|| summary.to_string());
+    write_child_handoff(
+        &ctx.inner,
+        &ctx.task,
+        &ctx.run,
+        Some(&handoff_summary),
+        finish_next(ctx),
+    );
     ctx.inner.notify.notify_waiters();
     Ok(())
+}
+
+/// next_suggested from the finish tool, if declared.
+fn finish_next(ctx: &RunContext) -> Option<String> {
+    ctx.finish_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|finish| finish.next_suggested.clone())
 }
 
 async fn finish_failed_ctx(ctx: &mut RunContext, kind: &str, detail: &str) -> Result<()> {
@@ -3989,6 +4394,7 @@ async fn finish_failed_ctx(ctx: &mut RunContext, kind: &str, detail: &str) -> Re
         detail,
         json!({"failure_kind": kind}),
     );
+    write_child_handoff(&ctx.inner, &ctx.task, &ctx.run, Some(detail), None);
     ctx.inner.notify.notify_waiters();
     Ok(())
 }
@@ -4080,6 +4486,7 @@ async fn finish_cancelled_ctx(ctx: &mut RunContext) -> Result<()> {
         ctx.inner
             .store
             .transition_run(&ctx.run.id, "cancelled", "kernel", "cancelled", json!({}));
+    write_child_handoff(&ctx.inner, &ctx.task, &ctx.run, None, None);
     ctx.inner.notify.notify_waiters();
     Ok(())
 }
@@ -4097,9 +4504,1911 @@ async fn finish_cancelled(
     let _ = inner
         .store
         .transition_run(&run.id, "cancelled", "kernel", "cancelled", json!({}));
+    write_child_handoff(inner, task, run, None, None);
     inner.notify.notify_waiters();
-    let _ = task;
     Ok(())
+}
+
+// =====================================================================
+// Slice 2 lane B: child-agent tools, wait park, handoff, gates.
+//
+// Child tools are kernel-mediated: definitions live in the tools
+// crate, execution lands here through the ToolContext callback,
+// so the tools crate never holds a store handle. Every state
+// change goes through the lane A store transactions (spawn,
+// budget, cancel cascade, integration); this layer adds arg
+// parsing, approval cards, brief composition, the
+// waiting_children park, and executor/process cleanup.
+// =====================================================================
+
+/// Kernel state captured per tool call for the child callback.
+#[derive(Clone)]
+struct ChildToolEnv {
+    inner: Arc<KernelInner>,
+    task: TaskRow,
+    run: RunRow,
+    workspace: PathBuf,
+    mode: WorkspaceMode,
+    cancel: CancelToken,
+    wall: WallClock,
+    finish_state: Arc<Mutex<Option<FinishState>>>,
+    pending_wait: Arc<Mutex<Option<PendingWait>>>,
+    tool_call_id: String,
+    provider_tool_call_id: Option<String>,
+}
+
+impl ChildToolEnv {
+    /// Idempotency key per provider tool call: a crash/retry of
+    /// the same call replays the store command instead of
+    /// twinning a child/message/topup.
+    fn idempotency_key(&self, tool: &str) -> String {
+        format!(
+            "{tool}:{}:{}",
+            self.run.id,
+            self.provider_tool_call_id
+                .as_deref()
+                .unwrap_or(&self.tool_call_id)
+        )
+    }
+}
+
+fn tool_ok(value: Value) -> ToolExecutionResult {
+    let output = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
+    ToolExecutionResult {
+        success: true,
+        summary: truncate(&output, 500),
+        output,
+        error: None,
+        error_kind: None,
+        exit_code: Some(0),
+        changed_files: Vec::new(),
+        artifacts: Vec::new(),
+        truncated: false,
+        started_at_ms: 0,
+        finished_at_ms: 0,
+    }
+}
+
+fn tool_err(kind: &str, message: impl Into<String>) -> ToolExecutionResult {
+    let message = message.into();
+    ToolExecutionResult {
+        success: false,
+        summary: truncate(&message, 500),
+        output: format!("error[{kind}]: {message}"),
+        error: Some(message),
+        error_kind: Some(kind.to_string()),
+        exit_code: Some(1),
+        changed_files: Vec::new(),
+        artifacts: Vec::new(),
+        truncated: false,
+        started_at_ms: 0,
+        finished_at_ms: 0,
+    }
+}
+
+fn parse_tool_args<T: serde::de::DeserializeOwned>(
+    tool: &str,
+    args: Value,
+) -> std::result::Result<T, ToolExecutionResult> {
+    serde_json::from_value(args)
+        .map_err(|e| tool_err("invalid_args", format!("{tool} arguments invalid: {e}")))
+}
+
+/// Overlay provided budget fields onto a base budget. Explicit
+/// null cost/token dimensions stay uncapped (the store rejects
+/// them under a capped parent by name).
+fn budget_overlay(value: &Value, base: &Budget) -> std::result::Result<Budget, String> {
+    let provided = value
+        .as_object()
+        .ok_or_else(|| "budget must be an object".to_string())?;
+    let mut merged = serde_json::to_value(base).unwrap_or_else(|_| json!({}));
+    for (key, field) in provided {
+        merged[key] = field.clone();
+    }
+    serde_json::from_value(merged).map_err(|e| format!("budget invalid: {e}"))
+}
+
+fn latest_run(inner: &KernelInner, task_id: &str) -> Option<RunRow> {
+    inner
+        .store
+        .runs_for_task(task_id)
+        .unwrap_or_default()
+        .into_iter()
+        .last()
+}
+
+/// Wait-settled (§10.3 as implemented): terminal, or parked in
+/// needs_attention/interrupted where only the parent (topup /
+/// resume / cancel) or operator can move it. Waiting only for
+/// terminal would deadlock a budget-exhausted child against
+/// its waiting parent.
+fn task_settled(status: &str) -> bool {
+    run_is_terminal(status) || matches!(status, "needs_attention" | "interrupted")
+}
+
+fn live_descendants(inner: &KernelInner, task_id: &str) -> Vec<TaskRow> {
+    // tree_tasks resolves any node to its root and returns the
+    // whole tree; descendants are the strict subset below
+    // task_id (ancestors/siblings never gate a child's finish).
+    inner
+        .store
+        .tree_tasks(task_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|task| {
+            task.id != task_id
+                && !run_is_terminal(&task.status)
+                && inner
+                    .store
+                    .is_descendant(task_id, &task.id)
+                    .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Executor/process cleanup for a cancel cascade: cancel the
+/// in-memory tokens and kill managed processes for every run
+/// the store flagged. Active executors also observe the flag
+/// and finish cancelled themselves (diff + handoff); this
+/// covers runs whose executor is parked or already gone.
+pub(crate) async fn cancel_cleanup(inner: &Arc<KernelInner>, run_ids: &[String]) {
+    for run_id in run_ids {
+        if let Some(token) = inner
+            .cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(run_id)
+        {
+            token.cancel();
+        }
+    }
+    for run_id in run_ids {
+        inner.processes.kill_run_processes(run_id).await;
+    }
+    inner.notify.notify_waiters();
+}
+
+async fn child_tool_dispatch(
+    env: ChildToolEnv,
+    name: String,
+    args: Value,
+) -> ToolExecutionResult {
+    match name.as_str() {
+        "spawn_child" => spawn_child_tool(&env, args).await,
+        "wait_children" => wait_children_tool(&env, args),
+        "message_child" => message_child_tool(&env, args),
+        "cancel_child" => cancel_child_tool(&env, args).await,
+        "list_children" => list_children_tool(&env, args),
+        "topup_child" => topup_child_tool(&env, args),
+        "mark_integrated" => mark_integrated_tool(&env, args),
+        "resume_child" => resume_child_tool(&env, args),
+        "finish" => finish_tool(&env, args),
+        other => tool_err(
+            "unknown_child_tool",
+            format!("{other} is not a kernel-mediated child tool"),
+        ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpawnRoutingArgs {
+    #[serde(default)]
+    minimum_tier: Option<String>,
+    #[serde(default)]
+    allowed_entries: Vec<String>,
+    #[serde(default)]
+    denied_entries: Vec<String>,
+    #[serde(default)]
+    requires_vision: bool,
+    #[serde(default)]
+    minimum_context_tokens: Option<u64>,
+    #[serde(default)]
+    max_attempts: Option<u64>,
+    #[serde(default)]
+    requested_model: Option<String>,
+    #[serde(default)]
+    prefer_distinct_entry: bool,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SpawnContextArgs {
+    #[serde(default)]
+    artifact_ids: Vec<String>,
+    #[serde(default)]
+    file_paths: Vec<String>,
+    #[serde(default)]
+    parent_summary: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpawnArgs {
+    brief: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    workspace_mode: Option<String>,
+    #[serde(default)]
+    base_ref: Option<String>,
+    #[serde(default)]
+    budget: Option<Value>,
+    #[serde(default)]
+    use_reserve: bool,
+    #[serde(default)]
+    routing: Option<SpawnRoutingArgs>,
+    #[serde(default)]
+    allow_lower_tier: bool,
+    #[serde(default)]
+    verification: Vec<VerificationSpec>,
+    #[serde(default)]
+    context: Option<SpawnContextArgs>,
+    #[serde(default)]
+    grants: Vec<InheritedGrantRequest>,
+    #[serde(default)]
+    child_policy: Option<String>,
+    #[serde(default)]
+    priority: Option<i64>,
+    #[serde(default)]
+    allow_recursive_brief: bool,
+}
+
+/// Total context-attachment cap at spawn (§7.2).
+const CONTEXT_ATTACHMENT_CAP_BYTES: usize = 256 * 1024;
+
+async fn spawn_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResult {
+    let args_hash = policy::args_hash(&args);
+    let parsed: SpawnArgs = match parse_tool_args("spawn_child", args) {
+        Ok(parsed) => parsed,
+        Err(e) => return e,
+    };
+    let mode = match parsed.workspace_mode.as_deref() {
+        None | Some("worktree") => WorkspaceMode::Worktree,
+        Some("read_only" | "read_only_shared") => WorkspaceMode::ReadOnlyShared,
+        Some("existing" | "existing_checkout") => WorkspaceMode::ExistingCheckout,
+        Some(other) => {
+            return tool_err(
+                "invalid_args",
+                format!(
+                    "workspace_mode '{other}' is not one of worktree|read_only|existing"
+                ),
+            )
+        }
+    };
+    let child_policy = match parsed.child_policy.as_deref() {
+        None => None,
+        Some(text) => match ChildPolicy::parse(text) {
+            Some(policy) => Some(policy),
+            None => {
+                return tool_err(
+                    "invalid_args",
+                    format!("child_policy '{text}' is not allow|approve_each|deny"),
+                )
+            }
+        },
+    };
+    let store = &env.inner.store;
+    // Fresh parent row: policy/depth may have moved since the
+    // run started.
+    let parent = store
+        .get_task(&env.task.id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| env.task.clone());
+    let repo_path = parent
+        .repo_path
+        .clone()
+        .unwrap_or_else(|| env.workspace.display().to_string());
+    // Resolve base before the store transaction (§7.3).
+    let base_commit = match &parsed.base_ref {
+        Some(base_ref) => {
+            match worktree::resolve_base_commit(Path::new(&repo_path), Some(base_ref)) {
+                Ok(commit) => Some(commit),
+                Err(e) => {
+                    return tool_err(
+                        "base_ref_unresolvable",
+                        format!("base_ref '{base_ref}' does not resolve in {repo_path}: {e:#}"),
+                    )
+                }
+            }
+        }
+        None => parent.base_commit.clone(),
+    };
+    // Budget: omitted dimensions take the default-share values;
+    // omitted budget entirely lets the store compute the share.
+    let budget = match &parsed.budget {
+        Some(value) => {
+            let base = store
+                .parent_remainder(&parent.id)
+                .ok()
+                .flatten()
+                .map(|remainder| remainder.share(1, 4))
+                .unwrap_or_default();
+            match budget_overlay(value, &base) {
+                Ok(budget) => Some(budget),
+                Err(e) => return tool_err("invalid_args", e),
+            }
+        }
+        None => None,
+    };
+    let context = parsed.context.unwrap_or_default();
+    // Context attachments (§7.2): validate + cap before any
+    // card; snapshot files only after secret approval.
+    let mut attachment_bytes = context
+        .parent_summary
+        .as_deref()
+        .map(|s| s.len())
+        .unwrap_or(0);
+    let mut context_artifact_ids: Vec<String> = Vec::new();
+    for artifact_id in &context.artifact_ids {
+        match store.get_artifact(artifact_id) {
+            Ok(Some(artifact)) => {
+                attachment_bytes = attachment_bytes.saturating_add(artifact.byte_len.max(0) as usize);
+                context_artifact_ids.push(artifact_id.clone());
+            }
+            _ => {
+                return tool_err(
+                    "context_artifact_not_found",
+                    format!("context artifact {artifact_id} does not exist"),
+                )
+            }
+        }
+    }
+    struct PendingFile {
+        raw: String,
+        resolved: PathBuf,
+        secret_like: bool,
+    }
+    let mut pending_files: Vec<PendingFile> = Vec::new();
+    for raw in &context.file_paths {
+        let resolved = policy::resolve_tool_path(&env.workspace, raw);
+        if !policy::path_inside(&env.workspace, &resolved) {
+            return tool_err(
+                "context_path_outside_workspace",
+                format!("context file {raw} resolves outside the parent workspace"),
+            );
+        }
+        let secret_like = crate::redact::is_secret_like_path(raw)
+            || crate::redact::is_secret_like_path(&resolved.to_string_lossy())
+            || policy::resolved_path_is_secret_like(&env.workspace, raw, &resolved)
+            || policy::is_hardlink_to_secret(&env.workspace, &resolved);
+        match std::fs::metadata(&resolved) {
+            Ok(meta) if meta.is_file() => {
+                attachment_bytes = attachment_bytes.saturating_add(meta.len() as usize);
+            }
+            _ => {
+                return tool_err(
+                    "context_file_not_found",
+                    format!("context file {raw} is not a readable file in the workspace"),
+                )
+            }
+        }
+        pending_files.push(PendingFile {
+            raw: raw.clone(),
+            resolved,
+            secret_like,
+        });
+    }
+    if attachment_bytes > CONTEXT_ATTACHMENT_CAP_BYTES {
+        return tool_err(
+            "context_too_large",
+            format!(
+                "context attachments total {attachment_bytes} bytes, over the {CONTEXT_ATTACHMENT_CAP_BYTES} byte cap"
+            ),
+        );
+    }
+    // Secret-like context files card before any content is read
+    // (§7.2). One card per file; approval is exact-path.
+    for file in &pending_files {
+        if !file.secret_like {
+            continue;
+        }
+        let scope = GrantScope {
+            tool_name: Some("spawn_child".into()),
+            risk_class: Some("secret_read".into()),
+            path: Some(file.resolved.display().to_string()),
+            capability: Some("secret_read".into()),
+            command_hash: Some(args_hash.clone()),
+            ..Default::default()
+        };
+        let outcome = request_approval_and_park(
+            &env.inner,
+            &parent,
+            &env.run,
+            None,
+            "context_attachment",
+            &format!(
+                "attach secret-like file {} as child context",
+                file.raw
+            ),
+            json!({
+                "path": file.resolved.display().to_string(),
+                "raw_path": file.raw,
+                "args_hash": args_hash,
+                "child_title": parsed.title,
+                "child_role": parsed.role,
+            }),
+            &scope,
+            &env.cancel,
+            Some(&env.wall),
+            false,
+        )
+        .await;
+        match outcome {
+            Ok(ApprovalOutcome::Approved { scope: decided, .. })
+                if scope_covers(&decided, &scope) => {}
+            Ok(ApprovalOutcome::Approved { .. }) => {
+                return tool_err(
+                    "approval_scope_too_narrow",
+                    format!(
+                        "approved scope does not cover attaching secret-like file {}",
+                        file.raw
+                    ),
+                )
+            }
+            Ok(ApprovalOutcome::Denied(reason)) => {
+                return tool_err("approval_denied", reason)
+            }
+            Ok(ApprovalOutcome::Cancelled) => {
+                return tool_err("cancelled", "spawn cancelled during approval")
+            }
+            Err(e) => return tool_err("approval_failed", format!("{e:#}")),
+        }
+    }
+    // approve_each (§6.4): every spawn cards, never
+    // grant-covered, even if a prior decision minted a grant.
+    let mut spawn_approved = false;
+    if parent.child_policy_enum() == ChildPolicy::ApproveEach {
+        let brief_hash = crate::sha256::sha256_hex(parsed.brief.as_bytes());
+        let scope = GrantScope {
+            tool_name: Some("spawn_child".into()),
+            risk_class: Some("spawn".into()),
+            path: Some(env.workspace.display().to_string()),
+            capability: Some("spawn_child".into()),
+            command_hash: Some(args_hash.clone()),
+            ..Default::default()
+        };
+        let outcome = request_approval_and_park(
+            &env.inner,
+            &parent,
+            &env.run,
+            None,
+            "spawn_child",
+            &format!(
+                "spawn child '{}' (role {}, mode {})",
+                parsed.title.as_deref().unwrap_or("(untitled)"),
+                parsed.role.as_deref().unwrap_or("-"),
+                mode.as_str()
+            ),
+            json!({
+                "title": parsed.title,
+                "role": parsed.role,
+                "workspace_mode": mode.as_str(),
+                "budget": budget,
+                "brief_sha256": brief_hash,
+                "brief_preview": truncate(&parsed.brief, 1000),
+                "args_hash": args_hash,
+            }),
+            &scope,
+            &env.cancel,
+            Some(&env.wall),
+            false,
+        )
+        .await;
+        match outcome {
+            Ok(ApprovalOutcome::Approved { scope: decided, .. })
+                if scope_covers(&decided, &scope) =>
+            {
+                spawn_approved = true;
+            }
+            Ok(ApprovalOutcome::Approved { .. }) => {
+                return tool_err(
+                    "approval_scope_too_narrow",
+                    "approved scope does not cover this spawn",
+                )
+            }
+            Ok(ApprovalOutcome::Denied(reason)) => {
+                return tool_err("approval_denied", reason)
+            }
+            Ok(ApprovalOutcome::Cancelled) => {
+                return tool_err("cancelled", "spawn cancelled during approval")
+            }
+            Err(e) => return tool_err("approval_failed", format!("{e:#}")),
+        }
+    }
+    // Existing-mode child (§7.3): authorized without a card
+    // only by a covering checkout grant the parent itself holds
+    // (parent existing) or an inherited checkout grant recorded
+    // at spawn; otherwise the shared-write card decides.
+    let mut workspace_approved = false;
+    if mode == WorkspaceMode::ExistingCheckout {
+        let inherited_checkout = parsed
+            .grants
+            .iter()
+            .any(|grant| grant.scope.is_checkout_scope());
+        let parent_grant_covers = env.mode == WorkspaceMode::ExistingCheckout
+            && effective_grants(&env.inner, &parent, &env.run.id)
+                .iter()
+                .any(|grant| {
+                    grant.scope.is_checkout_scope()
+                        && grant
+                            .scope
+                            .path
+                            .as_deref()
+                            .map(|bound| {
+                                let bound = Path::new(bound);
+                                let repo = Path::new(&repo_path);
+                                repo == bound || repo.starts_with(bound)
+                            })
+                            .unwrap_or(false)
+                });
+        if !inherited_checkout && !parent_grant_covers {
+            let scope = GrantScope {
+                tool_name: Some("spawn_child".into()),
+                risk_class: Some("spawn".into()),
+                path: Some(repo_path.clone()),
+                capability: Some("existing_checkout_write".into()),
+                command_hash: Some(args_hash.clone()),
+                ..Default::default()
+            };
+            let outcome = request_approval_and_park(
+                &env.inner,
+                &parent,
+                &env.run,
+                None,
+                "existing_workspace",
+                &format!(
+                    "spawn existing-checkout child '{}' writing directly in {} (serialized with other writers)",
+                    parsed.title.as_deref().unwrap_or("(untitled)"),
+                    repo_path
+                ),
+                json!({
+                    "checkout_path": repo_path,
+                    "title": parsed.title,
+                    "role": parsed.role,
+                    "serialization": "at most one active existing writer per checkout, parent included",
+                    "args_hash": args_hash,
+                }),
+                &scope,
+                &env.cancel,
+                Some(&env.wall),
+                false,
+            )
+            .await;
+            match outcome {
+                Ok(ApprovalOutcome::Approved { scope: decided, .. })
+                    if scope_covers(&decided, &scope) =>
+                {
+                    workspace_approved = true;
+                }
+                Ok(ApprovalOutcome::Approved { .. }) => {
+                    return tool_err(
+                        "approval_scope_too_narrow",
+                        "approved scope does not cover the existing-checkout child",
+                    )
+                }
+                Ok(ApprovalOutcome::Denied(reason)) => {
+                    return tool_err("approval_denied", reason)
+                }
+                Ok(ApprovalOutcome::Cancelled) => {
+                    return tool_err("cancelled", "spawn cancelled during approval")
+                }
+                Err(e) => return tool_err("approval_failed", format!("{e:#}")),
+            }
+        }
+    }
+    // Snapshot context files as artifacts (content-addressed,
+    // redacted by the store) so the child brief is durable and
+    // the attachment is recorded, not a live file read.
+    for file in &pending_files {
+        let bytes = match std::fs::read(&file.resolved) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return tool_err(
+                    "context_file_unreadable",
+                    format!("context file {} could not be read: {e}", file.raw),
+                )
+            }
+        };
+        if bytes.len() > CONTEXT_ATTACHMENT_CAP_BYTES {
+            return tool_err(
+                "context_too_large",
+                format!("context file {} grew past the attachment cap", file.raw),
+            );
+        }
+        match store.create_artifact(
+            Some(&parent.id),
+            Some(&env.run.id),
+            "context_attachment",
+            "text/plain",
+            &bytes,
+            Some(&format!("context attachment {}", file.raw)),
+            json!({
+                "path": file.resolved.display().to_string(),
+                "raw_path": file.raw,
+                "secret_like": file.secret_like,
+                "sha256": crate::sha256::sha256_hex(&bytes),
+            }),
+        ) {
+            Ok(artifact) => context_artifact_ids.push(artifact.id),
+            Err(e) => return tool_err("context_snapshot_failed", format!("{e}")),
+        }
+    }
+    let routing = parsed.routing;
+    let request = SpawnChildRequest {
+        title: parsed.title.clone(),
+        brief: parsed.brief.clone(),
+        role: parsed.role.clone(),
+        workspace_mode: mode,
+        repo_path: Some(repo_path.clone()),
+        repo_key: parent.repo_key.clone(),
+        base_ref: parsed.base_ref.clone(),
+        base_commit: base_commit.clone(),
+        budget,
+        use_reserve: parsed.use_reserve,
+        routing: json!({}),
+        minimum_tier: routing.as_ref().and_then(|r| r.minimum_tier.clone()),
+        allowed_entries: routing
+            .as_ref()
+            .map(|r| r.allowed_entries.clone())
+            .unwrap_or_default(),
+        denied_entries: routing
+            .as_ref()
+            .map(|r| r.denied_entries.clone())
+            .unwrap_or_default(),
+        requires_vision: routing.as_ref().map(|r| r.requires_vision).unwrap_or(false),
+        minimum_context_tokens: routing
+            .as_ref()
+            .and_then(|r| r.minimum_context_tokens),
+        max_attempts: routing.as_ref().and_then(|r| r.max_attempts),
+        requested_model: routing.as_ref().and_then(|r| r.requested_model.clone()),
+        allow_lower_tier: parsed.allow_lower_tier,
+        prefer_distinct_entry: routing
+            .as_ref()
+            .map(|r| r.prefer_distinct_entry)
+            .unwrap_or(false),
+        verification: parsed.verification.clone(),
+        child_policy,
+        grants: parsed.grants.clone(),
+        context_artifact_ids: context_artifact_ids.clone(),
+        parent_summary: context.parent_summary.clone(),
+        allow_recursive_brief: parsed.allow_recursive_brief,
+        spawn_approved,
+        workspace_approved,
+        priority: parsed.priority,
+    };
+    let spawned = match store.spawn_child(
+        &env.run.id,
+        &request,
+        &env.idempotency_key("spawn_child"),
+    ) {
+        Ok(spawned) => spawned,
+        Err(e) => return tool_err("spawn_rejected", format!("{e}")),
+    };
+    env.inner.notify.notify_waiters();
+    let (workspace_path, branch) = match mode {
+        WorkspaceMode::Worktree => {
+            match worktree::intended_worktree(
+                store.home(),
+                Path::new(&repo_path),
+                &spawned.task.id,
+                &spawned.run.id,
+            ) {
+                Ok((path, branch)) => (path.display().to_string(), Some(branch)),
+                Err(_) => (repo_path.clone(), None),
+            }
+        }
+        _ => (repo_path.clone(), None),
+    };
+    tool_ok(json!({
+        "child_task_id": spawned.task.id,
+        "child_run_id": spawned.run.id,
+        "title": spawned.task.title,
+        "role": spawned.task.role,
+        "depth": spawned.depth,
+        "spawn_seq": spawned.spawn_seq,
+        "status": spawned.task.status,
+        "child_policy": spawned.task.child_policy,
+        "allocated_budget": spawned.allocated_budget,
+        "brief_artifact_id": spawned.brief_artifact_id,
+        "context_artifact_ids": context_artifact_ids,
+        "inherited_grant_ids": spawned.inherited_grant_ids,
+        "workspace": {
+            "mode": mode.as_str(),
+            "workspace_path": workspace_path,
+            "branch": branch,
+            "repo_path": repo_path,
+            "base_ref": parsed.base_ref,
+            "base_commit": base_commit,
+        },
+        "replayed": spawned.replayed,
+        "event_seq": spawned.event_seq,
+    }))
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct WaitArgs {
+    #[serde(default)]
+    child_task_ids: Option<Vec<String>>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+/// Resolve a wait set: explicit ids (descendants only) or all
+/// non-terminal direct children of this run.
+fn resolve_wait_set(
+    inner: &KernelInner,
+    parent_task_id: &str,
+    parent_run_id: &str,
+    explicit: Option<Vec<String>>,
+) -> std::result::Result<Vec<String>, ToolExecutionResult> {
+    match explicit {
+        Some(ids) => {
+            for id in &ids {
+                let descendant = inner
+                    .store
+                    .is_descendant(parent_task_id, id)
+                    .unwrap_or(false);
+                if !descendant {
+                    return Err(tool_err(
+                        "not_a_descendant",
+                        format!("{id} is not a descendant of {parent_task_id}; wait_children only waits on own descendants"),
+                    ));
+                }
+            }
+            Ok(ids)
+        }
+        None => Ok(inner
+            .store
+            .children_of_run(parent_run_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|child| !run_is_terminal(&child.status))
+            .map(|child| child.id)
+            .collect()),
+    }
+}
+
+fn wait_all_settled(inner: &KernelInner, child_task_ids: &[String]) -> bool {
+    child_task_ids.iter().all(|id| {
+        inner
+            .store
+            .get_task(id)
+            .ok()
+            .flatten()
+            .map(|task| task_settled(&task.status))
+            .unwrap_or(true)
+    })
+}
+
+/// One child's wait/list summary: kernel fields + handoff
+/// summary inline when the handoff artifact exists.
+fn child_summary_json(inner: &KernelInner, child: &TaskRow) -> Value {
+    let run = latest_run(inner, &child.id);
+    let budget = inner.store.budget_status(&child.id).ok().flatten();
+    let mut handoff_artifact_id: Option<String> = None;
+    let mut handoff_summary: Option<String> = None;
+    let mut diff_artifact_ids: Vec<String> = Vec::new();
+    if let Some(run) = &run {
+        for artifact in inner.store.artifacts_for_run(&run.id).unwrap_or_default() {
+            match artifact.kind.as_str() {
+                "child_handoff" => {
+                    handoff_artifact_id = Some(artifact.id.clone());
+                    if let Ok(Some((_, bytes))) = inner.store.read_artifact_bytes(&artifact.id) {
+                        if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                            handoff_summary = value
+                                .get("summary")
+                                .and_then(|v| v.as_str())
+                                .map(|s| truncate(s, 2000));
+                        }
+                    }
+                }
+                "diff_patch" | "diff_summary" => diff_artifact_ids.push(artifact.id),
+                _ => {}
+            }
+        }
+    }
+    let pending_approvals = run
+        .as_ref()
+        .map(|run| {
+            inner
+                .store
+                .approvals_for_run(&run.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|approval| approval.status == "pending")
+                .count()
+        })
+        .unwrap_or(0);
+    json!({
+        "child_task_id": child.id,
+        "title": child.title,
+        "role": child.role,
+        "depth": child.depth,
+        "spawn_seq": child.spawn_seq,
+        "status": child.status,
+        "terminal": run_is_terminal(&child.status),
+        "settled": task_settled(&child.status),
+        "workspace_mode": child.workspace_mode,
+        "child_policy": child.child_policy,
+        "integration_status": child.integration_status,
+        "parent_run_id": child.parent_run_id,
+        "latest_run_id": run.as_ref().map(|r| r.id.clone()),
+        "latest_run_status": run.as_ref().map(|r| r.status.clone()),
+        "failure_kind": run.as_ref().and_then(|r| r.failure_kind.clone()),
+        "failure_detail": run.as_ref().and_then(|r| r.failure_detail.clone()).map(|d| truncate(&d, 1000)),
+        "result_summary": run.as_ref().and_then(|r| r.result_summary.clone()).map(|s| truncate(&s, 2000)),
+        "workspace_path": run.as_ref().and_then(|r| r.workspace_path.clone()),
+        "worktree_path": run.as_ref().and_then(|r| r.worktree_path.clone()),
+        "branch": run.as_ref().and_then(|r| r.branch_name.clone()),
+        "budget": budget,
+        "handoff_artifact_id": handoff_artifact_id,
+        "handoff_summary": handoff_summary,
+        "diff_artifact_ids": diff_artifact_ids,
+        "pending_approvals": pending_approvals,
+    })
+}
+
+fn wait_result_json(inner: &KernelInner, child_task_ids: &[String], outcome: &str) -> Value {
+    let children: Vec<Value> = child_task_ids
+        .iter()
+        .filter_map(|id| inner.store.get_task(id).ok().flatten())
+        .map(|child| child_summary_json(inner, &child))
+        .collect();
+    json!({
+        "outcome": outcome,
+        "children": children,
+    })
+}
+
+fn wait_children_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResult {
+    let parsed: WaitArgs = match parse_tool_args("wait_children", args) {
+        Ok(parsed) => parsed,
+        Err(e) => return e,
+    };
+    let child_task_ids = match resolve_wait_set(
+        &env.inner,
+        &env.task.id,
+        &env.run.id,
+        parsed.child_task_ids,
+    ) {
+        Ok(ids) => ids,
+        Err(e) => return e,
+    };
+    // Already settled (or empty set / zero timeout): answer
+    // now, no park. Events still record the wait.
+    if child_task_ids.is_empty()
+        || parsed.timeout_secs == Some(0)
+        || wait_all_settled(&env.inner, &child_task_ids)
+    {
+        let _ = env.inner.store.record_child_wait_started(
+            &env.task.id,
+            &env.run.id,
+            &child_task_ids,
+            parsed.timeout_secs,
+        );
+        let outcome = if wait_all_settled(&env.inner, &child_task_ids) {
+            "all_settled"
+        } else {
+            "timeout"
+        };
+        let _ = env.inner.store.record_child_wait_finished(
+            &env.task.id,
+            &env.run.id,
+            &child_task_ids,
+            outcome,
+        );
+        return tool_ok(wait_result_json(&env.inner, &child_task_ids, outcome));
+    }
+    // Park at batch end: record the pending wait; the executor
+    // transitions to waiting_children + checkpoints and exits,
+    // releasing every scheduler slot (§9.3).
+    *env.pending_wait.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingWait {
+        tool_call_id: env.tool_call_id.clone(),
+        child_task_ids: child_task_ids.clone(),
+        timeout_secs: parsed.timeout_secs,
+    });
+    tool_ok(json!({
+        "status": "waiting_children",
+        "child_task_ids": child_task_ids,
+        "timeout_secs": parsed.timeout_secs,
+    }))
+}
+
+/// Land the wait park at batch end: record wait_started,
+/// transition waiting_children, checkpoint, exit. The parent
+/// holds no permit, no writing bucket, no executor task.
+async fn park_waiting_children(ctx: &mut RunContext) -> Result<()> {
+    let pending = ctx
+        .pending_wait
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some(pending) = pending else {
+        return Ok(());
+    };
+    let _ = ctx.inner.store.record_child_wait_started(
+        &ctx.task.id,
+        &ctx.run.id,
+        &pending.child_task_ids,
+        pending.timeout_secs,
+    );
+    ctx.usage.wall_secs = ctx.wall.used().as_secs();
+    persist_usage(ctx);
+    checkpoint_ctx_best_effort(ctx);
+    let _ = ctx.inner.store.transition_run(
+        &ctx.run.id,
+        "waiting_children",
+        "kernel",
+        "waiting on children",
+        json!({
+            "child_task_ids": pending.child_task_ids,
+            "timeout_secs": pending.timeout_secs,
+            "tool_call_id": pending.tool_call_id,
+        }),
+    );
+    ctx.inner.notify.notify_waiters();
+    Ok(())
+}
+
+/// Is a parked waiting_children run ready to re-enter?
+/// Returns the wait outcome when settled or timed out.
+fn wait_readiness(inner: &KernelInner, run: &RunRow) -> Option<&'static str> {
+    if run.cancel_requested {
+        return None;
+    }
+    let waiting_call = inner
+        .store
+        .tool_calls_for_run(&run.id)
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .find(|row| row.tool_name == "wait_children" && row.status == "waiting")?;
+    let args: Value = serde_json::from_str(&waiting_call.arguments_json).unwrap_or(json!({}));
+    let explicit = args
+        .get("child_task_ids")
+        .and_then(|v| v.as_array())
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| id.as_str().map(|s| s.to_string()))
+                .collect::<Vec<String>>()
+        });
+    let child_task_ids =
+        resolve_wait_set(inner, &run.task_id, &run.id, explicit).unwrap_or_default();
+    if wait_all_settled(inner, &child_task_ids) {
+        return Some("all_settled");
+    }
+    if let Some(timeout_secs) = args.get("timeout_secs").and_then(|v| v.as_u64()) {
+        let started = waiting_call
+            .started_at_ms
+            .unwrap_or(waiting_call.created_at_ms);
+        if now_ms() >= started.saturating_add((timeout_secs as i64).saturating_mul(1000)) {
+            return Some("timeout");
+        }
+    }
+    None
+}
+
+/// Re-entry delivery of a settled wait: build the result,
+/// close the waiting tool call, push the tool message, record
+/// wait_finished. Re-parks if a race un-settled the wait
+/// between scheduler admission and executor start.
+async fn handle_waiting_tool_call(ctx: &mut RunContext) -> Result<Option<LoopOutcome>> {
+    let waiting_call = ctx
+        .inner
+        .store
+        .tool_calls_for_run(&ctx.run.id)
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .find(|row| row.tool_name == "wait_children" && row.status == "waiting");
+    let Some(waiting_call) = waiting_call else {
+        return Ok(None);
+    };
+    if ctx.cancel.is_cancelled() || cancel_requested(ctx) {
+        return Ok(Some(LoopOutcome::Cancelled));
+    }
+    let Some(outcome) = wait_readiness(&ctx.inner, &ctx.run) else {
+        // Un-settled race (e.g. operator resumed a child):
+        // park again, releasing the slot just re-acquired.
+        let _ = ctx.inner.store.transition_run(
+            &ctx.run.id,
+            "waiting_children",
+            "kernel",
+            "wait un-settled; re-parked",
+            json!({"tool_call_id": waiting_call.id}),
+        );
+        ctx.inner.notify.notify_waiters();
+        return Ok(Some(LoopOutcome::Parked));
+    };
+    let args: Value =
+        serde_json::from_str(&waiting_call.arguments_json).unwrap_or(json!({}));
+    let explicit = args
+        .get("child_task_ids")
+        .and_then(|v| v.as_array())
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| id.as_str().map(|s| s.to_string()))
+                .collect::<Vec<String>>()
+        });
+    let child_task_ids =
+        resolve_wait_set(&ctx.inner, &ctx.task.id, &ctx.run.id, explicit)
+            .unwrap_or_default();
+    let result = tool_ok(wait_result_json(&ctx.inner, &child_task_ids, outcome));
+    let _ = ctx.inner.store.update_tool_call(
+        &waiting_call.id,
+        "succeeded",
+        None,
+        Some(&serde_json::to_value(&result).unwrap_or(json!({}))),
+        &ctx.task.id,
+        &ctx.run.id,
+        Some("tool.finished"),
+        json!({
+            "tool_call_id": waiting_call.id,
+            "tool_name": "wait_children",
+            "success": true,
+            "outcome": outcome,
+        }),
+    );
+    ctx.session.messages.push(tool_message(
+        waiting_call
+            .provider_tool_call_id
+            .as_deref()
+            .unwrap_or(&waiting_call.id),
+        &result.output,
+    ));
+    let _ = ctx.inner.store.record_child_wait_finished(
+        &ctx.task.id,
+        &ctx.run.id,
+        &child_task_ids,
+        outcome,
+    );
+    checkpoint_ctx_best_effort(ctx);
+    Ok(Some(LoopOutcome::Continue))
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ListArgs {}
+
+fn list_children_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResult {
+    let _: ListArgs = match parse_tool_args("list_children", args) {
+        Ok(parsed) => parsed,
+        Err(e) => return e,
+    };
+    let children = env.inner.store.children_of(&env.task.id).unwrap_or_default();
+    let review_queue: Vec<String> = env
+        .inner
+        .store
+        .review_queue(&env.task.id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|child| child.id)
+        .collect();
+    tool_ok(json!({
+        "parent_task_id": env.task.id,
+        "children": children.iter().map(|child| child_summary_json(&env.inner, child)).collect::<Vec<_>>(),
+        "review_queue": review_queue,
+        "parent_remainder": env.inner.store.parent_remainder(&env.task.id).ok().flatten(),
+        "budget": env.inner.store.budget_status(&env.task.id).ok().flatten(),
+    }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageArgs {
+    child_task_id: String,
+    message: String,
+}
+
+fn message_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResult {
+    let parsed: MessageArgs = match parse_tool_args("message_child", args) {
+        Ok(parsed) => parsed,
+        Err(e) => return e,
+    };
+    match env.inner.store.message_child(
+        &env.task.id,
+        &parsed.child_task_id,
+        &parsed.message,
+        Some(&env.idempotency_key("message_child")),
+    ) {
+        Ok(event_seq) => {
+            env.inner.notify.notify_waiters();
+            tool_ok(json!({
+                "child_task_id": parsed.child_task_id,
+                "event_seq": event_seq,
+                "queued": true,
+            }))
+        }
+        Err(e) => tool_err("message_rejected", format!("{e}")),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelArgs {
+    child_task_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn cancel_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResult {
+    let parsed: CancelArgs = match parse_tool_args("cancel_child", args) {
+        Ok(parsed) => parsed,
+        Err(e) => return e,
+    };
+    let result = match env.inner.store.cancel_child(
+        &env.task.id,
+        &parsed.child_task_id,
+        parsed.reason.as_deref(),
+        Some(&env.idempotency_key("cancel_child")),
+    ) {
+        Ok(result) => result,
+        Err(e) => return tool_err("cancel_rejected", format!("{e}")),
+    };
+    cancel_cleanup(&env.inner, &result.cancelled_run_ids).await;
+    // Abandoning a terminal failed child releases its held
+    // allocation (failed/failed_verification keep it for
+    // resume until the parent decides otherwise).
+    let mut released = None;
+    if result.skipped_task_ids.contains(&parsed.child_task_id) {
+        if let Ok(Some(child)) = env.inner.store.get_task(&parsed.child_task_id) {
+            if matches!(child.status.as_str(), "failed" | "failed_verification") {
+                released = env
+                    .inner
+                    .store
+                    .release_budget(&child.id, "parent_abandon", "agent")
+                    .ok();
+            }
+        }
+    }
+    env.inner.notify.notify_waiters();
+    tool_ok(json!({
+        "child_task_id": parsed.child_task_id,
+        "cancelled_task_ids": result.cancelled_task_ids,
+        "cancelled_run_ids": result.cancelled_run_ids,
+        "skipped_task_ids": result.skipped_task_ids,
+        "released_budget": released,
+        "replayed": result.replayed,
+        "event_seq": result.event_seq,
+    }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TopupArgs {
+    child_task_id: String,
+    budget: Value,
+    #[serde(default)]
+    use_reserve: bool,
+}
+
+fn topup_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResult {
+    let parsed: TopupArgs = match parse_tool_args("topup_child", args) {
+        Ok(parsed) => parsed,
+        Err(e) => return e,
+    };
+    // Omitted topup dimensions add zero; explicit null is an
+    // uncapped addition the store rejects under a capped
+    // remainder.
+    let zero = Budget {
+        max_model_steps: 0,
+        max_tool_calls: 0,
+        max_wall_secs: 0,
+        max_estimated_cost_usd: Some(0.0),
+        max_input_tokens: Some(0),
+        max_output_tokens: Some(0),
+    };
+    let additional = match budget_overlay(&parsed.budget, &zero) {
+        Ok(budget) => budget,
+        Err(e) => return tool_err("invalid_args", e),
+    };
+    match env.inner.store.topup_child_budget(
+        &env.task.id,
+        &parsed.child_task_id,
+        &additional,
+        parsed.use_reserve,
+        Some(&env.idempotency_key("topup_child")),
+    ) {
+        Ok((reservation, event_seq, replayed)) => {
+            env.inner.notify.notify_waiters();
+            tool_ok(json!({
+                "child_task_id": parsed.child_task_id,
+                "allocated": reservation.allocated,
+                "consumed": reservation.consumed,
+                "reservation_status": reservation.status,
+                "budget": env.inner.store.budget_status(&parsed.child_task_id).ok().flatten(),
+                "replayed": replayed,
+                "event_seq": event_seq,
+            }))
+        }
+        Err(e) => tool_err("topup_rejected", format!("{e}")),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarkArgs {
+    child_task_id: String,
+    status: String,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    accept_unverified: bool,
+}
+
+fn mark_integrated_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResult {
+    let parsed: MarkArgs = match parse_tool_args("mark_integrated", args) {
+        Ok(parsed) => parsed,
+        Err(e) => return e,
+    };
+    let status = match IntegrationStatus::parse(&parsed.status) {
+        Some(status) => status,
+        None => {
+            return tool_err(
+                "invalid_args",
+                format!(
+                    "status '{}' is not integrated|rejected|superseded|pending",
+                    parsed.status
+                ),
+            )
+        }
+    };
+    let mark = match env.inner.store.mark_integration_for_parent(
+        &env.task.id,
+        &parsed.child_task_id,
+        status,
+        parsed.note.as_deref(),
+        parsed.accept_unverified,
+    ) {
+        Ok(mark) => mark,
+        Err(e) => return tool_err("mark_rejected", format!("{e}")),
+    };
+    // A decided integration (integrated/rejected/superseded)
+    // of a terminal child releases any held allocation;
+    // pending keeps it for resume.
+    let mut released = None;
+    if status != IntegrationStatus::Pending {
+        if let Ok(Some(child)) = env.inner.store.get_task(&parsed.child_task_id) {
+            if run_is_terminal(&child.status) {
+                released = env
+                    .inner
+                    .store
+                    .release_budget(
+                        &child.id,
+                        &format!("integration_{}", status.as_str()),
+                        "agent",
+                    )
+                    .ok();
+            }
+        }
+    }
+    env.inner.notify.notify_waiters();
+    tool_ok(json!({
+        "child_task_id": mark.child_task_id,
+        "previous_status": mark.previous_status,
+        "status": mark.status,
+        "released_budget": released,
+        "replayed": mark.replayed,
+        "event_seq": mark.event_seq,
+    }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResumeArgs {
+    child_task_id: String,
+}
+
+fn resume_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResult {
+    let parsed: ResumeArgs = match parse_tool_args("resume_child", args) {
+        Ok(parsed) => parsed,
+        Err(e) => return e,
+    };
+    let store = &env.inner.store;
+    if !store
+        .is_descendant(&env.task.id, &parsed.child_task_id)
+        .unwrap_or(false)
+    {
+        return tool_err(
+            "not_a_descendant",
+            format!(
+                "{} is not a descendant of {}; resume_child only resumes own descendants",
+                parsed.child_task_id, env.task.id
+            ),
+        );
+    }
+    let Some(latest) = latest_run(&env.inner, &parsed.child_task_id) else {
+        return tool_err("no_run", "child has no run to resume");
+    };
+    if RUN_FORCE_RESUMABLE.contains(&latest.status.as_str()) {
+        return tool_err(
+            "force_resume_operator_only",
+            format!(
+                "child run is {}; force-resume is operator-only, parents cannot resume it",
+                latest.status
+            ),
+        );
+    }
+    if run_is_live(&latest.status) {
+        return tool_err(
+            "child_live",
+            format!("child run is {} and already live", latest.status),
+        );
+    }
+    // Budget-exhausted children need a topup first; resuming
+    // into the same exhausted allocation only re-parks.
+    if latest.failure_kind.as_deref() == Some("budget_exhausted") {
+        let exhausted = store
+            .budget_status(&parsed.child_task_id)
+            .ok()
+            .flatten()
+            .map(|status| status.exhausted)
+            .unwrap_or(false);
+        if exhausted {
+            return tool_err(
+                "budget_exhausted_resume_requires_topup",
+                "child budget is exhausted; topup_child before resume_child (resume mints no fresh budget)",
+            );
+        }
+    }
+    match store.queue_run_for_task(
+        &parsed.child_task_id,
+        None,
+        Some(&env.idempotency_key("resume_child")),
+        false,
+        false,
+    ) {
+        Ok((run, replayed)) => {
+            env.inner.notify.notify_waiters();
+            tool_ok(json!({
+                "child_task_id": parsed.child_task_id,
+                "child_run_id": run.id,
+                "status": run.status,
+                "budget": store.budget_status(&parsed.child_task_id).ok().flatten(),
+                "replayed": replayed,
+            }))
+        }
+        Err(e) => tool_err("resume_rejected", format!("{e}")),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FinishArgs {
+    summary: String,
+    #[serde(default)]
+    next_suggested: Option<String>,
+    #[serde(default)]
+    abandon_children: bool,
+    #[serde(default)]
+    abandon_reason: Option<String>,
+}
+
+fn finish_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResult {
+    let parsed: FinishArgs = match parse_tool_args("finish", args) {
+        Ok(parsed) => parsed,
+        Err(e) => return e,
+    };
+    if parsed.summary.trim().is_empty() {
+        return tool_err("invalid_args", "finish summary must not be empty");
+    }
+    *env.finish_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(FinishState {
+        summary: parsed.summary,
+        next_suggested: parsed.next_suggested,
+        abandon_children: parsed.abandon_children,
+        abandon_reason: parsed.abandon_reason,
+    });
+    tool_ok(json!({"recorded": true}))
+}
+
+enum GateOutcome {
+    Proceed,
+    LoopBack,
+    Attention(String, String),
+    Cancelled,
+}
+
+/// Parent completion gate (§10.2): claimed completion with
+/// live descendants loops back with the list, unless the
+/// finish call explicitly abandons — cancel cascade with
+/// reason parent_completed_abandon, waited to terminal.
+async fn parent_completion_gate(ctx: &mut RunContext) -> GateOutcome {
+    let live = live_descendants(&ctx.inner, &ctx.task.id);
+    if live.is_empty() {
+        return GateOutcome::Proceed;
+    }
+    let finish = ctx
+        .finish_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let abandon = finish.as_ref().map(|f| f.abandon_children).unwrap_or(false);
+    if !abandon {
+        let list = live
+            .iter()
+            .map(|task| {
+                format!(
+                    "- {} '{}' status {} (depth {}, role {})",
+                    task.id,
+                    task.title.as_deref().unwrap_or("(untitled)"),
+                    task.status,
+                    task.depth,
+                    task.role.as_deref().unwrap_or("-")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        ctx.session.messages.push(user_message(&format!(
+            "Completion gate: you still have live descendants, so this run cannot finish succeeded yet:\n{list}\n\
+             Use wait_children to collect their handoffs, cancel_child to stop them, \
+             topup_child/resume_child for needs_attention children, or finish again with \
+             abandon_children=true to cancel the whole subtree (recorded as parent_completed_abandon)."
+        )));
+        return GateOutcome::LoopBack;
+    }
+    // Abandon: cancel each non-terminal direct child subtree.
+    let reason = finish
+        .as_ref()
+        .and_then(|f| f.abandon_reason.clone())
+        .unwrap_or_else(|| "parent_completed_abandon".to_string());
+    let direct: Vec<TaskRow> = ctx
+        .inner
+        .store
+        .children_of(&ctx.task.id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|child| !run_is_terminal(&child.status))
+        .collect();
+    for child in &direct {
+        if let Ok(result) = ctx.inner.store.cancel_child(
+            &ctx.task.id,
+            &child.id,
+            Some(&format!("parent_completed_abandon: {reason}")),
+            None,
+        ) {
+            cancel_cleanup(&ctx.inner, &result.cancelled_run_ids).await;
+        }
+    }
+    // Bounded wait for the cascade to reach terminal.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if ctx.cancel.is_cancelled() || cancel_requested(ctx) {
+            return GateOutcome::Cancelled;
+        }
+        let remaining = live_descendants(&ctx.inner, &ctx.task.id);
+        if remaining.is_empty() {
+            return GateOutcome::Proceed;
+        }
+        if Instant::now() >= deadline {
+            return GateOutcome::Attention(
+                "parent_completion_gate".to_string(),
+                format!(
+                    "abandon cascade did not reach terminal within 60s; live descendants: {}",
+                    remaining
+                        .iter()
+                        .map(|t| format!("{} ({})", t.id, t.status))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Integrated-verified gate (§11.2): succeeded_verified
+/// requires every integrated direct child to be
+/// succeeded_verified itself or explicitly accepted-unverified
+/// at mark time; otherwise downgrade with a named note.
+fn integrated_verified_gate(ctx: &RunContext, status: &str) -> (&'static str, String) {
+    let status_static: &'static str = match status {
+        "succeeded_verified" => "succeeded_verified",
+        "succeeded_unverified" => "succeeded_unverified",
+        "failed_verification" => "failed_verification",
+        "failed" => "failed",
+        "cancelled" => "cancelled",
+        _ => "succeeded_unverified",
+    };
+    if status != "succeeded_verified" {
+        return (status_static, String::new());
+    }
+    let blockers: Vec<String> = ctx
+        .inner
+        .store
+        .children_of(&ctx.task.id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|child| {
+            child.integration_status == "integrated"
+                && child.status != "succeeded_verified"
+                && !ctx
+                    .inner
+                    .store
+                    .integration_accepted_unverified(&child.id)
+                    .unwrap_or(false)
+        })
+        .map(|child| format!("{} ({})", child.id, child.status))
+        .collect();
+    if blockers.is_empty() {
+        (status_static, String::new())
+    } else {
+        (
+            "succeeded_unverified",
+            format!(
+                "\n\n(integrated-verified gate: integrated children not succeeded_verified and not accepted-unverified: {}; downgraded to succeeded_unverified)",
+                blockers.join(", ")
+            ),
+        )
+    }
+}
+
+/// Compose the child's stand-alone first message (§5): brief +
+/// workspace facts + allocation + policy + explicit context
+/// attachments. Recorded as a `child_brief_composed` artifact
+/// with a `child.brief_composed` event. No transcript is
+/// inherited; attachments are the only parent context.
+fn compose_child_brief(
+    inner: &Arc<KernelInner>,
+    task: &TaskRow,
+    run: &RunRow,
+    workspace: &Path,
+    mode: WorkspaceMode,
+) -> String {
+    let store = &inner.store;
+    let allocation = task.effective_budget().unwrap_or_default();
+    // Context attachments recorded at spawn: brief artifact
+    // metadata carries context ids + parent summary.
+    let mut context_ids: Vec<String> = Vec::new();
+    let mut parent_summary: Option<String> = None;
+    if let Some(brief_id) = &task.brief_artifact_id {
+        if let Ok(Some(brief)) = store.get_artifact(brief_id) {
+            if let Ok(metadata) = serde_json::from_str::<Value>(&brief.metadata_json) {
+                if let Some(ids) = metadata.get("context_artifact_ids").and_then(|v| v.as_array())
+                {
+                    context_ids = ids
+                        .iter()
+                        .filter_map(|id| id.as_str().map(|s| s.to_string()))
+                        .collect();
+                }
+                parent_summary = metadata
+                    .get("parent_summary")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+            }
+        }
+    }
+    let mut text = String::new();
+    text.push_str(&task.prompt);
+    text.push_str("\n\n---\nYou are a child agent in a task tree. Facts:\n");
+    text.push_str(&format!(
+        "- child_task_id: {}\n- parent_task_id: {}\n- root_task_id: {}\n- depth: {}\n- role: {}\n",
+        task.id,
+        task.parent_task_id.as_deref().unwrap_or("-"),
+        task.root_task_id,
+        task.depth,
+        task.role.as_deref().unwrap_or("-")
+    ));
+    text.push_str(&format!(
+        "- workspace_mode: {}\n- workspace: {}\n- repo: {}\n- base_ref: {}\n- base_commit: {}\n",
+        mode.as_str(),
+        workspace.display(),
+        task.repo_path.as_deref().unwrap_or("-"),
+        task.base_ref.as_deref().unwrap_or("-"),
+        task.base_commit.as_deref().unwrap_or("-")
+    ));
+    if let Some(branch) = &run.branch_name {
+        text.push_str(&format!("- branch: {branch}\n"));
+    }
+    text.push_str(&format!(
+        "- allocated budget: {} model steps, {} tool calls, {} wall secs, cost cap {:?}, input token cap {:?}, output token cap {:?}. Exhaustion parks you in needs_attention; your parent can top up and resume you.\n",
+        allocation.max_model_steps,
+        allocation.max_tool_calls,
+        allocation.max_wall_secs,
+        allocation.max_estimated_cost_usd,
+        allocation.max_input_tokens,
+        allocation.max_output_tokens
+    ));
+    text.push_str(&format!(
+        "- child_policy: {} (whether you may spawn your own children)\n",
+        task.child_policy
+    ));
+    let verification: Vec<VerificationSpec> =
+        parse_verification_json(&task.verification_json).unwrap_or_default();
+    if verification.is_empty() {
+        text.push_str("- verification: none declared; you can finish succeeded_unverified at best.\n");
+    } else {
+        text.push_str("- verification specs:\n");
+        for spec in &verification {
+            text.push_str(&format!(
+                "  - {} (required: {})\n",
+                spec.name, spec.required
+            ));
+        }
+    }
+    if let Some(summary) = &parent_summary {
+        text.push_str(&format!("\nParent summary:\n{}\n", truncate(summary, 16_384)));
+    }
+    for artifact_id in &context_ids {
+        text.push_str(&format!("\nContext attachment {artifact_id}:\n"));
+        match store.read_artifact_bytes(artifact_id) {
+            Ok(Some((artifact, bytes))) => {
+                let body = String::from_utf8_lossy(&bytes);
+                text.push_str(&format!(
+                    "[kind {}, {} bytes{}]\n{}\n",
+                    artifact.kind,
+                    artifact.byte_len,
+                    artifact
+                        .summary
+                        .as_deref()
+                        .map(|s| format!(", {s}"))
+                        .unwrap_or_default(),
+                    truncate(&body, 64 * 1024)
+                ));
+            }
+            _ => text.push_str("[attachment bytes unavailable]\n"),
+        }
+    }
+    text.push_str(
+        "\nWork only in your workspace. Do not merge or commit to the parent's checkout; \
+         your parent integrates your diff. When done, call finish with a summary of what \
+         changed and what evidence supports it (or end with a final message). Approvals \
+         bubble to the user, never to your parent agent.\n",
+    );
+    if let Ok(artifact) = store.create_artifact(
+        Some(&task.id),
+        Some(&run.id),
+        "child_brief_composed",
+        "text/plain",
+        text.as_bytes(),
+        Some("composed child brief with workspace facts and context"),
+        json!({
+            "brief_artifact_id": task.brief_artifact_id,
+            "context_artifact_ids": context_ids,
+            "workspace_mode": mode.as_str(),
+            "workspace": workspace.display().to_string(),
+        }),
+    ) {
+        let _ = store.append_event(
+            Some(&task.id),
+            Some(&run.id),
+            "child.brief_composed",
+            "kernel",
+            json!({
+                "artifact_id": artifact.id,
+                "brief_artifact_id": task.brief_artifact_id,
+                "context_artifact_ids": context_ids,
+                "workspace_mode": mode.as_str(),
+            }),
+        );
+    }
+    text
+}
+
+/// Kernel-computed failure/success handoff (§12.1): written on
+/// every terminal child transition, idempotent per run. Agent
+/// summary is bounded text; every state field is kernel-read.
+fn write_child_handoff(
+    inner: &Arc<KernelInner>,
+    task: &TaskRow,
+    run: &RunRow,
+    summary: Option<&str>,
+    next_suggested: Option<String>,
+) -> Option<String> {
+    if task.parent_task_id.is_none() {
+        return None;
+    }
+    let store = &inner.store;
+    // Fresh rows: status/budget/integration may have moved.
+    let task = store.get_task(&task.id).ok().flatten().unwrap_or_else(|| task.clone());
+    let run = store.get_run(&run.id).ok().flatten().unwrap_or_else(|| run.clone());
+    if !run_is_terminal(&run.status) {
+        return None;
+    }
+    let artifacts = store.artifacts_for_run(&run.id).unwrap_or_default();
+    if let Some(existing) = artifacts.iter().find(|a| a.kind == "child_handoff") {
+        return Some(existing.id.clone());
+    }
+    let diff_artifacts: Vec<String> = artifacts
+        .iter()
+        .filter(|a| matches!(a.kind.as_str(), "diff_patch" | "diff_summary"))
+        .map(|a| a.id.clone())
+        .collect();
+    // Files changed from the diff summary artifact when present.
+    let mut files_changed: Vec<String> = Vec::new();
+    if let Some(summary_artifact) = artifacts.iter().find(|a| a.kind == "diff_summary") {
+        if let Ok(Some((_, bytes))) = store.read_artifact_bytes(&summary_artifact.id) {
+            if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(files) = value.get("changed_files").and_then(|v| v.as_array()) {
+                    files_changed = files
+                        .iter()
+                        .filter_map(|f| {
+                            f.as_str()
+                                .map(|s| s.to_string())
+                                .or_else(|| {
+                                    f.get("path")
+                                        .and_then(|p| p.as_str())
+                                        .map(|s| s.to_string())
+                                })
+                        })
+                        .collect();
+                }
+            }
+        }
+    }
+    let verification: Vec<Value> = store
+        .verifications_for_run(&run.id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| {
+            json!({
+                "name": row.name,
+                "status": row.status,
+                "required": row.required,
+                "summary": row.summary,
+            })
+        })
+        .collect();
+    let budget = store.budget_status(&task.id).ok().flatten();
+    let (allocated, consumed, released) = match &budget {
+        Some(status) => {
+            let released = if status.reservation_status == "released" {
+                json!(status.remaining)
+            } else {
+                json!(Budget {
+                    max_model_steps: 0,
+                    max_tool_calls: 0,
+                    max_wall_secs: 0,
+                    max_estimated_cost_usd: Some(0.0),
+                    max_input_tokens: Some(0),
+                    max_output_tokens: Some(0),
+                })
+            };
+            (
+                json!(status.allocated),
+                json!(status.consumed),
+                released,
+            )
+        }
+        None => (json!(null), json!(null), json!(null)),
+    };
+    // Routing entries/models + diff files from the event log.
+    let mut routing_entries: Vec<String> = Vec::new();
+    let mut routing_models: Vec<String> = Vec::new();
+    let mut after = 0i64;
+    loop {
+        let events = match store.events_after(after, Some(&run.id), 1000) {
+            Ok(events) if !events.is_empty() => events,
+            _ => break,
+        };
+        for event in &events {
+            after = event.seq;
+            match event.kind.as_str() {
+                "inference.finished" => {
+                    if let Some(entry) = event.payload.get("provider_entry").and_then(|v| v.as_str()) {
+                        if !routing_entries.iter().any(|e| e == entry) {
+                            routing_entries.push(entry.to_string());
+                        }
+                    }
+                    if let Some(model) = event.payload.get("model").and_then(|v| v.as_str()) {
+                        if !routing_models.iter().any(|m| m == model) {
+                            routing_models.push(model.to_string());
+                        }
+                    }
+                }
+                "diff.captured" if files_changed.is_empty() => {
+                    if let Some(files) = event.payload.get("changed_files").and_then(|v| v.as_array()) {
+                        files_changed = files
+                            .iter()
+                            .filter_map(|f| f.as_str().map(|s| s.to_string()))
+                            .collect();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if events.len() < 1000 {
+            break;
+        }
+    }
+    let approvals = store.approvals_for_run(&run.id).unwrap_or_default();
+    let approvals_requested = approvals.len();
+    let approvals_granted = approvals.iter().filter(|a| a.status == "approved").count();
+    let approvals_denied = approvals
+        .iter()
+        .filter(|a| matches!(a.status.as_str(), "denied" | "expired"))
+        .count();
+    let approvals_cancelled = approvals.iter().filter(|a| a.status == "cancelled").count();
+    let summary_text = summary
+        .map(|s| s.to_string())
+        .or_else(|| run.result_summary.clone())
+        .or_else(|| run.failure_detail.clone())
+        .unwrap_or_else(|| format!("child finished {}", run.status));
+    let errors: Vec<Value> = match (&run.failure_kind, &run.failure_detail) {
+        (Some(kind), detail) => vec![json!({
+            "kind": kind,
+            "detail": detail.as_deref().map(|d| truncate(d, 2000)),
+        })],
+        _ => Vec::new(),
+    };
+    let handoff = json!({
+        "schema_version": 1,
+        "child_task_id": task.id,
+        "child_run_id": run.id,
+        "parent_task_id": task.parent_task_id,
+        "parent_run_id": task.parent_run_id,
+        "root_task_id": task.root_task_id,
+        "depth": task.depth,
+        "role": task.role,
+        "title": task.title,
+        "status": run.status,
+        "summary": truncate(&summary_text, 4000),
+        "next_suggested": next_suggested.map(|s| truncate(&s, 1000)),
+        "diff_artifacts": diff_artifacts,
+        "files_changed": files_changed,
+        "verification": verification,
+        "budget": {
+            "allocated": allocated,
+            "consumed": consumed,
+            "released": released,
+            "reservation_status": budget.as_ref().map(|b| b.reservation_status.clone()),
+        },
+        "routing": {
+            "entries": routing_entries,
+            "models": routing_models,
+        },
+        "approvals": {
+            "requested": approvals_requested,
+            "granted": approvals_granted,
+            "denied": approvals_denied,
+            "cancelled": approvals_cancelled,
+        },
+        "integration_status": task.integration_status,
+        "workspace_mode": task.workspace_mode,
+        "workspace_path": run.workspace_path,
+        "worktree_path": run.worktree_path,
+        "branch": run.branch_name,
+        "base_commit": run.base_commit,
+        "errors": errors,
+    });
+    let bytes = serde_json::to_vec_pretty(&handoff).unwrap_or_default();
+    match store.create_artifact(
+        Some(&task.id),
+        Some(&run.id),
+        "child_handoff",
+        "application/json",
+        &bytes,
+        Some(&truncate(&summary_text, 500)),
+        json!({
+            "status": run.status,
+            "root_task_id": task.root_task_id,
+            "depth": task.depth,
+            "role": task.role,
+        }),
+    ) {
+        Ok(artifact) => {
+            let _ = store.record_child_handoff(
+                &task.id,
+                Some(&run.id),
+                &artifact.id,
+                &run.status,
+            );
+            inner.notify.notify_waiters();
+            Some(artifact.id)
+        }
+        Err(e) => {
+            tracing::warn!(
+                "child handoff write failed for {}: {}",
+                task.id,
+                store.redactor().redact(&e.to_string())
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]

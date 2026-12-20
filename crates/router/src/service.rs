@@ -109,6 +109,13 @@ pub struct RoutingConstraints {
     pub allowed_entries: Vec<String>,
     #[serde(default)]
     pub denied_entries: Vec<String>,
+    /// Soft ranking penalty (slice 2 §10.1
+    /// prefer_distinct_entry): entries already running
+    /// siblings sort after distinct entries, but remain
+    /// eligible — best-effort diversity, never a hard
+    /// constraint that starves the request.
+    #[serde(default)]
+    pub avoid_entries: Vec<String>,
     pub minimum_tier: Option<CapabilityTier>,
     pub requires_tools: bool,
     pub requires_vision: bool,
@@ -2045,6 +2052,21 @@ impl RouterService {
                 }
             };
             let requested_rank = |c: &Candidate| if c.requested_match { 0 } else { 1 };
+            // Soft distinct-entry penalty: after pin/local/
+            // requested (explicit caller intent wins), before
+            // tier/priority/cost (diversity is the point of
+            // the request). Avoided entries stay candidates.
+            let avoid_rank = |c: &Candidate| {
+                if constraints
+                    .avoid_entries
+                    .iter()
+                    .any(|avoid| avoid.eq_ignore_ascii_case(&c.entry.name))
+                {
+                    1
+                } else {
+                    0
+                }
+            };
             let cost_key = |c: &Candidate| c.estimated_cost_usd.unwrap_or(f64::INFINITY);
             let best_key_in_flight = |c: &Candidate| {
                 c.keys
@@ -2064,6 +2086,7 @@ impl RouterService {
                 .cmp(&pin_rank(b))
                 .then_with(|| local_rank(a).cmp(&local_rank(b)))
                 .then_with(|| requested_rank(a).cmp(&requested_rank(b)))
+                .then_with(|| avoid_rank(a).cmp(&avoid_rank(b)))
                 .then_with(|| a.tier.cmp(&b.tier))
                 .then_with(|| a.entry.priority.cmp(&b.entry.priority))
                 .then_with(|| {
@@ -4711,5 +4734,41 @@ mod tests {
             .recorded_duration_ms(&request_id)
             .expect("duration_ms must be recorded");
         assert!(duration >= 20, "duration_ms was {duration}");
+    }
+
+    #[tokio::test]
+    async fn avoid_entries_soft_penalty_never_starves() {
+        // Slice 2 prefer_distinct_entry: avoided entries sort
+        // after distinct ones but stay eligible; an explicit
+        // pin outranks the penalty.
+        let state = FakeState::new();
+        let service = test_service(
+            test_config(vec![
+                test_entry("entry-a", "fake", 10, &["key-a"]),
+                test_entry("entry-b", "fake", 20, &["key-b"]),
+            ]),
+            state.clone(),
+            HashMap::new(),
+        );
+        // Baseline: higher-priority entry-a wins.
+        let baseline = service.infer(test_request()).await.unwrap();
+        assert_eq!(baseline.provider_entry, "entry-a");
+        // Avoiding entry-a spreads to entry-b.
+        let mut request = test_request();
+        request.constraints.avoid_entries = vec!["entry-a".to_string()];
+        let spread = service.infer(request).await.unwrap();
+        assert_eq!(spread.provider_entry, "entry-b");
+        // Avoiding everything still routes (soft, no starvation).
+        let mut request = test_request();
+        request.constraints.avoid_entries =
+            vec!["entry-a".to_string(), "entry-b".to_string()];
+        let starved = service.infer(request).await.unwrap();
+        assert_eq!(starved.provider_entry, "entry-a");
+        // Explicit pin beats the penalty.
+        let mut request = test_request();
+        request.constraints.pinned_entry = Some("entry-a".to_string());
+        request.constraints.avoid_entries = vec!["entry-a".to_string()];
+        let pinned = service.infer(request).await.unwrap();
+        assert_eq!(pinned.provider_entry, "entry-a");
     }
 }

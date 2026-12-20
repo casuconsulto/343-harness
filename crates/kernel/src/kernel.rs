@@ -617,6 +617,58 @@ impl Kernel {
         idempotency_key: Option<&str>,
     ) -> std::result::Result<(RunRow, Option<i64>), StoreError> {
         let _command = self.ensure_open()?;
+        // Slice 2 §9.4: cancelling a run whose task has
+        // descendants cascades down the whole subtree
+        // (approvals voided, parked/queued direct-cancelled,
+        // active executors flagged). Single-task runs keep
+        // the slice-1 path exactly.
+        if let Ok(Some(target_run)) = self.inner.store.get_run(run_id) {
+            let has_descendants = self
+                .inner
+                .store
+                .tree_tasks(&target_run.task_id)
+                .map(|tasks| tasks.len() > 1)
+                .unwrap_or(false);
+            if has_descendants {
+                let cascade = self.inner.store.cancel_task_tree(
+                    &target_run.task_id,
+                    "human",
+                    "operator_cancel",
+                    idempotency_key,
+                )?;
+                for cancelled_run_id in &cascade.cancelled_run_ids {
+                    if let Some(token) = self
+                        .inner
+                        .cancels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(cancelled_run_id)
+                    {
+                        token.cancel();
+                    }
+                }
+                let inner = self.inner.clone();
+                let run_ids = cascade.cancelled_run_ids.clone();
+                let handle = tokio::spawn(async move {
+                    crate::executor::cancel_cleanup(&inner, &run_ids).await;
+                });
+                {
+                    let mut active =
+                        self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+                    active.insert(
+                        format!("cancel-cascade:{run_id}:{}", new_id("task")),
+                        handle,
+                    );
+                }
+                self.wake();
+                let run = self
+                    .inner
+                    .store
+                    .get_run(run_id)?
+                    .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
+                return Ok((run, cascade.event_seq));
+            }
+        }
         let (run, seq) =
             self.inner
                 .store

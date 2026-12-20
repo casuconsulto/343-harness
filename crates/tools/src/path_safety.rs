@@ -21,6 +21,17 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "run_shell",
     "update_steps",
     "update_focus",
+    // Slice 2 child-agent tools (kernel-mediated via
+    // ToolContext callback) and the finish summary tool.
+    "spawn_child",
+    "wait_children",
+    "message_child",
+    "cancel_child",
+    "list_children",
+    "topup_child",
+    "mark_integrated",
+    "resume_child",
+    "finish",
 ];
 
 /// Kernel-reserved tool names implemented by the executor, not the
@@ -69,6 +80,11 @@ pub fn builtin_risk(tool_name: &str) -> Option<&'static str> {
         "write_file" | "patch_file" => Some("workspace_write"),
         "run_shell" | "run_process" | "process_control" => Some("process"),
         "update_steps" | "update_focus" => Some("read"),
+        "spawn_child" => Some("spawn"),
+        "wait_children" => Some("child_wait"),
+        "message_child" | "cancel_child" | "topup_child" | "mark_integrated"
+        | "resume_child" => Some("child_control"),
+        "list_children" | "finish" => Some("read"),
         _ => None,
     }
 }
