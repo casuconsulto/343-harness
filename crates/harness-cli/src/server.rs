@@ -334,7 +334,32 @@ async fn handle_index() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
 
+/// Unauthenticated liveness (rereview2 verdict 6): status only.
+/// No kernel internals (boot_id, counts, heartbeats, recovery),
+/// no router entries, no provider/ollama detail — that lives on
+/// the authenticated detail surfaces (`/api/health`,
+/// `/api/kernel/health`). A closed kernel is 503, never a
+/// 200 that naive probes read as healthy.
 async fn handle_health(State(state): State<AppState>) -> Response {
+    if state.kernel.is_closed() {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "status": "closed" })),
+        )
+            .into_response()
+    } else {
+        Json(json!({ "ok": true, "status": "ok" })).into_response()
+    }
+}
+
+/// Authenticated health detail (the body `/health` used to leak
+/// unauthenticated): router providers/ollama/quotas + kernel
+/// health. Same auth as every other `/api/*` surface; closed
+/// kernel still reports 503 with the detail attached.
+async fn handle_health_detail(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
     let r = &state.router;
     let ollama = r.ollama_liveness().await;
     let readiness = r.provider_readiness();
@@ -363,17 +388,24 @@ async fn handle_health(State(state): State<AppState>) -> Response {
         .collect();
 
     let kernel_closed = state.kernel.is_closed();
-    Json(json!({
-        "ok": !kernel_closed,
-        "status": if kernel_closed { "closed" } else { "ok" },
-        "kernel": state.kernel.health(),
-        "service": "343-harness",
-        "ollama_first": r.config().routing.ollama_first,
-        "active_inferences": r.active_inferences(),
-        "ollama": ollama,
-        "providers": providers,
-    }))
-    .into_response()
+    (
+        if kernel_closed {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        },
+        Json(json!({
+            "ok": !kernel_closed,
+            "status": if kernel_closed { "closed" } else { "ok" },
+            "kernel": state.kernel.store().redactor().redact_value(&state.kernel.health()),
+            "service": "343-harness",
+            "ollama_first": r.config().routing.ollama_first,
+            "active_inferences": r.active_inferences(),
+            "ollama": ollama,
+            "providers": providers,
+        })),
+    )
+        .into_response()
 }
 
 async fn handle_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -664,10 +696,28 @@ fn collect_workspace_files(
             continue;
         }
         if path.is_dir() {
+            // Secret-like dirs are not descended: autocomplete must
+            // not name secret files (rereview2 @file residual).
+            if tools::path_safety::resolved_path_is_secret_like(
+                root,
+                &name,
+                &path.canonicalize().unwrap_or_else(|_| path.clone()),
+            ) {
+                continue;
+            }
             collect_workspace_files(root, &path, depth + 1, max_depth, limit, out);
         } else if path.is_file() {
             if let Ok(rel) = path.strip_prefix(root) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if tools::path_safety::resolved_path_is_secret_like(
+                    root,
+                    &rel,
+                    &path.canonicalize().unwrap_or_else(|_| path.clone()),
+                ) || tools::path_safety::is_hardlink_to_secret(root, &path)
+                {
+                    continue;
+                }
+                out.push(rel);
             }
         }
     }
@@ -1058,6 +1108,83 @@ pub(crate) fn validate_bind(
     Ok(addr)
 }
 
+/// Which OS signal asked the daemon to stop (rereview2
+/// verdict 1). systemd stop sends SIGTERM, a terminal sends
+/// SIGINT (ctrl-c); both must reach the same awaited kernel
+/// shutdown. Listening only for ctrl-c made graceful shutdown
+/// unreachable in the actual deploy shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShutdownSignal {
+    Interrupt,
+    Terminate,
+}
+
+impl ShutdownSignal {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            ShutdownSignal::Interrupt => "SIGINT",
+            ShutdownSignal::Terminate => "SIGTERM",
+        }
+    }
+}
+
+/// First of the two signal futures to resolve wins. Factored
+/// generic over the futures so the selection is testable
+/// deterministically without raising real signals in-process.
+pub(crate) async fn first_shutdown_signal<I, T>(interrupt: I, terminate: T) -> ShutdownSignal
+where
+    I: std::future::Future<Output = ()>,
+    T: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        _ = interrupt => ShutdownSignal::Interrupt,
+        _ = terminate => ShutdownSignal::Terminate,
+    }
+}
+
+/// Wait for SIGINT or (unix) SIGTERM. A SIGTERM stream that
+/// fails to register degrades to ctrl-c only with a loud log,
+/// never a silent hang or a panic.
+pub(crate) async fn wait_for_shutdown_signal() -> ShutdownSignal {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                return first_shutdown_signal(
+                    async {
+                        let _ = tokio::signal::ctrl_c().await;
+                    },
+                    async move {
+                        let _ = terminate.recv().await;
+                    },
+                )
+                .await;
+            }
+            Err(e) => {
+                warn!("could not register SIGTERM handler ({e}); ctrl-c only");
+            }
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+    ShutdownSignal::Interrupt
+}
+
+/// Run `shutdown` once `signal` resolves, handing it which
+/// signal fired. `run_server` wires the real signal future and
+/// the awaited kernel shutdown through this, so the
+/// signal→shutdown invocation is unit-provable with injected
+/// futures instead of by killing a test process.
+pub(crate) async fn shutdown_after_signal<S, F, Fut, R>(signal: S, shutdown: F) -> R
+where
+    S: std::future::Future<Output = ShutdownSignal>,
+    F: FnOnce(ShutdownSignal) -> Fut,
+    Fut: std::future::Future<Output = R>,
+{
+    let fired = signal.await;
+    shutdown(fired).await
+}
+
 pub async fn run_server(
     router: RouterService,
     kernel: kernel::Kernel,
@@ -1088,6 +1215,7 @@ pub async fn run_server(
     let app = Router::new()
         .route("/", get(handle_index))
         .route("/health", get(handle_health))
+        .route("/api/health", get(handle_health_detail))
         .route("/v1/models", get(handle_models))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/usage", get(handle_usage))
@@ -1118,6 +1246,10 @@ pub async fn run_server(
             post(kernel_api::handle_create_task).get(kernel_api::handle_list_tasks),
         )
         .route("/api/tasks/{task_id}", get(kernel_api::handle_get_task))
+        .route(
+            "/api/tasks/{task_id}/processes/{process_id}/waive",
+            post(kernel_api::handle_waive_required_process),
+        )
         .route(
             "/api/tasks/{task_id}/runs",
             post(kernel_api::handle_queue_task_run),
@@ -1195,19 +1327,40 @@ pub async fn run_server(
     println!("  GET  /v1/models            (live negotiated models + pricing)");
     println!("  GET  /usage                (SQLite daily/monthly usage)");
     println!("  GET  /quota                (provider rotation & quota status)");
-    println!("  GET  /health               (harness + Ollama liveness)");
+    println!("  GET  /health               (liveness status only; detail: GET /api/health, authenticated)");
     info!("Listening on http://{}", addr);
 
+    // SIGINT and SIGTERM both stop the http server, then the
+    // awaited kernel shutdown runs before exit (systemd stop
+    // is SIGTERM; rereview2 verdict 1). The shutdown closure
+    // is invoked through shutdown_after_signal so the wiring
+    // is unit-tested, not just eyeballed.
+    let fired = std::sync::Arc::new(std::sync::Mutex::new(None::<ShutdownSignal>));
+    let fired_in_signal = fired.clone();
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown_after_signal(
+            wait_for_shutdown_signal(),
+            move |sig| {
+                *fired_in_signal.lock().unwrap_or_else(|e| e.into_inner()) = Some(sig);
+                info!(
+                    "received {}; stopping http server, then awaited kernel shutdown",
+                    sig.name()
+                );
+                std::future::ready(())
+            },
+        ))
         .await?;
-    // Lane B: await kernel shutdown and surface its error.
+    let sig = fired
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|s| s.name())
+        .unwrap_or("server exit");
+    info!("http server stopped ({sig}); running awaited kernel shutdown");
     kernel_for_shutdown
         .shutdown()
         .await
         .map_err(|e| anyhow::anyhow!("kernel shutdown failed: {e}"))?;
+    info!("kernel shutdown complete; exiting");
     Ok(())
 }
 
@@ -1551,8 +1704,13 @@ mod tests {
         let (_, _, body) = response_json(resp).await;
         assert_eq!(body["action"], "resumed");
 
-        // Health shape.
+        // Health shape: /health is status-only; detail moved
+        // to the authenticated /api/health (verdict 6).
         let resp = handle_health(State(state.clone())).await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"ok": true, "status": "ok"}));
+        let resp = handle_health_detail(State(state.clone()), HeaderMap::new()).await;
         let (status, _, body) = response_json(resp).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["status"], "ok");
@@ -1680,5 +1838,82 @@ mod tests {
         assert!(check_auth_with_query(&HeaderMap::new(), Some("wrong"), &expected).is_err());
         let bearer = headers(&[("authorization", "Bearer sekrit")]);
         assert!(check_auth(&bearer, &expected).is_ok());
+    }
+
+    #[tokio::test]
+    async fn shutdown_signal_selection_and_invocation() {
+        // Verdict 1: SIGTERM branch wins when it fires first,
+        // SIGINT branch likewise — deterministic injected
+        // futures, no real signals raised in-process.
+        let fired = first_shutdown_signal(std::future::pending(), std::future::ready(())).await;
+        assert_eq!(fired, ShutdownSignal::Terminate);
+        assert_eq!(fired.name(), "SIGTERM");
+        let fired = first_shutdown_signal(std::future::ready(()), std::future::pending()).await;
+        assert_eq!(fired, ShutdownSignal::Interrupt);
+
+        // The shutdown future is actually invoked with the
+        // fired signal, and composing it with the real kernel
+        // shutdown closes the kernel (the systemd-stop path).
+        let state = fake_state();
+        let kernel = state.kernel.clone();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_in = seen.clone();
+        shutdown_after_signal(std::future::ready(ShutdownSignal::Terminate), move |sig| {
+            *seen_in.lock().unwrap() = Some(sig);
+            async move {
+                kernel.shutdown().await.unwrap();
+            }
+        })
+        .await;
+        assert_eq!(*seen.lock().unwrap(), Some(ShutdownSignal::Terminate));
+        assert!(state.kernel.is_closed());
+    }
+
+    #[tokio::test]
+    async fn health_minimal_unauthenticated_detail_authenticated_closed_503() {
+        // Verdict 6: even with a token set, /health answers
+        // status only (no boot_id/counts/router entries), and
+        // detail requires auth.
+        let mut state = fake_state();
+        state.api_token = Some("sekrit".to_string());
+        let resp = handle_health(State(state.clone())).await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"ok": true, "status": "ok"}));
+        let text = body.to_string();
+        for leaked in ["boot_id", "kernel", "providers", "ollama", "counts"] {
+            assert!(!text.contains(leaked), "/health leaked {leaked}: {text}");
+        }
+        // Detail: unauthenticated 401, bearer gets the detail.
+        let resp = handle_health_detail(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = handle_health_detail(
+            State(state.clone()),
+            headers(&[("authorization", "Bearer sekrit")]),
+        )
+        .await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["providers"][0]["name"], "entry-a");
+        assert!(body["kernel"].is_object());
+
+        // Closed kernel: 503 on both, minimal body on /health.
+        state.kernel.shutdown().await.unwrap();
+        let resp = handle_health(State(state.clone())).await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, json!({"ok": false, "status": "closed"}));
+        let resp = handle_health_detail(
+            State(state.clone()),
+            headers(&[("authorization", "Bearer sekrit")]),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn web_ui_telemetry_uses_authenticated_health_detail() {
+        assert!(INDEX_HTML.contains("api('/api/health')"));
+        assert!(!INDEX_HTML.contains("fetch('/health')"));
     }
 }

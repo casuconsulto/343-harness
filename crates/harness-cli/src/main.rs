@@ -353,21 +353,36 @@ async fn main() -> anyhow::Result<()> {
             };
             let url = format!("http://{}:{}/", host, resolved_port);
 
+            // If a daemon is already bound to this port, this
+            // invocation applies nothing. With --yes that must
+            // refuse loudly: exiting cleanly left the operator
+            // believing yes-mode was live on a server that
+            // never got it (rereview2 seam 5 residual).
+            if std::net::TcpStream::connect(format!("{}:{}", host, resolved_port)).is_ok() {
+                match already_running_outcome(yes, &url) {
+                    Ok(message) => {
+                        println!("{message}");
+                        if !no_open {
+                            open_browser(&url);
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        }
+                        return Ok(());
+                    }
+                    Err(message) => anyhow::bail!("{message}"),
+                }
+            }
+
+            if yes {
+                println!(
+                    "ui --yes: benign write/shell in a session checkout mints/reuses a recorded 24h checkout grant per turn. Revoking that grant wins until the next --yes turn explicitly re-grants it."
+                );
+            }
             if !no_open {
                 let open_url = url.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
                     open_browser(&open_url);
                 });
-            }
-
-            // If a daemon is already bound to this port, keep browser open and exit cleanly.
-            if std::net::TcpStream::connect(format!("{}:{}", host, resolved_port)).is_ok() {
-                println!("343-harness server already running at {}", url);
-                if !no_open {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                }
-                return Ok(());
             }
 
             let router = RouterService::try_new(router_config.clone())?;
@@ -524,6 +539,20 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `ui` against an already-running server: plain `ui` just
+/// opens the browser, but `ui --yes` must refuse — the
+/// running server's policy is unchanged and yes-mode is NOT
+/// live. Pure so the refusal is unit-tested.
+fn already_running_outcome(yes: bool, url: &str) -> Result<String, String> {
+    if yes {
+        Err(format!(
+            "343-harness server already running at {url}; --yes was NOT applied (the running server keeps its existing approval policy). Stop it first, or use a different --port, to start with --yes."
+        ))
+    } else {
+        Ok(format!("343-harness server already running at {url}"))
+    }
+}
+
 fn open_browser(url: &str) {
     #[cfg(target_os = "windows")]
     {
@@ -534,5 +563,21 @@ fn open_browser(url: &str) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_yes_already_running_refuses_explicitly() {
+        // Seam 5 residual: --yes against a running server
+        // must not exit cleanly pretending yes-mode is live.
+        let err = already_running_outcome(true, "http://127.0.0.1:8085/").unwrap_err();
+        assert!(err.contains("--yes was NOT applied"), "{err}");
+        assert!(err.contains("already running"), "{err}");
+        let ok = already_running_outcome(false, "http://127.0.0.1:8085/").unwrap();
+        assert!(ok.contains("already running"), "{ok}");
     }
 }

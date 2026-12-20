@@ -223,6 +223,15 @@ const state = {
   sessionId: null,
   session: null,
   activeTurnId: null,
+  // In-flight guards: activeTurnId is only set once the turn
+  // POST returns, so Enter/double-click could re-fire during
+  // the request window (ui double-submit residual).
+  turnInFlight: false,
+  approvalInFlight: false,
+  cancelInFlight: false,
+  pendingTurnKey: null,
+  pendingTurnPrompt: null,
+  approvalKeys: {},
   activeTab: 'ledger',
   health: null,
   usage: null,
@@ -232,6 +241,13 @@ const state = {
   touchedFiles: [],
   wsFiles: [],
 };
+
+function newIdempotencyKey(prefix) {
+  const rand = (window.crypto && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return `${prefix}-${rand}`;
+}
 
 function authHeaders(extra = {}) {
   const h = { 'Content-Type': 'application/json', ...extra };
@@ -314,7 +330,7 @@ function appendToolCard(name, summary, diffPreview, outputPreview, success) {
 async function refreshTelemetry() {
   try {
     const [hRes, uRes, qRes] = await Promise.all([
-      fetch('/health'),
+      api('/api/health'),
       api('/usage'),
       api('/quota'),
     ]);
@@ -553,22 +569,39 @@ function setBusy(busy, focusText) {
 async function sendPrompt() {
   const ta = document.getElementById('prompt');
   const text = ta.value.trim();
-  if (!text || state.activeTurnId) return;
-  if (!state.sessionId) await newSession();
+  if (!text || state.activeTurnId || state.turnInFlight) return;
+  state.turnInFlight = true;
+  try {
+    if (!state.sessionId) await newSession();
+  } catch (e) {
+    state.turnInFlight = false;
+    appendMessage('error', 'Error', `session failed: ${e.message || e}`);
+    return;
+  }
 
   document.getElementById('ac-box').style.display = 'none';
   setBusy(true, 'Starting turn...');
+  // Same key retained across a network-failure retry of the
+  // same prompt, so the retry replays instead of duplicating
+  // the turn; a definitive refusal clears it.
+  if (!state.pendingTurnKey || state.pendingTurnPrompt !== text) {
+    state.pendingTurnKey = newIdempotencyKey('web-turn');
+    state.pendingTurnPrompt = text;
+  }
 
   let data = null;
   try {
     const res = await api('/api/agent/turn', {
       method: 'POST',
-      body: JSON.stringify({ session_id: state.sessionId, prompt: text, provider: state.selectedProvider }),
+      headers: { 'Idempotency-Key': state.pendingTurnKey },
+      body: JSON.stringify({ session_id: state.sessionId, prompt: text, provider: state.selectedProvider, idempotency_key: state.pendingTurnKey }),
     });
     data = await res.json().catch(() => null);
     if (!res.ok || !data || !data.turn_id) {
       // Turn refused (e.g. 409 session_turn_active): keep the
       // prompt text, show the error, open no EventSource.
+      state.pendingTurnKey = null;
+      state.pendingTurnPrompt = null;
       const msg = (data && data.error && data.error.message) || `turn failed (${res.status})`;
       appendMessage('error', 'Error', msg);
       setBusy(false, 'Idle — ready');
@@ -576,16 +609,20 @@ async function sendPrompt() {
       return;
     }
   } catch (e) {
-    appendMessage('error', 'Error', `turn request failed: ${e.message || e}`);
+    appendMessage('error', 'Error', `turn request failed: ${e.message || e} (retrying the same prompt replays safely)`);
     setBusy(false, 'Idle — ready');
     ta.focus();
     return;
+  } finally {
+    state.turnInFlight = false;
   }
+  state.pendingTurnKey = null;
+  state.pendingTurnPrompt = null;
   const turn_id = data.turn_id;
   ta.value = '';
   appendMessage('user', 'you', text);
   if (data.approval_mode === 'checkout_grant_24h') {
-    appendMessage('system', 'Approval mode', 'Benign write/shell in this checkout is covered by a recorded checkout grant (24h). Destructive/outside/secret actions still ask.');
+    appendMessage('system', 'Approval mode', 'Benign write/shell in this checkout is covered by a recorded checkout grant (24h). Destructive/outside/secret actions still ask.' + (data.grant_note ? ` ${data.grant_note}.` : ''));
   }
   state.activeTurnId = turn_id;
 
@@ -673,11 +710,20 @@ function showApproval(turnId, ev) {
 }
 
 async function submitApproval(turnId, approvalId, decision) {
+  if (state.approvalInFlight) return;
+  state.approvalInFlight = true;
   const c = document.getElementById('approval-container');
+  // Stable key per card+decision: a double-click or retry
+  // replays the same decision instead of a spurious 409.
+  const keySlot = `${approvalId}:${decision}`;
+  if (!state.approvalKeys[keySlot]) {
+    state.approvalKeys[keySlot] = newIdempotencyKey('web-approve');
+  }
   try {
     const res = await api('/api/agent/approve', {
       method: 'POST',
-      body: JSON.stringify({ turn_id: turnId, approval_id: approvalId, decision }),
+      headers: { 'Idempotency-Key': state.approvalKeys[keySlot] },
+      body: JSON.stringify({ turn_id: turnId, approval_id: approvalId, decision, idempotency_key: state.approvalKeys[keySlot] }),
     });
     const data = await res.json().catch(() => null);
     if (!res.ok || !data || data.ok === false) {
@@ -685,18 +731,36 @@ async function submitApproval(turnId, approvalId, decision) {
       appendMessage('error', 'Approval error', msg);
       return; // keep the card visible; do not pretend it landed
     }
+    delete state.approvalKeys[keySlot];
     c.innerHTML = '';
   } catch (e) {
     appendMessage('error', 'Approval error', `approval request failed: ${e.message || e}`);
+  } finally {
+    state.approvalInFlight = false;
   }
 }
 
 async function cancelTurn() {
-  if (!state.activeTurnId) return;
-  await api('/api/agent/cancel', {
-    method: 'POST',
-    body: JSON.stringify({ turn_id: state.activeTurnId }),
-  });
+  if (!state.activeTurnId || state.cancelInFlight) return;
+  state.cancelInFlight = true;
+  const turnId = state.activeTurnId;
+  try {
+    const res = await api('/api/agent/cancel', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': newIdempotencyKey('web-cancel') },
+      body: JSON.stringify({ turn_id: turnId }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || data.ok === false) {
+      // Cancel failure must surface, not look like it worked.
+      const msg = (data && data.error && data.error.message) || `cancel failed (${res.status})`;
+      appendMessage('error', 'Cancel error', msg);
+    }
+  } catch (e) {
+    appendMessage('error', 'Cancel error', `cancel request failed: ${e.message || e}`);
+  } finally {
+    state.cancelInFlight = false;
+  }
 }
 
 // @file autocomplete + Enter-to-send

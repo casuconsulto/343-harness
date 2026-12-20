@@ -233,13 +233,69 @@ fn event_json(state: &AppState, event: &EventRow) -> Value {
     row_json(state, serde_json::to_value(event).unwrap_or(json!({})))
 }
 
-fn idempotency_key(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
+/// One normalization for every idempotency key source (header
+/// or body): trimmed, capped at 200 chars, empty-after-trim is
+/// no key at all. An empty body key used to bypass the
+/// web-turn active guard while recording nothing replayable
+/// (B4 residual); now empty means unkeyed everywhere.
+pub(crate) fn normalize_idempotency_key(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .map(|s| cap_text(&s, 200))
+        .map(|s| s.chars().take(200).collect())
+}
+
+fn idempotency_key(headers: &HeaderMap) -> Option<String> {
+    normalize_idempotency_key(
+        headers
+            .get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string()),
+    )
+}
+
+/// Closed field set for a decided `grant_scope` (M9 residual):
+/// a typo'd key must be a named 400, never a silently narrower
+/// grant. Mirrors `GrantScope`'s fields; enforced here at the
+/// http boundary so it holds regardless of serde attributes
+/// on the kernel/tools type.
+pub(crate) const GRANT_SCOPE_FIELDS: &[&str] = &[
+    "tool_name",
+    "risk_class",
+    "path",
+    "network_destination",
+    "max_estimated_cost_usd",
+    "capability",
+    "command_hash",
+];
+
+fn reject_unknown_grant_scope_keys(state: &AppState, body: &Value) -> Option<Response> {
+    let scope = body.get("grant_scope")?;
+    if scope.is_null() {
+        return None;
+    }
+    let Some(obj) = scope.as_object() else {
+        return Some(bad_request(
+            state,
+            "invalid_grant_scope",
+            "grant_scope must be an object",
+        ));
+    };
+    let unknown = unknown_keys(obj, GRANT_SCOPE_FIELDS);
+    if unknown.is_empty() {
+        None
+    } else {
+        Some(api_error(
+            state,
+            StatusCode::BAD_REQUEST,
+            "unknown_field",
+            format!(
+                "unknown grant_scope field(s): {} (allowed: {})",
+                unknown.join(", "),
+                GRANT_SCOPE_FIELDS.join(", ")
+            ),
+            json!({ "fields": unknown }),
+        ))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -895,20 +951,25 @@ async fn resume_run_response(
     // is the cross-process authority (single-instance lock + store
     // transaction, B3/B4/H11).
     let _guard = state.command_lock.lock().await;
-    let from = match state.kernel.store().get_run(from_run_id) {
-        Ok(Some(run)) => run,
-        Ok(None) => {
-            return store_error_response(state, StoreError::NotFound(format!("run {from_run_id}")));
-        }
-        Err(e) => return store_error_response(state, e),
-    };
     // Idempotent replay before guards (B4/M11): with a key,
-    // the store checks replay before its guard, so a retry of
-    // a successful resume replays instead of 409ing on the
-    // now-live sibling run. Without a key the api guard maps
-    // the refusal to a 409 naming status/transitions; with a
-    // key the store guard still refuses non-replay resumes.
+    // go straight to the store, whose replay lookup runs
+    // before its guard — a retry of a successful resume
+    // replays instead of 409ing on the now-live sibling run
+    // (and instead of 404ing here if the source row moved).
+    // Without a key the api guard maps the refusal to a 409
+    // naming status/transitions; with a key the store guard
+    // still refuses non-replay resumes.
     if key.is_none() {
+        let from = match state.kernel.store().get_run(from_run_id) {
+            Ok(Some(run)) => run,
+            Ok(None) => {
+                return store_error_response(
+                    state,
+                    StoreError::NotFound(format!("run {from_run_id}")),
+                );
+            }
+            Err(e) => return store_error_response(state, e),
+        };
         if let Some(resp) = resume_guard(state, &from, req.force) {
             return resp;
         }
@@ -943,11 +1004,25 @@ pub async fn handle_queue_task_run(
         Ok(req) => req,
         Err(resp) => return resp,
     };
-    let from_run_id = match &req.from_run_id {
-        Some(id) => {
-            // from_run_id must belong to this task (lows).
-            match state.kernel.store().get_run(id) {
-                Ok(Some(run)) if run.task_id == task_id => id.clone(),
+    let key = idempotency_key(&headers);
+    // B4 (verdict 5): queue routes through the store's
+    // queue_run_for_task_seq, whose replay lookup runs before
+    // source resolution and guards. The handler must not
+    // resolve `runs.last()` itself: after a successful queue
+    // the last run is the new live run, so a same-key retry
+    // resolved a different source and 409'd on its own
+    // success. Unkeyed from_run_id mismatch keeps its named
+    // 400 here; keyed requests go straight to the store
+    // (replay first, then its own mismatch validation).
+    let _guard = state.command_lock.lock().await;
+    if key.is_none() {
+        // Unkeyed only: resolve the source for the named
+        // mismatch 400 and the guard's 409 shape. The store
+        // call below still receives the original request
+        // (from_run_id as sent) and resolves authoritatively.
+        let source = match &req.from_run_id {
+            Some(id) => match state.kernel.store().get_run(id) {
+                Ok(Some(run)) if run.task_id == task_id => Some(run),
                 Ok(Some(_)) => {
                     return api_error(
                         &state,
@@ -961,23 +1036,34 @@ pub async fn handle_queue_task_run(
                     return store_error_response(&state, StoreError::NotFound(format!("run {id}")));
                 }
                 Err(e) => return store_error_response(&state, e),
+            },
+            None => match state.kernel.store().runs_for_task(&task_id) {
+                Ok(runs) => runs.into_iter().last(),
+                Err(e) => return store_error_response(&state, e),
+            },
+        };
+        if let Some(source) = source {
+            if let Some(resp) = resume_guard(&state, &source, req.force) {
+                return resp;
             }
         }
-        None => match state.kernel.store().runs_for_task(&task_id) {
-            Ok(runs) => match runs.last() {
-                Some(run) => run.id.clone(),
-                None => {
-                    return store_error_response(
-                        &state,
-                        StoreError::NotFound(format!("task {task_id} has no runs")),
-                    )
-                }
-            },
-            Err(e) => return store_error_response(&state, e),
-        },
-    };
-    let key = idempotency_key(&headers);
-    resume_run_response(&state, &from_run_id, &req, key).await
+    }
+    match state.kernel.queue_run_for_task_seq(
+        &task_id,
+        req.from_run_id.as_deref(),
+        key.as_deref(),
+        req.fresh_worktree,
+        req.force,
+    ) {
+        Ok((run, replayed, seq)) => Json(json!({
+            "run": run_json(&state, &run),
+            "replayed": replayed,
+            "event_seq": seq,
+            "idempotency_key": key,
+        }))
+        .into_response(),
+        Err(e) => store_error_response_for_run(&state, e, req.from_run_id.as_deref()),
+    }
 }
 
 pub async fn handle_resume_run(
@@ -1325,6 +1411,27 @@ pub struct DecisionRequest {
     pub grant_scope: Option<GrantScope>,
     #[serde(default)]
     pub grant_expires_at_ms: Option<i64>,
+    /// Relative grant lifetime; the server computes the
+    /// absolute expiry. Preferred over grant_expires_at_ms:
+    /// a client-computed absolute expiry changes on every
+    /// retry, which must never defeat idempotent replay
+    /// (B4 verdict 5). Sending both is a named 400.
+    #[serde(default)]
+    pub grant_ttl_ms: Option<i64>,
+}
+
+/// Actual expiry of the grant minted/reused for an approval,
+/// read back from the grant row so a replayed decision
+/// reports the original expiry, not a freshly computed one.
+fn grant_expiry_for_approval(state: &AppState, approval_id: &str) -> Option<i64> {
+    state
+        .kernel
+        .store()
+        .list_grants(1000)
+        .ok()?
+        .into_iter()
+        .find(|g| g.approval_id.as_deref() == Some(approval_id))
+        .and_then(|g| g.expires_at_ms)
 }
 
 pub async fn handle_decide_approval(
@@ -1334,6 +1441,11 @@ pub async fn handle_decide_approval(
     Json(body): Json<Value>,
 ) -> Response {
     if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    // M9: unknown grant_scope keys are a named 400, never a
+    // silently narrower grant.
+    if let Some(resp) = reject_unknown_grant_scope_keys(&state, &body) {
         return resp;
     }
     let req: DecisionRequest = match serde_json::from_value(body) {
@@ -1346,6 +1458,7 @@ pub async fn handle_decide_approval(
             );
         }
     };
+    let key = idempotency_key(&headers);
     let approve = match req.decision.to_lowercase().as_str() {
         "approve" | "approved" | "yes" => true,
         "deny" | "denied" | "no" => false,
@@ -1365,15 +1478,43 @@ pub async fn handle_decide_approval(
             "scope must be once|run|task|checkout",
         );
     }
+    // Resolve the grant expiry server-side from grant_ttl_ms
+    // when given (cli sends ttl; a client-computed absolute
+    // expiry changes per retry and must not defeat replay).
+    if req.grant_ttl_ms.is_some() && req.grant_expires_at_ms.is_some() {
+        return bad_request(
+            &state,
+            "invalid_grant_expiry",
+            "send grant_ttl_ms or grant_expires_at_ms, not both",
+        );
+    }
+    if let Some(ttl) = req.grant_ttl_ms {
+        if ttl <= 0 || ttl > MAX_GRANT_TTL_MS {
+            return bad_request(
+                &state,
+                "invalid_grant_expiry",
+                "grant_ttl_ms must be positive and at most 30 days",
+            );
+        }
+    }
+    let grant_expires_at_ms = req
+        .grant_ttl_ms
+        .map(|ttl| now_ms() + ttl)
+        .or(req.grant_expires_at_ms);
     // Run/task/checkout grants require an explicit, bounded
     // expiry (H2: no expiry-less grants from any surface).
-    if approve && scope != "once" {
-        match req.grant_expires_at_ms {
+    // Keyed requests skip the time-window pre-check: replay
+    // lookup in the store runs first, so a retry after the
+    // named expiry has passed replays its own success instead
+    // of 400ing; the store still validates expiry on a fresh
+    // decision.
+    if approve && scope != "once" && key.is_none() {
+        match grant_expires_at_ms {
             None => {
                 return bad_request(
                     &state,
                     "grant_expiry_required",
-                    "scope run|task|checkout requires grant_expires_at_ms (expiry-less grants are not minted)",
+                    "scope run|task|checkout requires grant_ttl_ms or grant_expires_at_ms (expiry-less grants are not minted)",
                 );
             }
             Some(exp) => {
@@ -1413,7 +1554,6 @@ pub async fn handle_decide_approval(
             Err(e) => return store_error_response(&state, e),
         }
     }
-    let key = idempotency_key(&headers);
     match state.kernel.decide_approval_with_key_seq(
         &approval_id,
         approve,
@@ -1421,22 +1561,49 @@ pub async fn handle_decide_approval(
         req.note.as_deref(),
         req.grant_scope,
         scope,
-        req.grant_expires_at_ms,
+        grant_expires_at_ms,
         key.as_deref(),
     ) {
-        Ok((approval, seq)) => Json(json!({
-            "approval": row_json(&state, serde_json::to_value(&approval).unwrap_or(json!({}))),
-            "scope": scope,
-            "grant_expires_at_ms": req.grant_expires_at_ms,
-            "event_seq": seq,
-            "idempotency_key": key,
-        }))
-        .into_response(),
+        Ok((approval, seq)) => {
+            // Honesty: the store returns the row for
+            // already-decided/expired approvals; claiming this
+            // decision landed when the row says otherwise is a
+            // lie the executor recheck would contradict.
+            let wanted = if approve { "approved" } else { "denied" };
+            if approval.status != wanted {
+                return api_error(
+                    &state,
+                    StatusCode::CONFLICT,
+                    "approval_not_pending",
+                    format!(
+                        "approval is {}, not {}; this decision did not land",
+                        approval.status, wanted
+                    ),
+                    json!({
+                        "approval_id": approval_id,
+                        "status": approval.status,
+                        "event_seq": seq,
+                    }),
+                );
+            }
+            Json(json!({
+                "approval": row_json(&state, serde_json::to_value(&approval).unwrap_or(json!({}))),
+                "scope": scope,
+                // Actual minted/reused grant expiry (original
+                // on replay), falling back to the requested one.
+                "grant_expires_at_ms": grant_expiry_for_approval(&state, &approval_id)
+                    .or(grant_expires_at_ms),
+                "event_seq": seq,
+                "idempotency_key": key,
+            }))
+            .into_response()
+        }
         Err(e) => store_error_response(&state, e),
     }
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GrantsQuery {
     #[serde(default)]
     pub task_id: Option<String>,
@@ -1452,11 +1619,27 @@ pub async fn handle_list_grants(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    let grants = match (&q.task_id, &q.run_id) {
+    // M9 residual: exactly one of task_id/run_id used to fall
+    // through to list-all. Single-param is a named 400; both
+    // filters to that run's grants, neither lists all (incl.
+    // checkout grants, task/run NULL, so they stay
+    // listable/revocable).
+    let task_id = q
+        .task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let run_id = q.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let grants = match (task_id, run_id) {
         (Some(task_id), Some(run_id)) => state.kernel.store().grants_for(task_id, run_id),
-        // No task/run context: list all grants incl. checkout
-        // grants (task/run NULL) so they are listable/revocable.
-        _ => state.kernel.store().list_grants(1000),
+        (None, None) => state.kernel.store().list_grants(1000),
+        _ => {
+            return bad_request(
+                &state,
+                "grants_query_requires_task_and_run",
+                "grants query takes task_id and run_id together, or neither (list all); a single param does not list all grants",
+            );
+        }
     };
     match grants {
         Ok(grants) => Json(json!({
@@ -1484,6 +1667,67 @@ pub async fn handle_revoke_grant(
             "grant_id": grant_id,
             "revoked": revoked,
             "event_seq": event_seq,
+        }))
+        .into_response(),
+        Err(e) => store_error_response(&state, e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct WaiveProcessRequest {
+    /// Optional human reason, recorded on the
+    /// `process.required_waived` event. Actor is never
+    /// client-asserted: it is derived from this authenticated
+    /// surface ("http"), and there is no agent tool surface
+    /// for waive at all (verdict 8).
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// POST /api/tasks/{task_id}/processes/{process_id}/waive —
+/// explicit user waive of a failed required process so it no
+/// longer bricks the task. Auth-gated like every kernel
+/// mutation; replay returns the original record
+/// (`replayed: true`, no second event).
+pub async fn handle_waive_required_process(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((task_id, process_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    let req: WaiveProcessRequest = match body {
+        None => WaiveProcessRequest::default(),
+        Some(Json(value)) if value.is_null() => WaiveProcessRequest::default(),
+        Some(Json(value)) => match serde_json::from_value(value) {
+            Ok(req) => req,
+            Err(e) => {
+                return bad_request(
+                    &state,
+                    "invalid_request",
+                    format!("invalid body: {}", cap_text(&e.to_string(), 200)),
+                );
+            }
+        },
+    };
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| redact(&state, s));
+    match state
+        .kernel
+        .waive_required_process(&task_id, &process_id, "http", reason.as_deref())
+    {
+        Ok(waive) => Json(json!({
+            "ok": true,
+            "waive": row_json(&state, serde_json::to_value(&waive).unwrap_or(json!({}))),
+            "event_seq": waive.event_seq,
+            "replayed": waive.replayed,
         }))
         .into_response(),
         Err(e) => store_error_response(&state, e),
@@ -1824,6 +2068,78 @@ pub(crate) async fn sync_session_from_checkpoint(
     Some(session)
 }
 
+/// Web-turn success response (fresh or replayed): spawns the
+/// session-cache sync watcher and states the approval mode
+/// plus revoke stickiness plainly — revoke wins; only an
+/// explicit later `--yes` turn / approval re-grants.
+fn web_turn_response(
+    state: &AppState,
+    created: kernel::store::CreatedTask,
+    approval_mode: &str,
+    turn_grants: Vec<Value>,
+    key: Option<String>,
+    session_id: &str,
+) -> Response {
+    let kernel = state.kernel.clone();
+    let sessions = state.sessions.clone();
+    let run_id = created.run.id.clone();
+    let session_id_owned = session_id.to_string();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let run = kernel.store().get_run(&run_id).ok().flatten();
+            match run {
+                Some(run)
+                    if run_is_terminal(&run.status)
+                        || run.status == "needs_attention"
+                        || run.status == "interrupted" =>
+                {
+                    if let Ok(Some(checkpoint)) = kernel.store().load_checkpoint(&run_id) {
+                        if let Ok(session) = serde_json::from_str::<
+                            agy_session::models::CanonicalSession,
+                        >(&checkpoint)
+                        {
+                            let _ = save_session_redacted(&session, &|text| {
+                                kernel.store().redactor().redact(text)
+                            });
+                            sessions
+                                .lock()
+                                .await
+                                .insert(session_id_owned.clone(), session);
+                        }
+                    }
+                    break;
+                }
+                Some(_) => continue,
+                None => break,
+            }
+        }
+    });
+    let grant_note = match (approval_mode, state.default_policy) {
+        ("checkout_grant_24h", tools::gate::PermissionPolicy::Auto) => Some(
+            "ui --yes is an explicit per-invocation re-grant: revoking this checkout grant wins until the next --yes turn re-grants it",
+        ),
+        ("checkout_grant_24h", _) => Some(
+            "revoking this checkout grant wins; it is not re-granted without an explicit approval or ui --yes turn",
+        ),
+        _ => None,
+    };
+    Json(json!({
+        "turn_id": created.run.id,
+        "run_id": created.run.id,
+        "task_id": created.task.id,
+        "event_seq": created.event_seq,
+        // Surfaced so the ui can say what will happen:
+        // existing-checkout writes/shell ask first.
+        "approval_mode": approval_mode,
+        "grant_note": grant_note,
+        "grants": turn_grants,
+        "replayed": created.replayed,
+        "idempotency_key": key,
+    }))
+    .into_response()
+}
+
 pub async fn handle_agent_turn_compat(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1855,11 +2171,88 @@ pub async fn handle_agent_turn_compat(
             json!({}),
         );
     };
-    let key = idempotency_key(&headers).or_else(|| req.idempotency_key.clone());
+    // Body key normalized exactly like the header key:
+    // trimmed, capped, empty = unkeyed (an empty string used
+    // to bypass the active guard below, B4 residual).
+    let key = idempotency_key(&headers)
+        .or_else(|| normalize_idempotency_key(req.idempotency_key.clone()));
     let _guard = state.command_lock.lock().await;
-    // Replay before guard (B4): with a key, a retry of the
-    // turn that created the active run replays through the
-    // store instead of 409ing on its own run.
+    let workspace = session.workspace_root.clone();
+    // Seed from checkpoint-synced state (M12): restart
+    // mid-turn must not seed the stale file cache.
+    let session = sync_session_from_checkpoint(&state, &req.session_id)
+        .await
+        .unwrap_or(session);
+    let seed = serde_json::to_string(&session).ok();
+    let canonical_workspace = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.clone());
+    let checkout_scope = GrantScope {
+        capability: Some("existing_checkout_write".to_string()),
+        path: Some(canonical_workspace.display().to_string()),
+        ..Default::default()
+    };
+    let create = CreateTaskRequest {
+        title: Some(format!("web turn {}", req.session_id)),
+        prompt: req.prompt.clone(),
+        source_kind: "web".to_string(),
+        source_ref: Some(req.session_id.clone()),
+        repo_path: Some(workspace.display().to_string()),
+        workspace_mode: WorkspaceMode::ExistingCheckout,
+        base_ref: None,
+        routing: json!({"pinned_entry": req.provider}),
+        budget: Budget::default(),
+        verification: Vec::new(),
+        priority: 10,
+        // H1/seam5: no silent grants on the task. A checkout
+        // grant exists only via the explicit --yes mode below
+        // or an earlier approval card, recorded as such.
+        grants: Vec::new(),
+        grant_expires_at_ms: None,
+        seed_session_json: seed,
+        session_id: Some(req.session_id.clone()),
+        ..Default::default()
+    };
+    // Replay before every pre-guard and before any grant mint
+    // (B4 verdict 5): a same-key retry returns its own
+    // original turn — never 409 on its active run, never 403
+    // from a since-changed policy, and never a freshly minted
+    // --yes grant. Approval mode on replay is derived from
+    // the currently active checkout grant, without minting.
+    if let Some(key_str) = key.as_deref() {
+        if !state.kernel.is_closed() {
+            match state.kernel.store().create_task_replay(&create, key_str) {
+                Ok(Some(created)) => {
+                    let (approval_mode, turn_grants) = match state
+                        .kernel
+                        .store()
+                        .active_checkout_grant("existing_checkout_write", &canonical_workspace)
+                    {
+                        Ok(Some(grant)) => (
+                            "checkout_grant_24h",
+                            vec![row_json(
+                                &state,
+                                serde_json::to_value(&grant).unwrap_or(json!({})),
+                            )],
+                        ),
+                        _ => ("per_action", Vec::new()),
+                    };
+                    return web_turn_response(
+                        &state,
+                        created,
+                        approval_mode,
+                        turn_grants,
+                        key.clone(),
+                        &req.session_id,
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => return store_error_response(&state, e),
+            }
+        }
+    }
+    // Active-turn guard for unkeyed turns (keyed fresh turns
+    // hit the store's SessionConflict transactionally).
     if key.is_none() {
         if let Ok(Some(active)) = state.kernel.store().active_run_for_session(&req.session_id) {
             return api_error(
@@ -1875,25 +2268,13 @@ pub async fn handle_agent_turn_compat(
             );
         }
     }
-    let workspace = session.workspace_root.clone();
-    // Seed from checkpoint-synced state (M12): restart
-    // mid-turn must not seed the stale file cache.
-    let session = sync_session_from_checkpoint(&state, &req.session_id)
-        .await
-        .unwrap_or(session);
-    let seed = serde_json::to_string(&session).ok();
     // Approval mode (seam5): --yes (Auto) explicitly mints/
     // reuses the recorded 24h checkout grant; Ask surfaces an
     // already-active checkout grant honestly; otherwise
-    // per-action cards. Deny refuses the turn.
-    let canonical_workspace = workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.clone());
-    let checkout_scope = GrantScope {
-        capability: Some("existing_checkout_write".to_string()),
-        path: Some(canonical_workspace.display().to_string()),
-        ..Default::default()
-    };
+    // per-action cards. Deny refuses the turn. --yes is an
+    // explicit per-invocation re-grant: revoking the checkout
+    // grant wins until the next --yes turn mints/reuses it
+    // again, and the response says so (grant_note).
     let (approval_mode, turn_grants): (&str, Vec<Value>) = match state.default_policy {
         tools::gate::PermissionPolicy::Auto => {
             match state.kernel.ensure_checkout_grant(
@@ -1937,77 +2318,15 @@ pub async fn handle_agent_turn_compat(
             }
         }
     };
-    let create = CreateTaskRequest {
-        title: Some(format!("web turn {}", req.session_id)),
-        prompt: req.prompt.clone(),
-        source_kind: "web".to_string(),
-        source_ref: Some(req.session_id.clone()),
-        repo_path: Some(workspace.display().to_string()),
-        workspace_mode: WorkspaceMode::ExistingCheckout,
-        base_ref: None,
-        routing: json!({"pinned_entry": req.provider}),
-        budget: Budget::default(),
-        verification: Vec::new(),
-        priority: 10,
-        // H1/seam5: no silent grants on the task. A checkout
-        // grant exists only via the explicit --yes mode above
-        // or an earlier approval card, recorded as such.
-        grants: Vec::new(),
-        grant_expires_at_ms: None,
-        seed_session_json: seed,
-        session_id: Some(req.session_id.clone()),
-        ..Default::default()
-    };
     match state.kernel.create_task(&create, key.as_deref()) {
-        Ok(created) => {
-            // Sync the session cache from the checkpoint when the
-            // run finishes, so session load/list stay coherent.
-            let kernel = state.kernel.clone();
-            let sessions = state.sessions.clone();
-            let run_id = created.run.id.clone();
-            let session_id = req.session_id.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    let run = kernel.store().get_run(&run_id).ok().flatten();
-                    match run {
-                        Some(run)
-                            if run_is_terminal(&run.status)
-                                || run.status == "needs_attention"
-                                || run.status == "interrupted" =>
-                        {
-                            if let Ok(Some(checkpoint)) = kernel.store().load_checkpoint(&run_id) {
-                                if let Ok(session) = serde_json::from_str::<
-                                    agy_session::models::CanonicalSession,
-                                >(&checkpoint)
-                                {
-                                    let _ = save_session_redacted(&session, &|text| {
-                                        kernel.store().redactor().redact(text)
-                                    });
-                                    sessions.lock().await.insert(session_id.clone(), session);
-                                }
-                            }
-                            break;
-                        }
-                        Some(_) => continue,
-                        None => break,
-                    }
-                }
-            });
-            Json(json!({
-                "turn_id": created.run.id,
-                "run_id": created.run.id,
-                "task_id": created.task.id,
-                "event_seq": created.event_seq,
-                // Surfaced so the ui can say what will happen:
-                // existing-checkout writes/shell ask first.
-                "approval_mode": approval_mode,
-                "grants": turn_grants,
-                "replayed": created.replayed,
-                "idempotency_key": key,
-            }))
-            .into_response()
-        }
+        Ok(created) => web_turn_response(
+            &state,
+            created,
+            approval_mode,
+            turn_grants,
+            key.clone(),
+            &req.session_id,
+        ),
         Err(e) => {
             // Store-level same-session conflict (H11): typed
             // SessionConflict maps to 409 with the active run id.
@@ -2303,6 +2622,8 @@ pub struct AgentApproveCompatRequest {
     /// absent/stale/mismatched errors, never latest-pending.
     #[serde(default)]
     pub approval_id: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 pub async fn handle_agent_approve_compat(
@@ -2378,7 +2699,16 @@ pub async fn handle_agent_approve_compat(
             json!({"approval_id": approval_id}),
         );
     }
-    if approval.status != "pending" {
+    let key = idempotency_key(&headers)
+        .or_else(|| normalize_idempotency_key(req.idempotency_key.clone()));
+    // Pending/expiry pre-checks run after replay (B4): keyed
+    // retries go to the store, whose replay lookup precedes
+    // its pending check, so a double-clicked approve replays
+    // its own success instead of 409ing. Immutable checks
+    // above (exact card, turn binding, checkout shape) stay:
+    // they cannot differ on an honest retry. Unkeyed
+    // re-decide keeps the named 409.
+    if key.is_none() && approval.status != "pending" {
         return api_error(
             &state,
             StatusCode::CONFLICT,
@@ -2398,12 +2728,14 @@ pub async fn handle_agent_approve_compat(
             );
         }
     }
+    // Server-computed expiry; excluded from the store's
+    // idempotency hash, so a keyed retry with a fresh
+    // timestamp still replays (B4 verdict 5).
     let expires = if approve && scope != "once" {
         Some(now_ms() + DEFAULT_GRANT_TTL_MS)
     } else {
         None
     };
-    let key = idempotency_key(&headers);
     match state.kernel.decide_approval_with_key_seq(
         &approval_id,
         approve,
@@ -2414,17 +2746,44 @@ pub async fn handle_agent_approve_compat(
         expires,
         key.as_deref(),
     ) {
-        Ok((decided, seq)) => Json(json!({
-            "ok": true,
-            "approval_id": approval_id,
-            "decision": req.decision,
-            "scope": scope,
-            "grant_expires_at_ms": expires,
-            "status": decided.status,
-            "event_seq": seq,
-            "idempotency_key": key,
-        }))
-        .into_response(),
+        Ok((decided, seq)) => {
+            // Honesty race (seam 7 residual): never ok:true
+            // when the row says the decision did not land
+            // (already decided the other way, or expired).
+            let wanted = if approve { "approved" } else { "denied" };
+            if decided.status != wanted {
+                return api_error(
+                    &state,
+                    StatusCode::CONFLICT,
+                    "approval_not_pending",
+                    format!(
+                        "approval is {}, not {}; this decision did not land",
+                        decided.status, wanted
+                    ),
+                    json!({
+                        "approval_id": approval_id,
+                        "status": decided.status,
+                        "event_seq": seq,
+                    }),
+                );
+            }
+            Json(json!({
+                "ok": true,
+                "approval_id": approval_id,
+                "decision": req.decision,
+                "scope": scope,
+                // Actual grant expiry (original on replay).
+                "grant_expires_at_ms": grant_expiry_for_approval(&state, &approval_id)
+                    .or(expires),
+                "status": decided.status,
+                // seq None = the approval was already in this
+                // state; say so instead of claiming the decide.
+                "already_decided": seq.is_none(),
+                "event_seq": seq,
+                "idempotency_key": key,
+            }))
+            .into_response()
+        }
         Err(e) => store_error_response(&state, e),
     }
 }
@@ -2433,6 +2792,8 @@ pub async fn handle_agent_approve_compat(
 #[serde(deny_unknown_fields)]
 pub struct AgentCancelCompatRequest {
     pub turn_id: String,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 pub async fn handle_agent_cancel_compat(
@@ -2453,7 +2814,8 @@ pub async fn handle_agent_cancel_compat(
             );
         }
     };
-    let key = idempotency_key(&headers);
+    let key = idempotency_key(&headers)
+        .or_else(|| normalize_idempotency_key(req.idempotency_key.clone()));
     match state
         .kernel
         .cancel_run_with_key_seq(&req.turn_id, key.as_deref())
@@ -2846,7 +3208,9 @@ mod tests {
 
     #[tokio::test]
     async fn approval_decision_scope_subset_expiry_and_revoke() {
-        let state = test_state(None);
+        // Approval seeded by the executor prep card (store()
+        // is a read-only view since verdict 3).
+        let state = fake_provider_state();
         let ws = temp_workspace();
         let resp = handle_create_task(
             AxumState(state.clone()),
@@ -2859,28 +3223,9 @@ mod tests {
         )
         .await;
         let (_, value) = body_json(resp).await;
-        let task_id = value["task"]["id"].as_str().unwrap().to_string();
         let run_id = value["run"]["id"].as_str().unwrap().to_string();
-        let requested = GrantScope {
-            tool_name: Some("write_file".to_string()),
-            risk_class: Some("write".to_string()),
-            path: Some(ws.display().to_string()),
-            ..Default::default()
-        };
-        let approval = state
-            .kernel
-            .store()
-            .create_approval(
-                &task_id,
-                &run_id,
-                None,
-                "tool",
-                "write",
-                json!({}),
-                &requested,
-                None,
-            )
-            .unwrap();
+        state.kernel.start().unwrap();
+        let approval = wait_pending_approval(&state, &run_id).await;
 
         // Wider decided scope (different tool) rejected.
         let resp = handle_decide_approval(
@@ -2922,14 +3267,15 @@ mod tests {
         let (status, _) = body_json(resp).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        // Valid run-scoped expiring grant; decided_by from surface.
+        // Valid checkout-scoped expiring grant; decided_by
+        // from surface, never the client's assertion.
         let resp = handle_decide_approval(
             AxumState(state.clone()),
             HeaderMap::new(),
             Path(approval.id.clone()),
             Json(json!({
                 "decision": "approve",
-                "scope": "run",
+                "scope": "checkout",
                 "decided_by": "mallory",
                 "grant_expires_at_ms": now_ms() + 60_000,
             })),
@@ -2938,10 +3284,10 @@ mod tests {
         let (status, value) = body_json(resp).await;
         assert_eq!(status, StatusCode::OK, "{value}");
         assert_eq!(value["approval"]["decided_by"], "http");
-        let grants = state.kernel.store().grants_for(&task_id, &run_id).unwrap();
+        let grants = state.kernel.store().list_grants(10).unwrap();
         assert_eq!(grants.len(), 1);
         assert!(grants[0].expires_at_ms.is_some());
-        assert_eq!(grants[0].run_id.as_deref(), Some(run_id.as_str()));
+        assert!(grants[0].task_id.is_none() && grants[0].run_id.is_none());
 
         // Revoke route works and is idempotent-shaped.
         let resp = handle_revoke_grant(
@@ -2954,6 +3300,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["revoked"], true);
         assert!(value["event_seq"].as_i64().is_some());
+        state.kernel.shutdown().await.unwrap();
     }
 
     #[test]
@@ -3064,9 +3411,10 @@ mod tests {
 
     #[tokio::test]
     async fn seam7_compat_approve_binds_approval_id() {
-        let state = test_state(None);
+        let state = fake_provider_state();
         let ws = temp_workspace();
         seed_session(&state, "sess-approve", ws.clone()).await;
+        state.kernel.start().unwrap();
         let resp = handle_agent_turn_compat(
             AxumState(state.clone()),
             HeaderMap::new(),
@@ -3075,27 +3423,7 @@ mod tests {
         .await;
         let (_, value) = body_json(resp).await;
         let turn_id = value["turn_id"].as_str().unwrap().to_string();
-        let task_id = value["task_id"].as_str().unwrap().to_string();
-        let canonical = ws.canonicalize().unwrap();
-        let checkout = GrantScope {
-            capability: Some("existing_checkout_write".to_string()),
-            path: Some(canonical.display().to_string()),
-            ..Default::default()
-        };
-        let approval = state
-            .kernel
-            .store()
-            .create_approval(
-                &task_id,
-                &turn_id,
-                None,
-                "checkout",
-                "card",
-                json!({}),
-                &checkout,
-                None,
-            )
-            .unwrap();
+        let approval = wait_pending_approval(&state, &turn_id).await;
         // Missing id: named 400, nothing decided.
         let resp = handle_agent_approve_compat(
             AxumState(state.clone()),
@@ -3149,6 +3477,7 @@ mod tests {
         let (status, value) = body_json(resp).await;
         assert_eq!(status, StatusCode::CONFLICT, "{value}");
         assert_eq!(value["error"]["code"], "approval_not_pending");
+        state.kernel.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -3174,11 +3503,7 @@ mod tests {
         assert_eq!(value["turn_id"], turn_id);
         assert_eq!(value["replayed"], true);
         // Resume replay.
-        state
-            .kernel
-            .store()
-            .transition_run(&turn_id, "interrupted", "kernel", "test", json!({}))
-            .unwrap();
+        state.kernel.cancel_run(&turn_id).unwrap();
         let resp = handle_resume_run(
             AxumState(state.clone()),
             keyed("resume-1"),
@@ -3224,7 +3549,10 @@ mod tests {
 
     #[tokio::test]
     async fn seam6_http_decide_probes() {
-        let state = test_state(None);
+        // Prep checkout card from the real executor (store()
+        // read-only); probes below must all 400 without
+        // deciding it.
+        let state = fake_provider_state();
         let ws = temp_workspace();
         let resp = handle_create_task(
             AxumState(state.clone()),
@@ -3233,29 +3561,9 @@ mod tests {
         )
         .await;
         let (_, value) = body_json(resp).await;
-        let task_id = value["task"]["id"].as_str().unwrap().to_string();
         let run_id = value["run"]["id"].as_str().unwrap().to_string();
-        let destructive = GrantScope {
-            tool_name: Some("run_shell".to_string()),
-            risk_class: Some("destructive".to_string()),
-            path: Some(ws.display().to_string()),
-            command_hash: Some("hash-a".to_string()),
-            ..Default::default()
-        };
-        let approval = state
-            .kernel
-            .store()
-            .create_approval(
-                &task_id,
-                &run_id,
-                None,
-                "tool",
-                "destructive",
-                json!({}),
-                &destructive,
-                None,
-            )
-            .unwrap();
+        state.kernel.start().unwrap();
+        let approval = wait_pending_approval(&state, &run_id).await;
         // Changed hash subset rejects.
         let resp = handle_decide_approval(
             AxumState(state.clone()),
@@ -3286,5 +3594,648 @@ mod tests {
         .await;
         let (status, value) = body_json(resp).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        state.kernel.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn b4_queue_without_from_run_id_replays_own_success() {
+        // Verdict 5: handler used to resolve runs.last()
+        // itself, so the retry resolved the new live run and
+        // 409'd. Store queue_run_for_task_seq replays first.
+        let state = test_state(None);
+        let ws = temp_workspace();
+        let resp = handle_create_task(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"prompt":"x","repo_path":ws.display().to_string(),"workspace_mode":"read_only_shared"})),
+        )
+        .await;
+        let (_, value) = body_json(resp).await;
+        let task_id = value["task"]["id"].as_str().unwrap().to_string();
+        let run_id = value["run"]["id"].as_str().unwrap().to_string();
+        state.kernel.cancel_run(&run_id).unwrap();
+        let resp = handle_queue_task_run(
+            AxumState(state.clone()),
+            keyed("queue-1"),
+            Path(task_id.clone()),
+            Some(Json(json!({}))),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert!(status.is_success(), "{value}");
+        assert_eq!(value["replayed"], false);
+        let queued_id = value["run"]["id"].as_str().unwrap().to_string();
+        assert_ne!(queued_id, run_id);
+        // Same-key retry, still no from_run_id: replay, not 409.
+        let resp = handle_queue_task_run(
+            AxumState(state.clone()),
+            keyed("queue-1"),
+            Path(task_id),
+            Some(Json(json!({}))),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert!(status.is_success(), "{value}");
+        assert_eq!(value["replayed"], true);
+        assert_eq!(value["run"]["id"], queued_id);
+    }
+
+    #[tokio::test]
+    async fn b4_decide_ttl_keyed_replay_and_unknown_grant_scope_key() {
+        // Approval seeded by the real executor prep card
+        // (store() is a read-only view; no store mutation
+        // seeding from this crate).
+        let state = fake_provider_state();
+        let ws = temp_workspace();
+        let resp = handle_create_task(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"prompt":"x","repo_path":ws.display().to_string(),"workspace_mode":"existing_checkout"})),
+        )
+        .await;
+        let (_, value) = body_json(resp).await;
+        let run_id = value["run"]["id"].as_str().unwrap().to_string();
+        state.kernel.start().unwrap();
+        let approval = wait_pending_approval(&state, &run_id).await;
+        // Typo'd grant_scope key: named 400, nothing decided.
+        let resp = handle_decide_approval(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(approval.id.clone()),
+            Json(json!({"decision":"approve","scope":"checkout","grant_ttl_ms":60_000,"grant_scope":{"capability":"existing_checkout_write","path":ws.display().to_string(),"paths":"/tmp"}})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["code"], "unknown_field");
+        // Both ttl and absolute: named 400.
+        let resp = handle_decide_approval(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(approval.id.clone()),
+            Json(json!({"decision":"approve","scope":"checkout","grant_ttl_ms":60_000,"grant_expires_at_ms":now_ms()+60_000})),
+        )
+        .await;
+        let (status, _) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Keyed ttl decide, then identical retry: server
+        // recomputes the absolute expiry per call, replay
+        // must still hit and report the original expiry.
+        let body = json!({"decision":"approve","scope":"checkout","grant_ttl_ms":3_600_000});
+        let resp = handle_decide_approval(
+            AxumState(state.clone()),
+            keyed("decide-1"),
+            Path(approval.id.clone()),
+            Json(body.clone()),
+        )
+        .await;
+        let (status, first) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let resp = handle_decide_approval(
+            AxumState(state.clone()),
+            keyed("decide-1"),
+            Path(approval.id.clone()),
+            Json(body),
+        )
+        .await;
+        let (status, second) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        assert_eq!(second["event_seq"], first["event_seq"]);
+        assert_eq!(second["grant_expires_at_ms"], first["grant_expires_at_ms"]);
+        assert_eq!(
+            state.kernel.store().list_grants(10).unwrap().len(),
+            1,
+            "retry must not mint a second grant"
+        );
+        state.kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn b4_compat_approve_keyed_double_click_replays_honestly() {
+        let state = fake_provider_state();
+        let ws = temp_workspace();
+        seed_session(&state, "sess-approve-key", ws.clone()).await;
+        state.kernel.start().unwrap();
+        let resp = handle_agent_turn_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"session_id":"sess-approve-key","prompt":"hello"})),
+        )
+        .await;
+        let (_, value) = body_json(resp).await;
+        let turn_id = value["turn_id"].as_str().unwrap().to_string();
+        let approval = wait_pending_approval(&state, &turn_id).await;
+        let body =
+            json!({"turn_id":turn_id,"approval_id":approval.id,"decision":"always_checkout"});
+        let resp = handle_agent_approve_compat(
+            AxumState(state.clone()),
+            keyed("approve-1"),
+            Json(body.clone()),
+        )
+        .await;
+        let (status, first) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["ok"], true);
+        // Double-click / retry with the same key: replay of
+        // own success (server expiry recomputed), never 409.
+        let resp =
+            handle_agent_approve_compat(AxumState(state.clone()), keyed("approve-1"), Json(body))
+                .await;
+        let (status, second) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        assert_eq!(second["event_seq"], first["event_seq"]);
+        assert_eq!(second["grant_expires_at_ms"], first["grant_expires_at_ms"]);
+        assert_eq!(state.kernel.store().list_grants(10).unwrap().len(), 1);
+        // Honesty: a keyed deny after the approve landed does
+        // not claim ok:true.
+        let resp = handle_agent_approve_compat(
+            AxumState(state.clone()),
+            keyed("approve-2"),
+            Json(json!({"turn_id":turn_id,"approval_id":approval.id,"decision":"deny"})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"]["code"], "approval_not_pending");
+        state.kernel.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn idempotency_key_normalization_consistent() {
+        assert_eq!(
+            normalize_idempotency_key(Some("  abc  ".into())),
+            Some("abc".into())
+        );
+        assert_eq!(normalize_idempotency_key(Some("   ".into())), None);
+        assert_eq!(normalize_idempotency_key(Some(String::new())), None);
+        assert_eq!(normalize_idempotency_key(None), None);
+        let capped = normalize_idempotency_key(Some("x".repeat(500))).unwrap();
+        assert!(capped.chars().count() == 200, "capped: {}", capped.len());
+    }
+
+    #[tokio::test]
+    async fn b4_web_turn_empty_key_no_bypass_and_yes_replay_no_mint() {
+        // Empty body key is unkeyed: second turn while active 409s.
+        let state = test_state(None);
+        let ws = temp_workspace();
+        seed_session(&state, "sess-empty-key", ws.clone()).await;
+        let resp = handle_agent_turn_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"session_id":"sess-empty-key","prompt":"hello","idempotency_key":"  "})),
+        )
+        .await;
+        assert_eq!(body_json(resp).await.0, StatusCode::OK);
+        let resp = handle_agent_turn_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"session_id":"sess-empty-key","prompt":"again","idempotency_key":""})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"]["code"], "session_turn_active");
+
+        // --yes replay must not mint: mint, revoke, retry the
+        // same keyed turn — replay returns, grant count stays,
+        // mode derives from current (revoked) state.
+        let mut state = test_state(None);
+        state.default_policy = tools::gate::PermissionPolicy::Auto;
+        seed_session(&state, "sess-yes-replay", ws).await;
+        let body =
+            json!({"session_id":"sess-yes-replay","prompt":"hello","idempotency_key":"yes-turn-1"});
+        let resp = handle_agent_turn_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(body.clone()),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["approval_mode"], "checkout_grant_24h");
+        assert!(value["grant_note"]
+            .as_str()
+            .unwrap()
+            .contains("per-invocation re-grant"));
+        let turn_id = value["turn_id"].as_str().unwrap().to_string();
+        let grants = state.kernel.store().list_grants(10).unwrap();
+        assert_eq!(grants.len(), 1);
+        let resp = handle_revoke_grant(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path(grants[0].id.clone()),
+        )
+        .await;
+        assert_eq!(body_json(resp).await.0, StatusCode::OK);
+        let resp =
+            handle_agent_turn_compat(AxumState(state.clone()), HeaderMap::new(), Json(body)).await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["replayed"], true);
+        assert_eq!(value["turn_id"], turn_id);
+        assert_eq!(
+            value["approval_mode"], "per_action",
+            "revoke wins on replay"
+        );
+        assert_eq!(
+            state.kernel.store().list_grants(10).unwrap().len(),
+            1,
+            "replay must not mint a fresh --yes grant"
+        );
+        // A fresh explicit --yes turn re-grants (stated
+        // stickiness): revoke wins until explicit re-grant.
+        state.kernel.cancel_run(&turn_id).unwrap();
+        let resp = handle_agent_turn_compat(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"session_id":"sess-yes-replay","prompt":"next","idempotency_key":"yes-turn-2"})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["approval_mode"], "checkout_grant_24h");
+        assert_eq!(state.kernel.store().list_grants(10).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn grants_query_single_param_is_named_400() {
+        let state = test_state(None);
+        for q in [
+            GrantsQuery {
+                task_id: Some("task_x".into()),
+                run_id: None,
+            },
+            GrantsQuery {
+                task_id: None,
+                run_id: Some("run_x".into()),
+            },
+            GrantsQuery {
+                task_id: Some("  ".into()),
+                run_id: Some("run_x".into()),
+            },
+        ] {
+            let resp =
+                handle_list_grants(AxumState(state.clone()), HeaderMap::new(), Query(q)).await;
+            let (status, value) = body_json(resp).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+            assert_eq!(value["error"]["code"], "grants_query_requires_task_and_run");
+        }
+        for q in [
+            GrantsQuery {
+                task_id: None,
+                run_id: None,
+            },
+            GrantsQuery {
+                task_id: Some("task_x".into()),
+                run_id: Some("run_x".into()),
+            },
+        ] {
+            let resp =
+                handle_list_grants(AxumState(state.clone()), HeaderMap::new(), Query(q)).await;
+            assert_eq!(body_json(resp).await.0, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn waive_required_process_route_auth_replay_and_actor() {
+        // Failed required process seeded by the real
+        // executor under a --yes checkout grant.
+        let mut state =
+            fake_provider_state_with_adapter(std::sync::Arc::new(RequiredProcessAdapter {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }));
+        state.api_token = Some("test-token".to_string());
+        state.default_policy = tools::gate::PermissionPolicy::Auto;
+        let ws = temp_workspace();
+        seed_session(&state, "sess-waive", ws).await;
+        state.kernel.start().unwrap();
+        let resp = handle_agent_turn_compat(
+            AxumState(state.clone()),
+            bearer("test-token"),
+            Json(json!({"session_id":"sess-waive","prompt":"run it"})),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let task_id = value["task_id"].as_str().unwrap().to_string();
+        // Wait for the required process to fail and settle.
+        let mut process = None;
+        for _ in 0..300 {
+            let processes = state.kernel.store().processes_for_task(&task_id).unwrap();
+            if let Some(p) = processes
+                .into_iter()
+                .find(|p| p.required_for_completion && p.status == "exited")
+            {
+                process = Some(p);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let process = process.expect("required process should have exited");
+        assert_eq!(process.exit_code, Some(1));
+        // Unauthenticated: 401, nothing waived.
+        let resp = handle_waive_required_process(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Path((task_id.clone(), process.id.clone())),
+            Some(Json(json!({"reason":"known flake"}))),
+        )
+        .await;
+        assert_eq!(body_json(resp).await.0, StatusCode::UNAUTHORIZED);
+        // Client-asserted actor is an unknown field, never recorded.
+        let resp = handle_waive_required_process(
+            AxumState(state.clone()),
+            bearer("test-token"),
+            Path((task_id.clone(), process.id.clone())),
+            Some(Json(json!({"actor":"agent"}))),
+        )
+        .await;
+        assert_eq!(body_json(resp).await.0, StatusCode::BAD_REQUEST);
+        // Authenticated waive: recorded, actor derived "http".
+        let resp = handle_waive_required_process(
+            AxumState(state.clone()),
+            bearer("test-token"),
+            Path((task_id.clone(), process.id.clone())),
+            Some(Json(json!({"reason":"known flake"}))),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["replayed"], false);
+        assert_eq!(value["waive"]["actor"], "http");
+        assert_eq!(value["waive"]["reason"], "known flake");
+        assert_eq!(value["waive"]["process_id"], process.id);
+        let seq = value["event_seq"].as_i64().unwrap();
+        // Replay: original record, no second event.
+        let resp = handle_waive_required_process(
+            AxumState(state.clone()),
+            bearer("test-token"),
+            Path((task_id, process.id)),
+            Some(Json(json!({"reason":"different reason"}))),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["replayed"], true);
+        assert_eq!(value["event_seq"], seq);
+        assert_eq!(value["waive"]["reason"], "known flake");
+        state.kernel.shutdown().await.unwrap();
+    }
+
+    struct FakeAdapter;
+
+    #[router::async_trait]
+    impl router::adapters::ProviderAdapter for FakeAdapter {
+        fn protocol(&self) -> &str {
+            "fake"
+        }
+
+        async fn complete(
+            &self,
+            _client: &router::adapters::HttpClient,
+            entry: &router::config::PoolEntry,
+            _api_key: Option<&str>,
+            _request: &router::adapters::ProviderRequest<'_>,
+        ) -> Result<router::adapters::CompletionResponse, router::ProviderError> {
+            Ok(router::adapters::CompletionResponse {
+                content: format!("done via {}", entry.name),
+                tool_calls: Vec::new(),
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                served_model: Some("entry-a-model".to_string()),
+                rate_limit: None,
+            })
+        }
+    }
+
+    struct FakeFetcher;
+
+    #[router::async_trait]
+    impl router::negotiator::ModelFetcher for FakeFetcher {
+        async fn fetch_models(
+            &self,
+            _client: &router::adapters::HttpClient,
+            entry: &router::config::PoolEntry,
+        ) -> Vec<router::negotiator::NegotiatedModel> {
+            vec![router::negotiator::NegotiatedModel {
+                id: format!("{}-model", entry.name),
+                provider: entry.name.clone(),
+                protocol: entry.protocol.clone(),
+                input_cost_per_m: Some(1.0),
+                output_cost_per_m: Some(2.0),
+                context_length: Some(128_000),
+                supports_tools: true,
+                supports_vision: true,
+                pricing_source: "advertised".to_string(),
+            }]
+        }
+
+        async fn check_ollama_liveness(
+            &self,
+            base_url: &str,
+        ) -> router::negotiator::OllamaLiveness {
+            router::negotiator::OllamaLiveness {
+                up: false,
+                base_url: base_url.to_string(),
+                models: Vec::new(),
+                checked_at_unix: 0,
+            }
+        }
+    }
+
+    fn fake_provider_state() -> AppState {
+        fake_provider_state_with_adapter(std::sync::Arc::new(FakeAdapter))
+    }
+
+    fn fake_provider_state_with_adapter(
+        adapter: std::sync::Arc<dyn router::adapters::ProviderAdapter>,
+    ) -> AppState {
+        let mut entry = router::config::generate_sample_config()
+            .pool
+            .into_iter()
+            .next()
+            .unwrap();
+        entry.name = "entry-a".to_string();
+        entry.protocol = "fake".to_string();
+        entry.base_url = "http://localhost".to_string();
+        entry.api_key = None;
+        entry.api_keys = vec!["key-a-value".to_string()];
+        entry.api_key_env = None;
+        entry.api_key_envs = Vec::new();
+        entry.key_aliases = [("key-a-value".to_string(), "key-a".to_string())]
+            .into_iter()
+            .collect();
+        entry.model = String::new();
+        let mut config = router::RouterConfig {
+            routing: router::RoutingConfig::default(),
+            pool: vec![entry],
+            local_classifier: None,
+            quotas: HashMap::new(),
+            quotas_from_file: HashSet::new(),
+        };
+        config.routing.ollama_first = false;
+        let service = router::service::RouterService::builder(config)
+            .ledger(router::ledger::Ledger::open(Some(std::path::Path::new(":memory:"))).unwrap())
+            .negotiator(router::ModelNegotiator::with_fetcher(std::sync::Arc::new(
+                FakeFetcher,
+            )))
+            .adapters(router::AdapterRegistry::new().with_adapter(adapter))
+            .state_json_path(None)
+            .build()
+            .unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "harness-kernel-api-b5-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let kernel = kernel::Kernel::builder(service.clone())
+            .home(home)
+            .build()
+            .unwrap();
+        AppState {
+            router: service,
+            kernel,
+            api_token: None,
+            default_workspace: PathBuf::from("."),
+            default_policy: tools::gate::PermissionPolicy::Ask,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            command_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Poll for the executor's pending approval card (prep
+    /// checkout card) — approval seeding through the real
+    /// command surface, since store() is read-only now.
+    async fn wait_pending_approval(state: &AppState, run_id: &str) -> ApprovalRow {
+        for _ in 0..200 {
+            if let Ok(Some(approval)) = state.kernel.store().pending_approval_for_run(run_id) {
+                return approval;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no pending approval for run {run_id}");
+    }
+
+    /// First completion proposes a required process that
+    /// fails (`false`); later completions finish. Seeds a
+    /// failed required process through the real executor.
+    struct RequiredProcessAdapter {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[router::async_trait]
+    impl router::adapters::ProviderAdapter for RequiredProcessAdapter {
+        fn protocol(&self) -> &str {
+            "fake"
+        }
+
+        async fn complete(
+            &self,
+            _client: &router::adapters::HttpClient,
+            _entry: &router::config::PoolEntry,
+            _api_key: Option<&str>,
+            _request: &router::adapters::ProviderRequest<'_>,
+        ) -> Result<router::adapters::CompletionResponse, router::ProviderError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let tool_calls = if call == 0 {
+                vec![agy_session::models::ToolCall {
+                    id: "call-1".to_string(),
+                    name: "run_process".to_string(),
+                    arguments_json: json!({
+                        "argv": ["false"],
+                        "required_for_completion": true,
+                    }),
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(router::adapters::CompletionResponse {
+                content: "done".to_string(),
+                tool_calls,
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                served_model: Some("entry-a-model".to_string()),
+                rate_limit: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn b5_cli_verify_last_mile_succeeded_verified() {
+        // B5 last mile: the exact cli-shaped --verify body,
+        // executed by a started kernel against a fake
+        // provider, reaches succeeded_verified — not just
+        // stored intact.
+        let state = fake_provider_state();
+        let repo = temp_workspace();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["config", "user.name", "test"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "initial"]);
+
+        let body = crate::cli_kernel::create_task_body(
+            &repo,
+            "do the thing",
+            None,
+            &["true".to_string()],
+            &[],
+            None,
+            Some("entry-a"),
+            "worktree",
+            None,
+            json!({}),
+            None,
+            json!({}),
+        )
+        .unwrap();
+        state.kernel.start().unwrap();
+        let resp = handle_create_task(AxumState(state.clone()), HeaderMap::new(), Json(body)).await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let run_id = value["run"]["id"].as_str().unwrap().to_string();
+
+        let mut final_status = String::new();
+        for _ in 0..300 {
+            let run = state.kernel.store().get_run(&run_id).unwrap().unwrap();
+            final_status = run.status.clone();
+            if kernel::model::run_is_terminal(&run.status)
+                || matches!(
+                    run.status.as_str(),
+                    "needs_attention" | "interrupted" | "waiting_approval"
+                )
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let events = state
+            .kernel
+            .store()
+            .events_after(0, Some(&run_id), 200)
+            .unwrap();
+        assert_eq!(
+            final_status,
+            "succeeded_verified",
+            "events: {:?}",
+            events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+        );
+        let verifications = state.kernel.store().verifications_for_run(&run_id).unwrap();
+        assert_eq!(verifications.len(), 1);
+        assert!(verifications[0].required);
+        state.kernel.shutdown().await.unwrap();
     }
 }

@@ -93,6 +93,18 @@ pub enum TaskCommands {
         #[arg(long)]
         direct: bool,
     },
+    /// Waive a failed required process so it no longer blocks
+    /// task success (explicit human act; recorded as a
+    /// process.required_waived event; the agent has no waive
+    /// surface). Replaying the same waive returns the
+    /// original record.
+    WaiveProcess {
+        task_id: String,
+        process_id: String,
+        /// Optional reason recorded on the waive event
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -214,10 +226,53 @@ fn daemon_token() -> Option<String> {
 }
 
 pub(crate) fn new_idempotency_key(supplied: Option<String>) -> String {
-    supplied
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty())
+    // Same normalization as the server: trimmed, capped at
+    // 200 chars, empty = generate (B4 residual).
+    crate::kernel_api::normalize_idempotency_key(supplied)
         .unwrap_or_else(|| format!("cli_{}", uuid::Uuid::new_v4()))
+}
+
+/// Waive request shape (pure, so the cli→api contract is
+/// testable without a daemon): explicit user action on the
+/// task's failed required process, reason optional. No
+/// idempotency key: the store waive itself is idempotent
+/// (replay returns the original record).
+pub(crate) fn waive_process_request(
+    task_id: &str,
+    process_id: &str,
+    reason: Option<&str>,
+) -> (String, Value) {
+    (
+        format!(
+            "/api/tasks/{}/processes/{}/waive",
+            seg(task_id),
+            seg(process_id)
+        ),
+        json!({ "reason": reason.map(str::trim).filter(|s| !s.is_empty()) }),
+    )
+}
+
+/// Decide request shape (pure): grant lifetime as a relative
+/// ttl the server turns into an absolute expiry, never a
+/// client-computed timestamp that changes per retry and
+/// defeats idempotent replay (B4 verdict 5).
+pub(crate) fn decide_body(
+    approve: bool,
+    scope: &str,
+    grant_expires_hours: u64,
+    note: Option<&str>,
+) -> Value {
+    let grant_ttl_ms = if approve && scope != "once" {
+        Some((grant_expires_hours as i64) * 60 * 60 * 1000)
+    } else {
+        None
+    };
+    json!({
+        "decision": if approve { "approve" } else { "deny" },
+        "scope": scope,
+        "note": note,
+        "grant_ttl_ms": grant_ttl_ms,
+    })
 }
 
 /// Percent-encode one path/query segment (ids and statuses are
@@ -530,7 +585,19 @@ pub async fn run_task_command(cmd: TaskCommands) -> anyhow::Result<()> {
                 body["grant_existing_checkout_write"] = json!(true);
             }
             let key = new_idempotency_key(idempotency_key);
-            let value = daemon_request_keyed("POST", "/api/tasks", Some(body), Some(&key)).await?;
+            let mut value =
+                daemon_request_keyed("POST", "/api/tasks", Some(body), Some(&key)).await?;
+            if grant_existing_checkout_write {
+                // Revoke stickiness, stated in the output:
+                // revoke wins; this flag is an explicit
+                // per-invocation re-grant.
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert(
+                        "grant_note".to_string(),
+                        json!("--grant-existing-checkout-write is an explicit per-invocation re-grant: revoking the checkout grant wins until a later explicit grant flag / ui --yes turn re-grants it"),
+                    );
+                }
+            }
             print_keyed(value, &key);
         }
         TaskCommands::List { status, direct } => {
@@ -557,6 +624,18 @@ pub async fn run_task_command(cmd: TaskCommands) -> anyhow::Result<()> {
                     &daemon_request("GET", &format!("/api/tasks/{}", seg(&task_id)), None).await?,
                 );
             }
+        }
+        TaskCommands::WaiveProcess {
+            task_id,
+            process_id,
+            reason,
+        } => {
+            // Explicit user waive through the daemon (auth
+            // token applies like every kernel mutation); no
+            // --direct path, waive is a recorded human act,
+            // not inspection.
+            let (path, body) = waive_process_request(&task_id, &process_id, reason.as_deref());
+            print_json(&daemon_request("POST", &path, Some(body)).await?);
         }
     }
     Ok(())
@@ -822,21 +901,16 @@ pub async fn run_approval_command(cmd: ApprovalCommands) -> anyhow::Result<()> {
             if grant_expires_hours == 0 || grant_expires_hours > 24 * 30 {
                 anyhow::bail!("--grant-expires-hours must be between 1 and {}", 24 * 30);
             }
-            let grant_expires_at_ms = if approve && scope != "once" {
-                Some(kernel::model::now_ms() + (grant_expires_hours as i64) * 60 * 60 * 1000)
-            } else {
-                None
-            };
             let key = new_idempotency_key(idempotency_key);
             let value = daemon_request_keyed(
                 "POST",
                 &format!("/api/approvals/{}/decision", seg(&approval_id)),
-                Some(json!({
-                    "decision": if approve { "approve" } else { "deny" },
-                    "scope": scope,
-                    "note": note,
-                    "grant_expires_at_ms": grant_expires_at_ms,
-                })),
+                Some(decide_body(
+                    approve,
+                    &scope,
+                    grant_expires_hours,
+                    note.as_deref(),
+                )),
                 Some(&key),
             )
             .await?;
@@ -963,7 +1037,44 @@ mod tests {
     #[test]
     fn idempotency_key_generated_or_kept() {
         assert_eq!(new_idempotency_key(Some("abc".into())), "abc");
+        assert_eq!(new_idempotency_key(Some("  abc  ".into())), "abc");
         assert!(new_idempotency_key(None).starts_with("cli_"));
         assert!(new_idempotency_key(Some("  ".into())).starts_with("cli_"));
+        // Capped like the server (200 chars + truncation mark).
+        assert!(new_idempotency_key(Some("x".repeat(500))).chars().count() == 200);
+    }
+
+    #[test]
+    fn waive_process_request_shape() {
+        let (path, body) = waive_process_request("task_1", "process_2", Some("  flake  "));
+        assert_eq!(path, "/api/tasks/task_1/processes/process_2/waive");
+        assert_eq!(body, json!({"reason": "flake"}));
+        // Reason optional; blank reason is no reason.
+        let (_, body) = waive_process_request("task_1", "process_2", None);
+        assert_eq!(body, json!({"reason": null}));
+        let (_, body) = waive_process_request("task_1", "process_2", Some("   "));
+        assert_eq!(body, json!({"reason": null}));
+        // Ids are segment-encoded, never path-shaping.
+        let (path, _) = waive_process_request("a/b", "c d", None);
+        assert_eq!(path, "/api/tasks/a%2Fb/processes/c%20d/waive");
+    }
+
+    #[test]
+    fn decide_body_sends_ttl_not_absolute_expiry() {
+        // B4: identical body on retry — no client timestamp.
+        let body = decide_body(true, "run", 24, Some("ok"));
+        assert_eq!(body["decision"], "approve");
+        assert_eq!(body["grant_ttl_ms"], 24 * 60 * 60 * 1000);
+        assert!(body.get("grant_expires_at_ms").is_none());
+        assert_eq!(body, decide_body(true, "run", 24, Some("ok")));
+        // Once/deny mint no grant: no ttl.
+        assert_eq!(
+            decide_body(true, "once", 24, None)["grant_ttl_ms"],
+            json!(null)
+        );
+        assert_eq!(
+            decide_body(false, "run", 24, None)["grant_ttl_ms"],
+            json!(null)
+        );
     }
 }

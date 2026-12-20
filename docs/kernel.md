@@ -32,16 +32,19 @@ silent behavior:
    a web turn creates an existing-checkout task with no silent
    grants. the first benign write/shell parks on one checkout
    approval card (capability + canonical checkout path, a
-   well-formed scope). "approve once for this run" covers
+   well-formed scope; prep parks before the first turn's
+   model work, including read-only turns, so the card is
+   answered once up front rather than mid-turn). "approve once for this run" covers
    benign write/patch/shell/process calls in that checkout for
    that run only. "always for this checkout (24h)" mints a
    recorded checkout grant (task/run NULL, capability + path,
    24h expiry) covering the same benign calls in that checkout
    across web turns/tasks until expiry/revoke — a typical
    edit+test turn is one card. destructive, external,
-   outside-workspace, secret, protected, unknown, keep-alive,
+   outside-workspace, secret, unknown, keep-alive,
    and process-kill calls are never covered by a checkout
-   grant and prompt per action. `harness ui --yes` is the
+   grant and prompt per action; protected-path writes are
+   denied outright, not carded. `harness ui --yes` is the
    explicit recorded form of the same grant: each web turn
    mints/reuses the 24h checkout grant for the session's
    checkout (source `web_ui_yes`, surfaced as
@@ -80,15 +83,72 @@ silent behavior:
 7. **checksum policy: refuse downgrade, record forward
    updates.** opening a database newer than the binary refuses
    (no older-binary writes against a migrated schema). a
-   migration checksum change is a recorded, deliberate update
-   to the migration registry, never a silent re-hash; corrupt
-   or mismatched checksums refuse to open.
+   migration checksum change whose schema still verifies is
+   auto-updated and recorded as an event (a deliberate
+   registry update, not a silent re-hash); a checksum
+   mismatch whose schema does not verify refuses to open.
 8. **shell gating = destructive-pattern + confinement, no
    sandbox claim.** shell runs with the user's access inside
    the workspace confinement and approval rules; destructive /
    external-side-effect patterns require approval. this is a
    tripwire plus confinement, explicitly not a sandbox, until
    a sandbox slice says otherwise.
+9. **failed required process: explicit user waive, or
+   supersede by rerun.** a required process that exited
+   nonzero / was killed / failed / is `interrupted_unknown`
+   blocks `succeeded_*` task-wide until either a later
+   required process exits 0 (supersede, spawn order) or a
+   human waives that specific process
+   (`POST /api/tasks/{id}/processes/{pid}/waive`,
+   `harness task waive-process <task> <process> [--reason …]`;
+   recorded `process.required_waived` event with actor +
+   optional reason, idempotent replay). the agent cannot
+   waive: no tool surface, and agent-ish actors refuse in the
+   store. no permanent brick, no silent bypass.
+10. **interpreter inline code cards on pattern match.**
+    `python -c` / `node -e` / `ruby -e` / `perl -e` (and
+    similar inline shapes) classify by payload: destructive,
+    secret, or network patterns card hash-bound and are never
+    checkout-grant-covered; benign inline code is allowed
+    under a checkout grant. script files (`python3 x.py`,
+    `bash script.sh`, `make`) and obfuscation are not
+    pattern-scanned — tripwire, not sandbox (default 8).
+11. **secret-like `@file` requires a card.** legacy mention
+    expansion cards each secret-like `@file` by path before
+    attaching; denial attaches nothing and names the path.
+    approve-always on that card covers that mention only,
+    never remembered. autocomplete does not name secret-like
+    or hardlink-to-secret files.
+12. **legacy MCP auto-trust: global user config only.**
+    legacy cli/tui loads only trusted global-user-config MCP
+    servers; workspace-configured servers never spawn, in
+    legacy or kernel. spawn cwd is checked outside the
+    workspace (config dir / home / temp candidates all
+    verified; no outside dir = refuse spawn).
+13. **`--yes` revoke stickiness: revoke wins.** revoking a
+    checkout grant stops covered calls immediately, including
+    mid-run (covered calls recheck grant/approval validity
+    per call). `--yes` / `--grant-existing-checkout-write`
+    is an explicit per-invocation re-grant and says so in
+    its output (`grant_note`); it does not silently undo a
+    revoke within a replayed request.
+14. **hardlink-to-secret: inode check.** on unix, read /
+    grep / glob / list / diff-preview / `@file` compare
+    dev+inode against secret-like files (same/parent dir,
+    known home locations, bounded workspace walk) so a
+    hardlink alias does not leak secret content. residuals:
+    non-unix name checks only; a secret source outside those
+    locations, or inside skipped dirs (`.git`, `target`,
+    `node_modules`), can be missed; check-then-read TOCTOU
+    stands.
+15. **watchdog / setsid: deferred, named.** a hung executor
+    heartbeats forever; there is no watchdog, so a wedged
+    run holds its lease until operator action. a `setsid`
+    grandchild escapes process-tree kill and can hold output
+    pipes past finalize (post-finalize output events are
+    suppressed). shutdown stays bounded and keeps the
+    instance lock on timeout rather than releasing it under
+    live work.
 
 ## trust model
 
@@ -131,8 +191,13 @@ silent behavior:
   24h). grants are revocable
   (`POST /api/grants/{id}/revoke`, `harness approval revoke`)
   and listable (`GET /api/grants` lists all incl. checkout
-  grants; `?task_id=&run_id=` scopes to that run plus checkout
-  grants covering its repo; `harness runs grants`).
+  grants; `?task_id=&run_id=` together scopes to that run
+  plus checkout grants covering its repo — a single param
+  is a named 400; `harness runs grants`). reusing an
+  identical checkout grant extends its expiry to the
+  requested expiry (capped at created + 30 days, recorded
+  `grant.expiry_extended`), so "24h" means 24h from the
+  latest explicit mint, not minutes left on an old grant.
   revocation is recorded in the event log. a narrower decided
   scope is enforced on the live pending call itself: the call
   executes under the decided scope and re-parks/denies if it
@@ -146,9 +211,10 @@ silent behavior:
   grant enables one; MCP-shaped tool calls in a kernel run
   are unknown tools. legacy cli/tui MCP is separate: only
   trusted global-user-config servers load, workspace-configured
-  servers do not spawn, and spawn cwd is never inside the
-  workspace (global servers run from their config dir,
-  otherwise home/temp) — so a relative command, `python -m`,
+  servers do not spawn, and spawn cwd is verified outside
+  the workspace (global servers run from their config dir,
+  otherwise home/temp — every candidate checked, including
+  the workspace=`/tmp` case; no outside dir refuses spawn) — so a relative command, `python -m`,
   or `npx` no longer resolves against repo-controlled files
   (behavior change, re-review B1: servers that relied on
   workspace cwd must use absolute paths). spawn env is
@@ -169,8 +235,14 @@ silent behavior:
   header on create/resume/queue/cancel/decision/message,
   process input/kill, and the web compat turn/approve/cancel,
   and echoes it. replay is checked before guards: a same-key
-  retry of a successful resume/web turn replays the original
-  result instead of 409ing on its own now-active run. process
+  retry of a successful create/resume/queue/decide/web turn
+  replays the original result instead of 409ing on its own
+  success (server-computed grant expiry and the
+  server-derived seed checkpoint are excluded from request
+  hashes; keys are trimmed, capped, empty = unkeyed).
+  duplicate/no-op commands report `event_seq: null`.
+  residual: a web-turn retry after restart still needs the
+  session loaded to rebuild the create request. process
   input/kill with a key record the command (input: byte count
   only, never the data) and replay without re-applying; same
   key with different input data conflicts. command responses
@@ -202,7 +274,12 @@ api: `/api/tasks`, `/api/tasks/{id}/runs`, `/api/runs`
 `/session` export), `/api/events` (+`/stream` sse replay),
 `/api/approvals` (+`/{id}/decision`), `/api/grants`
 (+`/{id}/revoke`), `/api/artifacts`, `/api/processes`,
-`/api/kernel/health`, `/api/kernel/recover/dry-run`. web ui
+`/api/kernel/health`, `/api/kernel/recover/dry-run`,
+`POST /api/tasks/{id}/processes/{pid}/waive` (default 9).
+unauthenticated `GET /health` is status-only
+(`{"ok":true,"status":"ok"}`; closed kernel = 503
+`status:"closed"`, no boot id / counts / router detail);
+authenticated `GET /api/health` carries the detail. web ui
 turns create kernel task+runs (turn_id = run_id) with
 `approval_mode: "per_action"` and no grants, or
 `"checkout_grant_24h"` with the recorded grant when one is
@@ -215,7 +292,8 @@ in metadata — not the full stream.
 
 cli: `harness task create|list|show`, `harness runs
 list|show|events|cancel|resume|message|grants|cleanup|
-export-session`, `harness approval list|decide|revoke`,
+export-session`, `harness task waive-process`,
+`harness approval list|decide|revoke`,
 `harness kernel health|recover --dry-run`. task create takes
 `--verify <shell>` / `--verify-argv '["cargo","test"]'`
 (repeatable), `--tier weak|standard|strong` (validated),
@@ -256,6 +334,7 @@ out-of-range values are named startup errors
 (`invalid kernel config in <path>: [kernel] <key> …`), never
 silent defaults. `verification_repair_loops` is global kernel
 config (default 1, 0 disables repair loops), not a per-task
-policy. kernel start failure refuses to serve; shutdown is
-awaited and its error surfaced; health reports
-`ok: false` / `status: "closed"` after shutdown.
+policy. kernel start failure refuses to serve; SIGTERM and SIGINT
+both run awaited kernel shutdown before exit (systemd stop
+included) and its error is surfaced; `/health` reports 503
+`status: "closed"` after shutdown.
