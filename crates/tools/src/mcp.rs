@@ -65,14 +65,26 @@ fn record_stderr_line(tail: &Arc<std::sync::Mutex<VecDeque<String>>>, raw: &[u8]
 /// PATH for a spawned server with cwd-relative entries removed:
 /// an empty entry, `.`, or a relative entry would let the
 /// workspace (or any cwd) shadow the approved command
-/// (re-review B1).
-fn sanitized_path_env(value: &str) -> String {
+/// (re-review B1). Absolute entries inside the workspace are
+/// dropped too (rereview2 B1 residual): a repo-controlled
+/// `bin/` on PATH shadows the approved command exactly like a
+/// relative entry does.
+fn sanitized_path_env(value: &str, workspace_root: Option<&Path>) -> String {
     let separator = if cfg!(windows) { ';' } else { ':' };
     value
         .split(separator)
         .filter(|entry| {
             let entry = entry.trim();
-            !entry.is_empty() && entry != "." && Path::new(entry).is_absolute()
+            if entry.is_empty() || entry == "." || !Path::new(entry).is_absolute() {
+                return false;
+            }
+            match workspace_root {
+                Some(workspace) => !crate::path_safety::path_inside(
+                    workspace,
+                    &crate::path_safety::resolve_tool_path(workspace, entry),
+                ),
+                None => true,
+            }
         })
         .collect::<Vec<_>>()
         .join(&separator.to_string())
@@ -240,6 +252,9 @@ pub struct McpSpawnOptions {
     /// allowlist. Config-declared env is never applied implicitly.
     pub env: HashMap<String, String>,
     pub request_timeout: Duration,
+    /// Workspace the server must not be able to shadow commands
+    /// from: absolute PATH entries inside it are dropped.
+    pub workspace_root: Option<PathBuf>,
 }
 
 impl Default for McpSpawnOptions {
@@ -247,6 +262,7 @@ impl Default for McpSpawnOptions {
         Self {
             env: HashMap::new(),
             request_timeout: DEFAULT_MCP_REQUEST_TIMEOUT,
+            workspace_root: None,
         }
     }
 }
@@ -284,7 +300,7 @@ impl McpProcessClient {
         for key in MCP_ENV_ALLOWLIST {
             if let Ok(value) = std::env::var(key) {
                 if *key == "PATH" {
-                    let sanitized = sanitized_path_env(&value);
+                    let sanitized = sanitized_path_env(&value, options.workspace_root.as_deref());
                     if !sanitized.is_empty() {
                         cmd.env(key, sanitized);
                     }
@@ -294,12 +310,24 @@ impl McpProcessClient {
             }
         }
         for (k, v) in &options.env {
-            cmd.env(k, v);
+            if k == "PATH" {
+                // An explicitly-passed PATH gets the same
+                // workspace shadowing check as the inherited one.
+                let sanitized = sanitized_path_env(v, options.workspace_root.as_deref());
+                if !sanitized.is_empty() {
+                    cmd.env(k, sanitized);
+                }
+            } else {
+                cmd.env(k, v);
+            }
         }
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("Failed to spawn MCP server '{}'", config.command))?;
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "Failed to spawn MCP server '{}'",
+                sanitize_mcp_text(&config.command)
+            )
+        })?;
 
         let stdin = child
             .stdin
@@ -589,19 +617,39 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn path_env_drops_absolute_entries_inside_workspace() {
+        // Rereview2 B1 residual: an absolute PATH entry into the
+        // workspace shadows the approved command like a relative
+        // one does.
+        let ws = std::env::temp_dir().join(format!("mcp-path-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("bin")).unwrap();
+        let value = format!(
+            "/usr/bin:{}:{}:/bin",
+            ws.join("bin").display(),
+            ws.display()
+        );
+        assert_eq!(sanitized_path_env(&value, Some(&ws)), "/usr/bin:/bin");
+        // Without a workspace bound the absolute entries stay
+        // (legacy spawn() callers pass no workspace).
+        assert!(sanitized_path_env(&value, None).contains("bin"));
+    }
+
     #[test]
     fn path_env_drops_cwd_relative_entries() {
         if cfg!(windows) {
             assert_eq!(
-                sanitized_path_env(r"C:\Windows;.;relative\bin;;C:\Tools"),
+                sanitized_path_env(r"C:\Windows;.;relative\bin;;C:\Tools", None),
                 r"C:\Windows;C:\Tools"
             );
         } else {
             assert_eq!(
-                sanitized_path_env("/usr/bin:.:relative/bin::/bin"),
+                sanitized_path_env("/usr/bin:.:relative/bin::/bin", None),
                 "/usr/bin:/bin"
             );
-            assert_eq!(sanitized_path_env(".:relative"), "");
+            assert_eq!(sanitized_path_env(".:relative", None), "");
         }
     }
 }

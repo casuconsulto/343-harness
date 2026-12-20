@@ -247,6 +247,7 @@ async fn mcp_spawn_env_allowlist_and_explicit_env_only() {
         McpSpawnOptions {
             env: explicit,
             request_timeout: Duration::from_secs(10),
+            workspace_root: None,
         },
     )
     .await
@@ -276,6 +277,7 @@ async fn hung_mcp_call_times_out() {
         McpSpawnOptions {
             env: HashMap::new(),
             request_timeout: Duration::from_secs(2),
+            workspace_root: None,
         },
     )
     .await

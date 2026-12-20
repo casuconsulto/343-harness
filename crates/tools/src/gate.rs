@@ -6,7 +6,8 @@
 
 use crate::path_safety::{
     builtin_risk, command_references_secret_or_protected, destructive_command, external_command,
-    path_inside, protected_write_reason, resolve_tool_path, resolved_path_is_secret_like,
+    is_hardlink_to_secret, path_inside, protected_write_reason, resolve_tool_path,
+    resolved_path_is_secret_like,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -218,7 +219,9 @@ impl PermissionGate {
             "read_file" | "list_dir" | "glob_search" | "grep_search" => {
                 let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
                 let resolved = resolve_tool_path(workspace_root, raw);
-                if resolved_path_is_secret_like(workspace_root, raw, &resolved) {
+                if resolved_path_is_secret_like(workspace_root, raw, &resolved)
+                    || is_hardlink_to_secret(workspace_root, &resolved)
+                {
                     if deny {
                         return GateEvaluation::denied(format!(
                             "secret-like read blocked by policy: {}",
@@ -264,7 +267,9 @@ impl PermissionGate {
                         None,
                     );
                 }
-                if resolved_path_is_secret_like(workspace_root, raw, &resolved) {
+                if resolved_path_is_secret_like(workspace_root, raw, &resolved)
+                    || is_hardlink_to_secret(workspace_root, &resolved)
+                {
                     if deny {
                         return GateEvaluation::denied(format!(
                             "secret-like write blocked by policy: {}",
@@ -310,10 +315,11 @@ impl PermissionGate {
                     args.get("argv")
                         .and_then(|v| v.as_array())
                         .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str())
-                                .collect::<Vec<_>>()
-                                .join(" ")
+                            crate::path_safety::shell_join_argv(
+                                &a.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect::<Vec<_>>(),
+                            )
                         })
                         .unwrap_or_default()
                 };
@@ -516,6 +522,40 @@ mod tests {
             "grep_search",
             json!({"pattern": ".", "path": "."}),
             &ws
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_to_secret_prompts_read_and_write() {
+        let ws = temp_workspace("hardlink");
+        std::fs::write(ws.join(".env"), "dummy=1\n").unwrap();
+        std::fs::hard_link(ws.join(".env"), ws.join("notes.txt")).unwrap();
+        std::fs::write(ws.join("plain.txt"), "hi\n").unwrap();
+        let gate = PermissionGate::new(PermissionPolicy::Ask);
+        assert!(needs_approval(
+            &gate,
+            "read_file",
+            json!({"path": "notes.txt"}),
+            &ws
+        ));
+        assert!(needs_approval(
+            &gate,
+            "write_file",
+            json!({"path": "notes.txt", "content": "x"}),
+            &ws
+        ));
+        assert!(!needs_approval(
+            &gate,
+            "read_file",
+            json!({"path": "plain.txt"}),
+            &ws
+        ));
+        // Deny policy blocks the alias outright.
+        let deny = PermissionGate::new(PermissionPolicy::Deny);
+        assert!(matches!(
+            deny.evaluate("read_file", &json!({"path": "notes.txt"}), &ws),
+            ApprovalRequirement::Denied(_)
         ));
     }
 

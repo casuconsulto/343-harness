@@ -1,6 +1,7 @@
 use crate::definition::{Tool, ToolExecutionResult};
 use crate::path_safety::{
     canonical_workspace, is_secret_like_path, resolve_tool_path, resolved_path_is_secret_like,
+    HardlinkSecretFilter,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -260,6 +261,7 @@ impl Tool for ListDirTool {
         }
 
         let ws_canonical = canonical_workspace(workspace_root);
+        let mut hardlinks = HardlinkSecretFilter::new(workspace_root, &resolved);
         let mut entries = Vec::new();
         for entry in WalkDir::new(&resolved)
             .max_depth(max_depth)
@@ -288,6 +290,10 @@ impl Tool for ListDirTool {
                     if is_secret_like_path(&rel.to_string_lossy()) {
                         return false;
                     }
+                }
+                // Hardlink aliases of secret files stay unlisted.
+                if hardlinks.is_alias(e.path()) {
+                    return false;
                 }
                 true
             })
@@ -355,6 +361,21 @@ mod tests {
         let result = ListDirTool.execute(json!({"path": ".docker"}), &ws).await;
         assert!(!result.output.contains("config.json"), "{}", result.output);
         assert!(result.output.contains("skipped"), "{}", result.output);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_dir_hides_hardlink_to_secret() {
+        let ws = temp_workspace("list-hardlink");
+        std::fs::write(ws.join(".env"), "dummy=1\n").unwrap();
+        std::fs::hard_link(ws.join(".env"), ws.join("notes.txt")).unwrap();
+        std::fs::write(ws.join("visible.txt"), "x").unwrap();
+        let result = ListDirTool
+            .execute(json!({"path": ".", "max_depth": 3}), &ws)
+            .await;
+        assert!(result.output.contains("visible.txt"), "{}", result.output);
+        assert!(!result.output.contains("notes.txt"), "{}", result.output);
+        assert!(!result.output.contains(".env"), "{}", result.output);
     }
 
     #[cfg(unix)]

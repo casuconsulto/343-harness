@@ -1057,7 +1057,6 @@ dependencies = [
  "chrono",
  "dirs",
  "libc",
- "regex",
  "router",
  "rusqlite",
  "serde",

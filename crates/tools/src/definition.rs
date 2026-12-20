@@ -96,6 +96,7 @@ fn first_line(text: &str) -> String {
 /// only. A destructive/external grant must pin the exact
 /// command hash it was approved for.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct GrantScope {
     #[serde(default)]
     pub tool_name: Option<String>,
@@ -478,6 +479,30 @@ mod grant_scope_tests {
             command_hash: command_hash.map(str::to_string),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn unknown_grant_scope_field_rejected() {
+        // Rereview2 M9: a typo'd field (`commnad_hash`) must be a
+        // named deserialization error, never silently dropped —
+        // dropping it narrows the decided scope without anyone
+        // noticing.
+        let typo = serde_json::json!({
+            "tool_name": "run_shell",
+            "risk_class": "destructive",
+            "commnad_hash": "abc"
+        });
+        let err = serde_json::from_value::<GrantScope>(typo).unwrap_err();
+        assert!(err.to_string().contains("commnad_hash"), "{err}");
+        // Known fields still parse, including all-default.
+        let ok: GrantScope = serde_json::from_value(serde_json::json!({
+            "capability": "existing_checkout_write",
+            "path": "/repo"
+        }))
+        .unwrap();
+        assert!(ok.is_checkout_scope());
+        let empty: GrantScope = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(empty.is_empty());
     }
 
     #[test]

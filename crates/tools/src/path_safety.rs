@@ -288,6 +288,223 @@ pub fn is_secret_like_path(path: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Hardlink-to-secret detection (rereview2 §1.1 residual, parent
+// default: close it). Name checks cannot see `notes.txt`
+// hardlinked to `.env`; identity comparison can. Unix only
+// (dev+inode); on other platforms this returns false and the
+// name checks are the whole boundary — documented residual.
+// ---------------------------------------------------------------------------
+
+/// (device, inode) identity of a file, unix only.
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// Link count > 1: the only case where a hardlink alias can
+/// exist, so single-link files (nearly everything) skip the scan.
+#[cfg(unix)]
+fn has_multiple_links(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.nlink() > 1)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn has_multiple_links(_path: &Path) -> bool {
+    false
+}
+
+/// Bound on the workspace scan collecting secret-file identities,
+/// so a huge tree cannot make every multi-link read walk it all.
+/// Same-directory/parent and known home locations are always
+/// checked regardless of the bound.
+const MAX_HARDLINK_SCAN_ENTRIES: usize = 50_000;
+
+/// Identities of secret-like files: the candidate's own directory
+/// and parent (cheap, always), known home secret locations, and
+/// a bounded workspace walk. The candidate itself is excluded by
+/// path so a secret-named file does not match itself here (the
+/// name checks already cover it; this fn answers "alias of a
+/// *differently-named* secret").
+pub fn secret_file_identities(
+    workspace: &Path,
+    candidate: &Path,
+) -> std::collections::HashSet<(u64, u64)> {
+    let mut identities = std::collections::HashSet::new();
+    if !cfg!(unix) {
+        return identities;
+    }
+    let candidate_abs = resolve_tool_path(workspace, &candidate.to_string_lossy());
+    let consider = |path: &Path,
+                    secret_named: bool,
+                    identities: &mut std::collections::HashSet<(u64, u64)>| {
+        if !secret_named {
+            return;
+        }
+        let abs = resolve_tool_path(workspace, &path.to_string_lossy());
+        if abs == candidate_abs {
+            return;
+        }
+        if let Some(id) = file_identity(path) {
+            identities.insert(id);
+        }
+    };
+    // Same directory + parent directory of the candidate.
+    let mut nearby_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = candidate_abs.parent() {
+        nearby_dirs.push(parent.to_path_buf());
+        if let Some(grandparent) = parent.parent() {
+            nearby_dirs.push(grandparent.to_path_buf());
+        }
+    }
+    let ws_canonical = canonical_workspace(workspace);
+    for dir in &nearby_dirs {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let secret_named = is_secret_like_path(&path.to_string_lossy())
+                    || path
+                        .strip_prefix(&ws_canonical)
+                        .map(|rel| is_secret_like_path(&rel.to_string_lossy()))
+                        .unwrap_or(false);
+                consider(&path, secret_named, &mut identities);
+            }
+        }
+    }
+    // Known home secret locations (a hardlink into the workspace
+    // from ~/.ssh etc. has no secret-named sibling in-tree).
+    if let Some(home) = dirs::home_dir() {
+        for rel in [
+            ".ssh/id_rsa",
+            ".ssh/id_ed25519",
+            ".ssh/id_ecdsa",
+            ".ssh/id_dsa",
+            ".aws/credentials",
+            ".docker/config.json",
+            ".kube/config",
+            ".netrc",
+            ".git-credentials",
+            ".npmrc",
+        ] {
+            let path = home.join(rel);
+            consider(&path, true, &mut identities);
+        }
+        // Any other file under ~/.ssh / ~/.gnupg.
+        for dir in [home.join(".ssh"), home.join(".gnupg")] {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    consider(&entry.path(), true, &mut identities);
+                }
+            }
+        }
+    }
+    // Bounded workspace walk for secret-named files elsewhere in
+    // the tree (e.g. `config/.env` aliased as `src/notes.txt`).
+    let ws = canonical_workspace(workspace);
+    let mut scanned = 0usize;
+    for entry in walkdir::WalkDir::new(&ws)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !(e.depth() > 0
+                && e.file_type().is_dir()
+                && (name.eq_ignore_ascii_case(".git")
+                    || name == "target"
+                    || name == "node_modules"))
+        })
+        .flatten()
+    {
+        scanned += 1;
+        if scanned > MAX_HARDLINK_SCAN_ENTRIES {
+            break;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let secret_named = path
+            .strip_prefix(&ws)
+            .map(|rel| is_secret_like_path(&rel.to_string_lossy()))
+            .unwrap_or(false);
+        consider(path, secret_named, &mut identities);
+    }
+    identities
+}
+
+/// True when `candidate` is a hardlink alias of a secret-like
+/// file (same dev+inode as a differently-named secret file).
+/// Cheap no-op for single-link files and non-unix.
+pub fn is_hardlink_to_secret(workspace: &Path, candidate: &Path) -> bool {
+    if !has_multiple_links(candidate) {
+        return false;
+    }
+    let Some(id) = file_identity(candidate) else {
+        return false;
+    };
+    secret_file_identities(workspace, candidate).contains(&id)
+}
+
+/// `is_hardlink_to_secret` against a pre-collected identity set,
+/// for walk filters that check many entries against one scan.
+/// The set must come from `secret_file_identities` with a
+/// candidate that is not itself one of the walked entries being
+/// tested for aliasing a secret name (walk callers pass the walk
+/// root; secret-named entries are filtered by name anyway).
+pub fn is_hardlink_to_secret_in(
+    candidate: &Path,
+    secret_ids: &std::collections::HashSet<(u64, u64)>,
+) -> bool {
+    if secret_ids.is_empty() || !has_multiple_links(candidate) {
+        return false;
+    }
+    file_identity(candidate)
+        .map(|id| secret_ids.contains(&id))
+        .unwrap_or(false)
+}
+
+/// Lazy hardlink-alias filter for directory walks (grep/glob/
+/// list): the secret-identity scan runs only when the walk first
+/// meets a multi-link file, so ordinary trees pay one stat per
+/// file and nothing more.
+pub struct HardlinkSecretFilter {
+    workspace: PathBuf,
+    root: PathBuf,
+    secret_ids: Option<std::collections::HashSet<(u64, u64)>>,
+}
+
+impl HardlinkSecretFilter {
+    pub fn new(workspace: &Path, root: &Path) -> Self {
+        Self {
+            workspace: workspace.to_path_buf(),
+            root: root.to_path_buf(),
+            secret_ids: None,
+        }
+    }
+
+    pub fn is_alias(&mut self, candidate: &Path) -> bool {
+        if !has_multiple_links(candidate) {
+            return false;
+        }
+        let ids = self
+            .secret_ids
+            .get_or_insert_with(|| secret_file_identities(&self.workspace, &self.root));
+        is_hardlink_to_secret_in(candidate, ids)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Command classification (review M1). Tokenized, not substring: flag
 // bundles, long flags, pipelines, and program basenames are parsed
 // so `rm -fr`, `rm --recursive --force`, `git clean -fxd`, and
@@ -926,6 +1143,215 @@ fn token_is_secret_or_protected(token: &str) -> bool {
         .any(|pair| (pair[0] == ".agents" || pair[0] == ".gemini") && pair[1] == "mcp_config.json")
 }
 
+/// Inline-code payload of an interpreter invocation
+/// (`python3 -c …`, `node -e …`, `ruby -e …`, `perl -e …`,
+/// `php -r …`, …), if any. A script-file argument is not inline
+/// code (`python3 script.py` stays benign-classified; the
+/// tripwire-not-sandbox residual), so scanning stops at the
+/// first positional for flag-driven interpreters.
+fn inline_code_payload(program: &str, args: &[String]) -> Option<String> {
+    // Flags that take the payload as the next token (or attached).
+    let payload_flags: &[&str] = match program {
+        "python" | "python3" | "python2" | "py" => &["-c"],
+        "node" | "nodejs" | "bun" => &["-e", "--eval", "-p", "--print"],
+        "deno" => &["-e", "--eval"],
+        "ruby" | "perl" => &["-e", "-E"],
+        "php" => &["-r"],
+        "lua" | "rscript" | "julia" | "groovy" | "scala" | "osascript" => &["-e", "--eval"],
+        _ => return None,
+    };
+    if program == "deno" && args.first().map(|a| a.as_str()) == Some("eval") {
+        let payload = args[1..].join(" ");
+        return (!payload.is_empty()).then_some(payload);
+    }
+    // Flags taking a separate value token, so their value is not
+    // mistaken for the script positional.
+    let value_flags: &[&str] = match program {
+        "python" | "python3" | "python2" | "py" => &["-W", "-X"],
+        "node" | "nodejs" | "bun" | "ruby" => &["-r", "--require", "-I"],
+        "perl" => &["-I", "-M"],
+        _ => &[],
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if value_flags.contains(&arg.as_str()) {
+            i += 2;
+            continue;
+        }
+        if payload_flags.contains(&arg.as_str()) {
+            return args.get(i + 1).cloned();
+        }
+        // `--eval=<code>` long form.
+        for flag in payload_flags {
+            if let Some(rest) = arg.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+                return Some(rest.to_string());
+            }
+        }
+        // Attached short form (`-cprint(1)`) and bundles ending
+        // in the payload flag (`python -Bc …`, `perl -ne …`).
+        if let Some(bundle) = arg.strip_prefix('-') {
+            if !bundle.starts_with('-') && !bundle.is_empty() {
+                for flag in payload_flags {
+                    if let Some(short) = flag.strip_prefix('-').filter(|f| f.len() == 1) {
+                        if bundle == short {
+                            return args.get(i + 1).cloned();
+                        }
+                        if let Some(rest) = bundle.strip_prefix(short) {
+                            return Some(rest.to_string());
+                        }
+                        if bundle.ends_with(short) {
+                            return args.get(i + 1).cloned();
+                        }
+                    }
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if arg.starts_with("--") {
+            // Other long flags (`--max-old-space-size=…`) do not
+            // end the search for an inline payload.
+            i += 1;
+            continue;
+        }
+        // First positional is a script file; anything after it is
+        // the script's argv, not inline code.
+        break;
+    }
+    None
+}
+
+/// Classify an inline-code payload by pattern (parent default,
+/// rereview2 §2 interpreter residual): destructive / secret /
+/// network shapes card even though the interpreter invocation
+/// itself looks benign, so a checkout grant never covers them.
+/// Benign inline code (`print(1)`) classifies clean and stays
+/// grant-coverable. Tripwire, not a sandbox: obfuscation and
+/// script files are out of scope by design.
+fn inline_payload_class(payload: &str, depth: usize) -> CommandClass {
+    let mut class = CommandClass::default();
+    // Shell shapes embedded in the payload (`os.system('rm -rf
+    // /')` tokenizes to the rm it runs once quoted strings are
+    // split out by the command tokenizer).
+    if depth < MAX_CLASSIFY_DEPTH {
+        class.merge(classify_command(payload, depth + 1));
+    }
+    let lower = payload.to_lowercase();
+    // Secret/protected path references anywhere in the payload,
+    // including inside string literals (`open(".env")`,
+    // `open('.git/hooks/pre-commit','w')`).
+    for token in lower.split(|c: char| {
+        !(c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | '~' | '*'))
+    }) {
+        if !token.is_empty() && token_is_secret_or_protected(token) {
+            class.secret_or_protected = true;
+            break;
+        }
+    }
+    const SECRET_PATTERNS: &[&str] = &[
+        ".env",
+        "id_rsa",
+        "id_ed25519",
+        ".ssh/",
+        ".aws/",
+        ".docker/",
+        ".kube/",
+        ".gnupg/",
+        "credentials",
+        ".netrc",
+        "mcp_config",
+        ".git/hooks",
+        "os.environ",
+        "environ[",
+        "getenv",
+        "process.env",
+        "env[",
+        "$env:",
+        "api_key",
+        "apikey",
+        "private_key",
+    ];
+    if SECRET_PATTERNS.iter().any(|p| lower.contains(p)) {
+        class.secret_or_protected = true;
+    }
+    const DESTRUCTIVE_PATTERNS: &[&str] = &[
+        "rmtree",
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "shutil.",
+        "fs.rm",
+        "rmsync",
+        "rmdirsync",
+        "unlinksync",
+        "fileutils.rm",
+        "unlink(",
+        "unlink ",
+        "rmdir(",
+        "rmdir ",
+        "system(",
+        "popen",
+        "subprocess",
+        "child_process",
+        "execsync",
+        "spawnsync",
+        "exec(",
+        "eval(",
+        "os.exec",
+        "rm -rf",
+        "rm -fr",
+        "drop table",
+        "drop database",
+        "shred",
+        "mkfs",
+        "dd if=",
+        "remove-item",
+        "clear-content",
+    ];
+    if DESTRUCTIVE_PATTERNS.iter().any(|p| lower.contains(p)) {
+        class.destructive = true;
+    }
+    const NETWORK_PATTERNS: &[&str] = &[
+        "urllib",
+        "requests.",
+        "socket",
+        "http.client",
+        "fetch(",
+        "axios",
+        "net::http",
+        "open-uri",
+        "lwp::",
+        "io::socket",
+        "tcpsocket",
+        "http.get",
+        "https.get",
+        "net.connect",
+        "urlopen",
+        "curl ",
+        "wget ",
+        "file_get_contents",
+        "fsockopen",
+        "xmlhttprequest",
+        "websocket",
+        "smtplib",
+        "ftplib",
+        "aiohttp",
+        "httpx",
+        "net/http",
+        "git push",
+        "invoke-webrequest",
+        "invoke-restmethod",
+    ];
+    if NETWORK_PATTERNS.iter().any(|p| lower.contains(p)) {
+        class.external = true;
+    }
+    class
+}
+
 /// Classify one segment's tokens, recursing into nested command
 /// shapes: shell `-c` payloads, `eval`, `find -exec`/`-execdir`
 /// payloads, and `env -S` strings (re-review M1).
@@ -954,6 +1380,29 @@ fn classify_tokens(tokens: &[String], depth: usize) -> CommandClass {
     // Nested shell: bash/sh/zsh -c '...' classifies as its payload.
     if let Some(payload) = shell_dash_c_payload(&program, &args) {
         class.merge(classify_command(&payload, depth + 1));
+        // pwsh -Command payloads are inline code too: pattern-scan
+        // them (`Remove-Item -Recurse`, `$env:…`, web requests).
+        if matches!(program.as_str(), "pwsh" | "powershell") {
+            class.merge(inline_payload_class(&payload, depth + 1));
+        }
+    }
+    // Interpreter inline code: python3 -c / node -e / ruby -e /
+    // perl -e / php -r … with a destructive/secret/network
+    // payload cards; benign inline code stays grant-coverable
+    // (rereview2 §2, parent default).
+    if let Some(payload) = inline_code_payload(&program, &args) {
+        class.merge(inline_payload_class(&payload, depth));
+    }
+    // Interpreter reading code from stdin (`python3 -`): the code
+    // is not in the command text, but any payload-shaped tokens
+    // that are (heredoc bodies tokenize as later segments, handled
+    // in classify_command) still scan.
+    if matches!(
+        program.as_str(),
+        "python" | "python3" | "node" | "ruby" | "perl" | "php" | "lua"
+    ) && args.iter().any(|a| a == "-")
+    {
+        class.merge(inline_payload_class(&args.join(" "), depth));
     }
     // eval '...' / eval rm -rf /: the joined args are the command.
     if program == "eval" && !args.is_empty() {
@@ -1040,7 +1489,47 @@ fn classify_command(command: &str, depth: usize) -> CommandClass {
             }
         }
     }
+    // Heredoc into an interpreter (`python3 <<EOF … EOF`): the
+    // body is inline code, so pattern-scan the whole command
+    // text the same way as a `-c` payload.
+    if command.contains("<<")
+        && segments.iter().any(|seg| {
+            program_and_args(&seg.tokens)
+                .map(|(program, _)| {
+                    matches!(
+                        program.as_str(),
+                        "python" | "python3" | "node" | "ruby" | "perl" | "php" | "lua"
+                    )
+                })
+                .unwrap_or(false)
+        })
+    {
+        class.merge(inline_payload_class(command, depth));
+    }
     class
+}
+
+/// Join an argv array into a command string with shell quoting,
+/// so classification sees the same token boundaries execution
+/// will: `["python3","-c","import shutil; shutil.rmtree('x')"]`
+/// must not flatten to a string whose `-c` payload reads as just
+/// `import` (rereview2 interpreter inline-code shapes).
+pub fn shell_join_argv(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && arg.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | ',' | '@' | '%' | '+')
+                })
+            {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// True for destructive command shapes (recursive force delete,
@@ -1325,6 +1814,126 @@ mod tests {
         assert!(command_references_secret_or_protected("grep -r . ."));
         assert!(command_references_secret_or_protected("grep -rn '.*' ."));
         assert!(command_references_secret_or_protected("rg ."));
+    }
+
+    #[test]
+    fn interpreter_inline_destructive_secret_network_trip() {
+        // Rereview2 §2 probe list + parent-default shapes.
+        for cmd in [
+            "python3 -c \"import shutil; shutil.rmtree('build')\"",
+            "python -c \"import os; os.system('ls')\"",
+            "python3 -c \"import subprocess; subprocess.run(['ls'])\"",
+            "python3 -Bc \"import os; os.remove('x')\"",
+            "node -e \"require('fs').rmSync('build',{recursive:true})\"",
+            "node --eval \"require('child_process').execSync('ls')\"",
+            "ruby -e \"require 'fileutils'; FileUtils.rm_rf('build')\"",
+            "perl -e \"unlink 'x'\"",
+            "perl -ne \"system('ls')\"",
+            "php -r \"unlink('x');\"",
+            "bash -c \"python3 -c \\\"import shutil; shutil.rmtree('x')\\\"\"",
+            "timeout 5 python3 -c \"import shutil; shutil.rmtree('x')\"",
+        ] {
+            assert!(destructive_command(cmd), "destructive: {cmd}");
+        }
+        for cmd in [
+            "python3 -c \"print(open('.env').read())\"",
+            "python3 -c \"import os; print(os.environ)\"",
+            "node -e \"console.log(process.env)\"",
+            "ruby -e \"puts File.read('.env')\"",
+            "perl -e \"open(F,'<','.env'); print <F>\"",
+            "python3 -c \"open('.git/hooks/pre-commit','w').write('x')\"",
+            "node -e \"require('fs').readFileSync('credentials.json')\"",
+        ] {
+            assert!(command_references_secret_or_protected(cmd), "secret: {cmd}");
+        }
+        for cmd in [
+            "python3 -c \"import urllib.request; urllib.request.urlopen('https://example.test')\"",
+            "python3 -c \"import requests; requests.post('https://example.test')\"",
+            "node -e \"fetch('https://example.test/x')\"",
+            "ruby -e \"require 'net/http'; Net::HTTP.get(URI('https://example.test'))\"",
+            "perl -e \"use LWP::UserAgent; LWP::UserAgent->new->get('https://example.test')\"",
+            "php -r \"file_get_contents('https://example.test');\"",
+        ] {
+            assert!(external_command(cmd), "external: {cmd}");
+        }
+        // Heredoc body is inline code too.
+        assert!(destructive_command(
+            "python3 <<'EOF'\nimport shutil\nshutil.rmtree('build')\nEOF"
+        ));
+    }
+
+    #[test]
+    fn shell_join_argv_preserves_inline_payload_boundaries() {
+        let argv: Vec<String> = ["python3", "-c", "import shutil; shutil.rmtree('x')"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let joined = shell_join_argv(&argv);
+        assert!(destructive_command(&joined), "{joined}");
+        let benign: Vec<String> = ["python3", "-c", "print(1 + 1)"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(!destructive_command(&shell_join_argv(&benign)));
+    }
+
+    #[test]
+    fn interpreter_inline_benign_controls_do_not_trip() {
+        for cmd in [
+            "python3 -c \"print(1 + 1)\"",
+            "python -c \"import sys; print(sys.version)\"",
+            "python3 -c \"print(open('notes.txt').read())\"",
+            "node -e \"console.log('hi')\"",
+            "node --eval \"console.log(2)\"",
+            "ruby -e \"puts 'hi'\"",
+            "perl -e \"print qq(hi)\"",
+            "php -r \"echo 'hi';\"",
+            "python3 script.py",
+            "node script.js",
+            "bash script.sh",
+            "make clean-all",
+        ] {
+            assert!(!destructive_command(cmd), "destructive: {cmd}");
+            assert!(!external_command(cmd), "external: {cmd}");
+            assert!(
+                !command_references_secret_or_protected(cmd),
+                "secret: {cmd}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_to_secret_detected() {
+        let ws = std::env::temp_dir().join(format!("hardlink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("config")).unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join(".env"), "dummy=1\n").unwrap();
+        std::fs::hard_link(ws.join(".env"), ws.join("notes.txt")).unwrap();
+        // Cross-directory alias: secret in config/, alias in src/.
+        std::fs::write(ws.join("config/credentials.json"), "{}\n").unwrap();
+        std::fs::hard_link(ws.join("config/credentials.json"), ws.join("src/data.txt")).unwrap();
+        // Benign multi-link file: two innocent names.
+        std::fs::write(ws.join("a.txt"), "hi\n").unwrap();
+        std::fs::hard_link(ws.join("a.txt"), ws.join("b.txt")).unwrap();
+        // Single-link benign file.
+        std::fs::write(ws.join("single.txt"), "hi\n").unwrap();
+
+        assert!(is_hardlink_to_secret(&ws, &ws.join("notes.txt")));
+        assert!(is_hardlink_to_secret(&ws, &ws.join("src/data.txt")));
+        assert!(!is_hardlink_to_secret(&ws, &ws.join("a.txt")));
+        assert!(!is_hardlink_to_secret(&ws, &ws.join("b.txt")));
+        assert!(!is_hardlink_to_secret(&ws, &ws.join("single.txt")));
+        // The secret-named file itself is not its own alias.
+        assert!(!is_hardlink_to_secret(&ws, &ws.join(".env")));
+
+        // Walk filter agrees.
+        let mut filter = HardlinkSecretFilter::new(&ws, &ws);
+        assert!(filter.is_alias(&ws.join("notes.txt")));
+        assert!(filter.is_alias(&ws.join("src/data.txt")));
+        assert!(!filter.is_alias(&ws.join("b.txt")));
+        assert!(!filter.is_alias(&ws.join("single.txt")));
     }
 
     #[test]

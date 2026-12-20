@@ -21,8 +21,8 @@ use tools::path_safety;
 
 pub use path_safety::{
     builtin_risk, canonical_workspace, command_references_secret_or_protected, destructive_command,
-    external_command, is_secret_like_path, normalize_lexically, path_inside,
-    protected_write_reason, resolve_tool_path,
+    external_command, is_hardlink_to_secret, is_secret_like_path, normalize_lexically, path_inside,
+    protected_write_reason, resolve_tool_path, resolved_path_is_secret_like,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,7 +105,12 @@ pub fn classify(
         "read_file" | "list_dir" | "glob_search" | "grep_search" => {
             let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             let resolved = resolve_tool_path(workspace, raw);
-            if is_secret_like_path(raw) || is_secret_like_path(&resolved.to_string_lossy()) {
+            // Secret-like by name, or a hardlink alias of a
+            // secret-like file (name checks cannot see the alias;
+            // rereview2 §1.1, parent default).
+            if resolved_path_is_secret_like(workspace, raw, &resolved)
+                || is_hardlink_to_secret(workspace, &resolved)
+            {
                 return approve(
                     format!("{} secret-like path {}", tool_name, raw),
                     "read",
@@ -145,7 +150,11 @@ pub fn classify(
             if let Some(reason) = protected_write_reason(workspace, &resolved) {
                 return PolicyDecision::Deny(format!("{}: {}", reason, raw));
             }
-            if is_secret_like_path(raw) || is_secret_like_path(&resolved.to_string_lossy()) {
+            // Writing through a hardlink alias overwrites the
+            // secret file itself, so it cards as a secret write.
+            if resolved_path_is_secret_like(workspace, raw, &resolved)
+                || is_hardlink_to_secret(workspace, &resolved)
+            {
                 return approve(
                     format!("{} secret-like path {}", tool_name, raw),
                     "workspace_write",
@@ -204,10 +213,11 @@ pub fn classify(
                 args.get("argv")
                     .and_then(|v| v.as_array())
                     .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
+                        path_safety::shell_join_argv(
+                            &a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect::<Vec<_>>(),
+                        )
                     })
                     .unwrap_or_default()
             };
@@ -657,6 +667,172 @@ mod tests {
         assert!(!grant_covers(&[century], &requested, 1000));
         let expired = row(checkout, Some(500), 0);
         assert!(!grant_covers(&[expired], &requested, 1000));
+    }
+
+    #[test]
+    fn interpreter_inline_payloads_card_benign_inline_grant_covered() {
+        // Rereview2 §2 / parent default: inline code with a
+        // destructive/secret/network payload cards with a
+        // hash-bound scope a checkout grant never covers; benign
+        // inline code classifies as ordinary process work the
+        // checkout grant does cover.
+        let ws = temp_workspace("inline");
+        let checkout_grant = GrantRow {
+            id: "grant_checkout".into(),
+            task_id: None,
+            run_id: None,
+            scope: GrantScope {
+                capability: Some("existing_checkout_write".into()),
+                path: Some(canonical_workspace(&ws).display().to_string()),
+                ..Default::default()
+            },
+            source: "approval".into(),
+            approval_id: None,
+            expires_at_ms: Some(24 * 60 * 60 * 1000),
+            revoked_at_ms: None,
+            created_at_ms: 0,
+        };
+        for (command, risk) in [
+            (
+                "python3 -c \"import shutil; shutil.rmtree('build')\"",
+                "destructive",
+            ),
+            ("python3 -c \"import os; os.system('ls')\"", "destructive"),
+            (
+                "node -e \"require('fs').rmSync('build',{recursive:true})\"",
+                "destructive",
+            ),
+            ("ruby -e \"FileUtils.rm_rf('build')\"", "destructive"),
+            ("perl -e \"unlink 'x'\"", "destructive"),
+            ("python3 -c \"print(open('.env').read())\"", "secret_read"),
+            (
+                "python3 -c \"import urllib.request; urllib.request.urlopen('https://example.test')\"",
+                "external",
+            ),
+            ("node -e \"fetch('https://example.test')\"", "external"),
+        ] {
+            let d = classify(
+                "run_shell",
+                &serde_json::json!({"command": command}),
+                &ws,
+                WorkspaceMode::ExistingCheckout,
+                &knowledge_for("run_shell"),
+            );
+            match d {
+                PolicyDecision::NeedsApproval {
+                    risk_class, scope, ..
+                } => {
+                    assert_eq!(risk_class, risk, "{command}");
+                    assert_eq!(scope.command_hash, Some(command_hash(command)));
+                    assert!(scope.capability.is_none(), "{command}: {scope:?}");
+                    assert!(
+                        !grant_covers(&[checkout_grant.clone()], &scope, 1000),
+                        "checkout grant must not cover {command}"
+                    );
+                }
+                other => panic!("{command}: {other:?}"),
+            }
+        }
+        // Benign inline: allowed in a worktree, and in an existing
+        // checkout it is ordinary process scope the checkout
+        // grant covers (no card once granted).
+        for command in [
+            "python3 -c \"print(1 + 1)\"",
+            "node -e \"console.log('hi')\"",
+            "ruby -e \"puts 'hi'\"",
+        ] {
+            let d = classify(
+                "run_shell",
+                &serde_json::json!({"command": command}),
+                &ws,
+                WorkspaceMode::Worktree,
+                &knowledge_for("run_shell"),
+            );
+            assert_eq!(d, PolicyDecision::Allow, "{command}");
+            let d = classify(
+                "run_shell",
+                &serde_json::json!({"command": command}),
+                &ws,
+                WorkspaceMode::ExistingCheckout,
+                &knowledge_for("run_shell"),
+            );
+            match d {
+                PolicyDecision::NeedsApproval { scope, .. } => {
+                    assert_eq!(scope.capability.as_deref(), Some("existing_checkout_write"));
+                    assert!(
+                        grant_covers(&[checkout_grant.clone()], &scope, 1000),
+                        "checkout grant must cover benign {command}"
+                    );
+                }
+                other => panic!("{command}: {other:?}"),
+            }
+        }
+        // run_process argv form classifies the same.
+        let d = classify(
+            "run_process",
+            &serde_json::json!({"argv": ["python3", "-c", "import shutil; shutil.rmtree('x')"]}),
+            &ws,
+            WorkspaceMode::ExistingCheckout,
+            &knowledge_for("run_process"),
+        );
+        assert!(
+            matches!(d, PolicyDecision::NeedsApproval { ref risk_class, .. } if risk_class == "destructive"),
+            "{d:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_to_secret_reads_and_writes_card() {
+        let ws = temp_workspace("hardlink");
+        std::fs::write(ws.join(".env"), "dummy=1\n").unwrap();
+        std::fs::hard_link(ws.join(".env"), ws.join("notes.txt")).unwrap();
+        std::fs::write(ws.join("plain.txt"), "hi\n").unwrap();
+        for (tool, args) in [
+            ("read_file", serde_json::json!({"path": "notes.txt"})),
+            (
+                "grep_search",
+                serde_json::json!({"pattern": ".", "path": "notes.txt"}),
+            ),
+            (
+                "write_file",
+                serde_json::json!({"path": "notes.txt", "content": "x"}),
+            ),
+            (
+                "patch_file",
+                serde_json::json!({"path": "notes.txt", "search": "a", "replace": "b"}),
+            ),
+        ] {
+            let d = classify(
+                tool,
+                &args,
+                &ws,
+                WorkspaceMode::Worktree,
+                &knowledge_for(tool),
+            );
+            assert!(
+                matches!(d, PolicyDecision::NeedsApproval { .. }),
+                "{tool} hardlink alias must card: {d:?}"
+            );
+        }
+        // Benign file and whole-workspace grep (traversal skips
+        // the alias) stay allowed.
+        let d = classify(
+            "read_file",
+            &serde_json::json!({"path": "plain.txt"}),
+            &ws,
+            WorkspaceMode::Worktree,
+            &knowledge_for("read_file"),
+        );
+        assert_eq!(d, PolicyDecision::Allow);
+        let d = classify(
+            "grep_search",
+            &serde_json::json!({"pattern": ".", "path": "."}),
+            &ws,
+            WorkspaceMode::Worktree,
+            &knowledge_for("grep_search"),
+        );
+        assert_eq!(d, PolicyDecision::Allow);
     }
 
     #[test]

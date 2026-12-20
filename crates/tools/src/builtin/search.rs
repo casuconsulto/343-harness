@@ -1,6 +1,7 @@
 use crate::definition::{Tool, ToolExecutionResult};
 use crate::path_safety::{
     canonical_workspace, is_secret_like_path, resolve_tool_path, resolved_path_is_secret_like,
+    HardlinkSecretFilter,
 };
 use async_trait::async_trait;
 use regex::Regex;
@@ -61,9 +62,10 @@ impl Tool for GlobSearchTool {
         };
 
         let mut matches = Vec::new();
+        let mut hardlinks = HardlinkSecretFilter::new(workspace_root, &start_dir);
         for entry in WalkDir::new(&start_dir)
             .into_iter()
-            .filter_entry(|e| walk_entry_allowed(workspace_root, e))
+            .filter_entry(|e| walk_entry_allowed(workspace_root, e, &mut hardlinks))
             .flatten()
         {
             if entry.file_type().is_file() {
@@ -134,9 +136,10 @@ impl Tool for GrepSearchTool {
         let mut matches = Vec::new();
         let max_matches = 100;
 
+        let mut hardlinks = HardlinkSecretFilter::new(workspace_root, &start_dir);
         for entry in WalkDir::new(&start_dir)
             .into_iter()
-            .filter_entry(|e| walk_entry_allowed(workspace_root, e))
+            .filter_entry(|e| walk_entry_allowed(workspace_root, e, &mut hardlinks))
             .flatten()
         {
             if entry.file_type().is_file() {
@@ -215,7 +218,11 @@ fn entry_is_secret(workspace_root: &Path, entry_path: &Path) -> bool {
 /// WalkDir filter shared by glob/grep: never descend into or read
 /// secret-like paths, .git internals, build/vendor trees, or
 /// symlinks (slice-1 review H3).
-fn walk_entry_allowed(workspace_root: &Path, entry: &walkdir::DirEntry) -> bool {
+fn walk_entry_allowed(
+    workspace_root: &Path,
+    entry: &walkdir::DirEntry,
+    hardlinks: &mut HardlinkSecretFilter,
+) -> bool {
     if entry.depth() == 0 {
         return true;
     }
@@ -226,7 +233,13 @@ fn walk_entry_allowed(workspace_root: &Path, entry: &walkdir::DirEntry) -> bool 
     if name.eq_ignore_ascii_case(".git") || name == "target" || name == "node_modules" {
         return false;
     }
-    !entry_is_secret(workspace_root, entry.path())
+    if entry_is_secret(workspace_root, entry.path()) {
+        return false;
+    }
+    // A hardlink alias of a secret file (`notes.txt` -> `.env`
+    // inode) is skipped like the secret itself; naming it
+    // directly cards at the policy/gate layer instead.
+    !hardlinks.is_alias(entry.path())
 }
 
 fn resolve_path(root: &Path, p: &str) -> PathBuf {
@@ -372,6 +385,26 @@ mod tests {
             "{}",
             result.output
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_and_glob_skip_hardlink_to_secret() {
+        let ws = temp_workspace("hardlink");
+        std::fs::write(ws.join(".env"), "needle secret\n").unwrap();
+        std::fs::hard_link(ws.join(".env"), ws.join("notes.txt")).unwrap();
+        std::fs::write(ws.join("visible.txt"), "needle visible\n").unwrap();
+        let result = GrepSearchTool
+            .execute(json!({"pattern": "needle", "path": "."}), &ws)
+            .await;
+        assert!(result.output.contains("visible.txt"), "{}", result.output);
+        assert!(!result.output.contains("notes.txt"), "{}", result.output);
+        assert!(!result.output.contains("secret"), "{}", result.output);
+        let result = GlobSearchTool
+            .execute(json!({"pattern": "*.txt", "path": "."}), &ws)
+            .await;
+        assert!(result.output.contains("visible.txt"), "{}", result.output);
+        assert!(!result.output.contains("notes.txt"), "{}", result.output);
     }
 
     #[tokio::test]

@@ -125,12 +125,11 @@ impl ToolRegistry {
         for descriptor in discover_mcp_servers(workspace_root) {
             warn!(
                 "MCP server '{}' discovered from {:?} config {} but not spawned: \
-                 explicit trust approval required (command: {} {:?})",
+                 explicit trust approval required ({})",
                 descriptor.name,
                 descriptor.source,
                 descriptor.config_path.display(),
-                descriptor.config.command,
-                descriptor.config.args
+                redacted_command_summary(&descriptor.config.command, &descriptor.config.args)
             );
         }
     }
@@ -181,13 +180,27 @@ impl ToolRegistry {
         let options = McpSpawnOptions {
             env: approval.env.clone(),
             request_timeout: approval.request_timeout,
+            workspace_root: Some(workspace_root.to_path_buf()),
         };
         // Never spawn with cwd = the (untrusted) workspace: a
         // relative command, `python -m`, or `npx` would resolve
         // against repo-controlled files, which no approval bound
         // (re-review B1). Global-config servers run from their
         // config dir; everything else from a neutral dir.
-        let spawn_cwd = mcp_spawn_cwd(descriptor, workspace_root);
+        let Some(spawn_cwd) = mcp_spawn_cwd(descriptor, workspace_root) else {
+            // No directory outside the workspace exists to spawn
+            // from (workspace is the filesystem root): refuse
+            // rather than spawn inside the workspace.
+            warn!(
+                "Refusing to spawn MCP server '{}': no spawn cwd outside the workspace",
+                descriptor.name
+            );
+            report.failed_servers.push((
+                descriptor.name.clone(),
+                "no spawn cwd outside the workspace".to_string(),
+            ));
+            return;
+        };
         let client =
             match McpProcessClient::spawn_with_options(&descriptor.config, &spawn_cwd, options)
                 .await
@@ -393,34 +406,68 @@ impl ToolRegistry {
     }
 }
 
+/// Bounded, redacted one-line summary of an MCP command for
+/// logs: the command pattern-redacted and truncated, args
+/// counted but never logged (an arg can be a bare secret value
+/// no pattern recognizes; rereview2 redaction residual).
+fn redacted_command_summary(command: &str, args: &[String]) -> String {
+    let redacted = router::ledger::redact_secret_patterns(command);
+    let bounded: String = redacted.chars().take(120).collect();
+    format!("command: {bounded} ({} args, not logged)", args.len())
+}
+
 /// Working directory for an MCP server spawn. Never inside the
 /// workspace (re-review B1): cwd is an implicit code-loading path
 /// for relative commands, `python -m`, and `npx`, and the
 /// workspace is repo-controlled. A global-config server runs
 /// from its own config directory (the user's, outside the
-/// workspace); any other server runs from the home directory, or
-/// the system temp dir when home is inside the workspace.
-fn mcp_spawn_cwd(descriptor: &McpServerDescriptor, workspace_root: &Path) -> PathBuf {
-    let outside_workspace = |candidate: &Path| -> bool {
-        candidate.is_dir()
-            && !path_inside(
-                workspace_root,
-                &resolve_tool_path(workspace_root, &candidate.to_string_lossy()),
-            )
-    };
+/// workspace); any other server runs from the first candidate
+/// outside the workspace among home, config/data dirs, the
+/// system temp dir, and the workspace's own ancestors — the
+/// temp fallback is checked like every other candidate, so a
+/// workspace of `/tmp` does not put cwd back inside it
+/// (rereview2 B1 residual). None when no outside directory
+/// exists (workspace is the filesystem root); the caller
+/// refuses to spawn rather than spawn inside.
+fn mcp_spawn_cwd(descriptor: &McpServerDescriptor, workspace_root: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if descriptor.source == McpServerSource::GlobalUserConfig {
         if let Some(config_dir) = descriptor.config_path.parent() {
-            if outside_workspace(config_dir) {
-                return config_dir.to_path_buf();
-            }
+            candidates.push(config_dir.to_path_buf());
         }
     }
     if let Some(home) = dirs::home_dir() {
-        if outside_workspace(&home) {
-            return home;
-        }
+        candidates.push(home);
     }
-    std::env::temp_dir()
+    if let Some(config) = dirs::config_dir() {
+        candidates.push(config);
+    }
+    if let Some(data) = dirs::data_dir() {
+        candidates.push(data);
+    }
+    candidates.push(std::env::temp_dir());
+    // Ancestors of the workspace are outside it by construction
+    // (parent of /tmp is /); this is the fallback that covers
+    // workspace=/tmp and workspace=$HOME shapes.
+    let mut ancestor = workspace_root.parent().map(|p| p.to_path_buf());
+    while let Some(dir) = ancestor {
+        ancestor = dir.parent().map(|p| p.to_path_buf());
+        candidates.push(dir);
+    }
+    mcp_spawn_cwd_from_candidates(workspace_root, &candidates)
+}
+
+fn mcp_spawn_cwd_from_candidates(workspace_root: &Path, candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|candidate| {
+            candidate.is_dir()
+                && !path_inside(
+                    workspace_root,
+                    &resolve_tool_path(workspace_root, &candidate.to_string_lossy()),
+                )
+        })
+        .cloned()
 }
 
 #[cfg(test)]
@@ -464,7 +511,7 @@ mod tests {
             McpServerSource::GlobalUserConfig,
             config_dir.join("mcp_config.json"),
         );
-        let cwd = mcp_spawn_cwd(&global, &ws);
+        let cwd = mcp_spawn_cwd(&global, &ws).unwrap();
         assert_eq!(cwd, config_dir);
         assert!(!path_inside(
             &ws,
@@ -479,7 +526,7 @@ mod tests {
             McpServerSource::WorkspaceConfig,
             agents.join("mcp_config.json"),
         );
-        let cwd = mcp_spawn_cwd(&workspace_cfg, &ws);
+        let cwd = mcp_spawn_cwd(&workspace_cfg, &ws).unwrap();
         assert_ne!(cwd, ws);
         assert!(
             !path_inside(&ws, &resolve_tool_path(&ws, &cwd.to_string_lossy())),
@@ -492,10 +539,50 @@ mod tests {
             McpServerSource::GlobalUserConfig,
             agents.join("mcp_config.json"),
         );
-        let cwd = mcp_spawn_cwd(&inside, &ws);
+        let cwd = mcp_spawn_cwd(&inside, &ws).unwrap();
         assert!(
             !path_inside(&ws, &resolve_tool_path(&ws, &cwd.to_string_lossy())),
             "spawn cwd {cwd:?} inside workspace {ws:?}"
         );
+    }
+
+    #[test]
+    fn mcp_spawn_cwd_temp_fallback_not_inside_workspace() {
+        // Rereview2 B1 residual: workspace = the temp dir itself
+        // must not make the temp fallback the spawn cwd.
+        let ws = std::env::temp_dir();
+        let descriptor = descriptor(
+            McpServerSource::WorkspaceConfig,
+            ws.join(".agents/mcp_config.json"),
+        );
+        let cwd = mcp_spawn_cwd(&descriptor, &ws).unwrap();
+        assert!(
+            !path_inside(&ws, &resolve_tool_path(&ws, &cwd.to_string_lossy())),
+            "spawn cwd {cwd:?} inside workspace {ws:?}"
+        );
+        // Candidate selection itself: inside candidates are
+        // skipped, and no outside candidate means None (refuse).
+        let base = temp_dir("candidates");
+        let inner = base.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        assert_eq!(mcp_spawn_cwd_from_candidates(&base, &[inner.clone()]), None);
+        assert_eq!(
+            mcp_spawn_cwd_from_candidates(&inner, &[inner.clone(), base.clone()]),
+            Some(base)
+        );
+    }
+
+    #[test]
+    fn command_summary_redacts_and_bounds() {
+        let dummy = "dummy-secret-value-123456";
+        let summary = redacted_command_summary(
+            &format!("server --api-key={dummy}"),
+            &[dummy.to_string(), "--flag".to_string()],
+        );
+        assert!(!summary.contains(dummy), "{summary}");
+        assert!(summary.contains("[redacted]"), "{summary}");
+        assert!(summary.contains("2 args, not logged"), "{summary}");
+        let long = redacted_command_summary(&"x".repeat(500), &[]);
+        assert!(long.chars().count() < 200, "{long}");
     }
 }
