@@ -139,11 +139,14 @@ silent behavior:
     grep / glob / list / diff-preview / `@file` compare
     dev+inode against secret-like files (same/parent dir,
     known home locations, bounded workspace walk) so a
-    hardlink alias does not leak secret content. residuals:
-    non-unix name checks only; a secret source outside those
-    locations, or inside skipped dirs (`.git`, `target`,
-    `node_modules`), can be missed; check-then-read TOCTOU
-    stands.
+    hardlink alias does not leak secret content. diff capture
+    scans identities without the `.git`/`target`/`node_modules`
+    skips (once per capture, lazy on multi-link, bounded;
+    an incomplete scan excludes multi-link files fail-closed).
+    residuals: non-unix name checks only; a secret source
+    outside those locations can be missed on the read path,
+    whose walk keeps the heavy-dir skips; check-then-read
+    TOCTOU stands.
 15. **watchdog / setsid: deferred, named.** a hung executor
     heartbeats forever; there is no watchdog, so a wedged
     run holds its lease until operator action. a `setsid`
@@ -154,9 +157,11 @@ silent behavior:
     drain gets at most 5s, then awaited kernel shutdown runs
     inside its 15s budget (20s outer guard) — worst-case
     stop 25s, inside `TimeoutStopSec=30` (deploy section
-    below). a second signal force-exits. kernel shutdown
-    keeps the instance lock on timeout rather than releasing
-    it under live work.
+    below). a second signal force-exits. on shutdown timeout
+    the daemon exits and the OS releases the instance flock,
+    so a systemd-restarted successor can open beside a
+    shutdown-timeout survivor — the lock does not stay held
+    under live work once the process is gone.
 
 ## trust model
 

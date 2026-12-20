@@ -2609,6 +2609,16 @@ fn checkout_authorization_valid(
             if approval.grant_id != auth.grant_id {
                 return false;
             }
+            // Unbackfillable provenance (spot re-review blocker
+            // 3): an approved row with a decided scope but no
+            // grant_id was a grant decision whose grant cannot
+            // be identified (pre-fix DB, decision event missing).
+            // Approve-once decisions persist no decided scope, so
+            // the shapes are distinguishable: fail closed and
+            // re-card instead of reading NULL as approve-once.
+            if auth.grant_id.is_none() && approval.decided_scope_json.is_some() {
+                return false;
+            }
         }
         _ => return false,
     }
@@ -4473,6 +4483,194 @@ mod tests {
             !checkout_authorization_valid(&store, &once_auth, &requested, now_ms() + 2_000,),
             "approve-once past approval expiry must card again"
         );
+    }
+
+    #[test]
+    fn pre_fix_db_grant_backfill_revoke_bites_and_unbackfillable_fails_closed() {
+        // Spot re-review blocker 3: approvals decided before
+        // approvals.grant_id existed must backfill from decision
+        // event payloads (fresh-mint and reused shapes), so a
+        // later revoke cards again instead of NULL reading as
+        // approve-once. A grant decision with no payload to
+        // backfill from fails closed; a true once decision
+        // (no decided scope) still authorizes.
+        use crate::redact::Redactor;
+        use crate::store::KernelStore;
+        let home =
+            std::env::temp_dir().join(format!("kernel-exec-backfill-{}", uuid::Uuid::new_v4()));
+        let store = KernelStore::open(&home, Redactor::default()).unwrap();
+        let mut req = CreateTaskRequest::new("backfill");
+        req.repo_path = Some("/tmp/checkout-backfill".to_string());
+        let created = store.create_task(&req, None, None, None).unwrap();
+        let checkout_scope = GrantScope {
+            capability: Some("existing_checkout_write".to_string()),
+            path: Some("/tmp/checkout-backfill".to_string()),
+            ..Default::default()
+        };
+        let requested = GrantScope {
+            tool_name: Some("write_file".to_string()),
+            risk_class: Some("workspace_write".to_string()),
+            path: Some("/tmp/checkout-backfill/file.txt".to_string()),
+            capability: Some("existing_checkout_write".to_string()),
+            ..Default::default()
+        };
+        let decide_checkout = |store: &KernelStore, summary: &str| {
+            let approval = store
+                .create_approval(
+                    &created.task.id,
+                    &created.run.id,
+                    None,
+                    "existing_checkout",
+                    summary,
+                    json!({}),
+                    &checkout_scope,
+                    Some(now_ms() + 3_600_000),
+                )
+                .unwrap();
+            store
+                .decide_approval(
+                    &approval.id,
+                    true,
+                    "human",
+                    None,
+                    Some(checkout_scope.clone()),
+                    "checkout",
+                    Some(now_ms() + 3_600_000),
+                )
+                .unwrap()
+        };
+        // Fresh mint, then reused grant (same scope).
+        let minted = decide_checkout(&store, "mint");
+        let reused = decide_checkout(&store, "reuse");
+        let grant_id = minted.grant_id.clone().expect("minted grant");
+        assert_eq!(reused.grant_id.as_deref(), Some(grant_id.as_str()));
+        // Unbackfillable: grant decision whose event will vanish.
+        let orphan_scope = GrantScope {
+            path: Some("/tmp/checkout-orphan".to_string()),
+            ..checkout_scope.clone()
+        };
+        let orphan = store
+            .create_approval(
+                &created.task.id,
+                &created.run.id,
+                None,
+                "existing_checkout",
+                "orphan",
+                json!({}),
+                &orphan_scope,
+                Some(now_ms() + 3_600_000),
+            )
+            .unwrap();
+        let orphan_decided = store
+            .decide_approval(
+                &orphan.id,
+                true,
+                "human",
+                None,
+                Some(orphan_scope.clone()),
+                "checkout",
+                Some(now_ms() + 3_600_000),
+            )
+            .unwrap();
+        assert!(orphan_decided.grant_id.is_some());
+        // True once decision.
+        let once = store
+            .create_approval(
+                &created.task.id,
+                &created.run.id,
+                None,
+                "existing_checkout",
+                "once",
+                json!({}),
+                &checkout_scope,
+                Some(now_ms() + 3_600_000),
+            )
+            .unwrap();
+        store
+            .decide_approval(&once.id, true, "human", None, None, "once", None)
+            .unwrap();
+
+        // Simulate the pre-fix DB: no grant_id column, old
+        // checksum, orphan decision event gone.
+        store.release_instance_lock();
+        drop(store);
+        {
+            let conn = rusqlite::Connection::open(home.join("kernel.sqlite3")).unwrap();
+            conn.execute_batch(&format!(
+                "ALTER TABLE approvals DROP COLUMN grant_id;
+                 UPDATE schema_migrations SET checksum = 'pre-fix';
+                 DELETE FROM events WHERE kind = 'tool.approved'
+                   AND json_extract(payload_json, '$.approval_id') = '{}';",
+                orphan.id
+            ))
+            .unwrap();
+        }
+        let store = KernelStore::open(&home, Redactor::default()).unwrap();
+        for (label, id) in [("minted", &minted.id), ("reused", &reused.id)] {
+            let row = store.get_approval(id).unwrap().unwrap();
+            assert_eq!(
+                row.grant_id.as_deref(),
+                Some(grant_id.as_str()),
+                "{label} approval backfilled from decision payload"
+            );
+            let auth = CheckoutAuthorization {
+                scope: checkout_scope.clone(),
+                approval_id: id.clone(),
+                grant_id: row.grant_id.clone(),
+            };
+            assert!(
+                checkout_authorization_valid(&store, &auth, &requested, now_ms()),
+                "{label} authorization valid before revoke"
+            );
+        }
+        // Revoke bites both backfilled shapes.
+        store.revoke_grant(&grant_id).unwrap();
+        for (label, id) in [("minted", &minted.id), ("reused", &reused.id)] {
+            let row = store.get_approval(id).unwrap().unwrap();
+            let auth = CheckoutAuthorization {
+                scope: checkout_scope.clone(),
+                approval_id: id.clone(),
+                grant_id: row.grant_id.clone(),
+            };
+            assert!(
+                !checkout_authorization_valid(&store, &auth, &requested, now_ms()),
+                "{label} authorization must card again after revoke"
+            );
+        }
+        // Unbackfillable: NULL grant_id + decided scope fails
+        // closed (re-card), never approve-once.
+        let orphan_row = store.get_approval(&orphan.id).unwrap().unwrap();
+        assert_eq!(orphan_row.grant_id, None);
+        assert!(orphan_row.decided_scope_json.is_some());
+        let orphan_auth = CheckoutAuthorization {
+            scope: orphan_scope,
+            approval_id: orphan.id.clone(),
+            grant_id: None,
+        };
+        let orphan_requested = GrantScope {
+            path: Some("/tmp/checkout-orphan/file.txt".to_string()),
+            ..requested.clone()
+        };
+        assert!(
+            !checkout_authorization_valid(&store, &orphan_auth, &orphan_requested, now_ms()),
+            "unbackfillable grant decision must fail closed"
+        );
+        // Once still authorizes on approval expiry alone.
+        let once_row = store.get_approval(&once.id).unwrap().unwrap();
+        assert_eq!(once_row.grant_id, None);
+        assert!(once_row.decided_scope_json.is_none());
+        let once_auth = CheckoutAuthorization {
+            scope: checkout_scope.clone(),
+            approval_id: once.id.clone(),
+            grant_id: None,
+        };
+        assert!(checkout_authorization_valid(
+            &store,
+            &once_auth,
+            &requested,
+            now_ms()
+        ));
+        store.release_instance_lock();
     }
 
     #[test]

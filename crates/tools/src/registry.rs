@@ -126,7 +126,7 @@ impl ToolRegistry {
             warn!(
                 "MCP server '{}' discovered from {:?} config {} but not spawned: \
                  explicit trust approval required ({})",
-                descriptor.name,
+                router::ledger::redact_secret_patterns(&descriptor.name),
                 descriptor.source,
                 descriptor.config_path.display(),
                 redacted_command_summary(&descriptor.config.command, &descriptor.config.args)
@@ -193,7 +193,7 @@ impl ToolRegistry {
             // rather than spawn inside the workspace.
             warn!(
                 "Refusing to spawn MCP server '{}': no spawn cwd outside the workspace",
-                descriptor.name
+                router::ledger::redact_secret_patterns(&descriptor.name)
             );
             report.failed_servers.push((
                 descriptor.name.clone(),
@@ -210,7 +210,8 @@ impl ToolRegistry {
                     let error = redacted_error_text(&e);
                     warn!(
                         "Could not start trusted MCP server '{}': {}",
-                        descriptor.name, error
+                        router::ledger::redact_secret_patterns(&descriptor.name),
+                        error
                     );
                     report.failed_servers.push((descriptor.name.clone(), error));
                     return;
@@ -222,7 +223,8 @@ impl ToolRegistry {
                 let error = redacted_error_text(&e);
                 warn!(
                     "Failed to list tools for MCP server '{}': {}",
-                    descriptor.name, error
+                    router::ledger::redact_secret_patterns(&descriptor.name),
+                    error
                 );
                 client.shutdown().await;
                 report.failed_servers.push((descriptor.name.clone(), error));
@@ -245,7 +247,10 @@ impl ToolRegistry {
                     server: descriptor.name.clone(),
                 },
             ) {
-                Ok(()) => info!("Registered MCP tool: {}", prefixed_name),
+                Ok(()) => info!(
+                    "Registered MCP tool: {}",
+                    router::ledger::redact_secret_patterns(&prefixed_name)
+                ),
                 Err(reason) => {
                     warn!(
                         "Rejected MCP tool '{}': {}",

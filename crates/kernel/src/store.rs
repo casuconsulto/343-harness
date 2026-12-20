@@ -751,10 +751,11 @@ impl KernelStore {
         // records the minted/reused grant per decision. Existing
         // DBs gain it here so the checksum-change verification
         // below sees the full current shape; fresh DBs get it
-        // from the migration literal. Schema version stays 1:
-        // the column is nullable and older rows read as None
-        // (approve-once/deny provenance unknown for pre-fix
-        // grant decisions — fresh DB preferred at deploy).
+        // from the migration literal. Schema version stays 1.
+        // Pre-fix decisions backfill grant_id from their decision
+        // event payload below (spot re-review blocker 3), so a
+        // carried DB is safe; fresh DB remains the deploy
+        // preference, not a requirement.
         let has_approvals: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='approvals')",
             [],
@@ -767,6 +768,47 @@ impl KernelStore {
                 .any(|c| c == "grant_id")
         {
             conn.execute_batch("ALTER TABLE approvals ADD COLUMN grant_id TEXT")?;
+        }
+        // Backfill grant provenance for approvals decided before
+        // the grant_id column existed (spot re-review blocker 3):
+        // the decision event payload already carried grant_id
+        // (minted and reused shapes alike), so copy it onto the
+        // row. Runs on every open, idempotent (only NULL rows),
+        // which also covers DBs a pre-backfill binary already
+        // migrated. Rows with no payload grant stay NULL; the
+        // executor fails closed for those when a decided scope
+        // says a grant decision happened (re-card, never
+        // approve-once by default).
+        let has_events: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='events')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_approvals && has_events {
+            let backfilled = conn.execute(
+                "UPDATE approvals SET grant_id = (
+                     SELECT json_extract(e.payload_json, '$.grant_id')
+                     FROM events e
+                     WHERE e.kind = 'tool.approved'
+                       AND json_valid(e.payload_json)
+                       AND json_extract(e.payload_json, '$.approval_id') = approvals.id
+                       AND typeof(json_extract(e.payload_json, '$.grant_id')) = 'text'
+                     ORDER BY e.seq DESC LIMIT 1)
+                 WHERE grant_id IS NULL AND status = 'approved'
+                   AND EXISTS (
+                     SELECT 1 FROM events e
+                     WHERE e.kind = 'tool.approved'
+                       AND json_valid(e.payload_json)
+                       AND json_extract(e.payload_json, '$.approval_id') = approvals.id
+                       AND typeof(json_extract(e.payload_json, '$.grant_id')) = 'text')",
+                [],
+            )?;
+            if backfilled > 0 {
+                tracing::info!(
+                    backfilled,
+                    "backfilled approvals.grant_id from decision event payloads"
+                );
+            }
         }
         let checksum = sha256_hex(MIGRATION_1.as_bytes());
         match recorded.iter().find(|(version, _)| *version == 1) {
@@ -1372,8 +1414,11 @@ impl KernelStore {
         }
         validate_create_request(req)?;
         if let Some(session_id) = &req.session_id {
-            if let Some(active) = live_run_for_session_tx(&tx, session_id)? {
-                return Err(session_conflict(session_id, &active));
+            // Stored session_id is pattern-redacted; conflict
+            // lookup uses the same form.
+            let stored_session = self.redactor.redact(session_id);
+            if let Some(active) = live_run_for_session_tx(&tx, &stored_session)? {
+                return Err(session_conflict(&stored_session, &active));
             }
         }
         let now = now_ms();
@@ -1402,9 +1447,9 @@ impl KernelStore {
                 idempotency_key,
                 req.title.as_deref().map(|t| self.redactor.redact(t)),
                 self.redactor.redact(&req.prompt),
-                req.source_kind,
+                self.redactor.redact(&req.source_kind),
                 req.source_ref.as_deref().map(|v| self.redactor.redact(v)),
-                req.repo_path,
+                req.repo_path.as_deref().map(|v| self.redactor.redact(v)),
                 repo_key,
                 req.workspace_mode.as_str(),
                 req.base_ref.as_deref().map(|v| self.redactor.redact(v)),
@@ -1422,7 +1467,7 @@ impl KernelStore {
                 run_id,
                 task_id,
                 req.priority,
-                req.session_id,
+                req.session_id.as_deref().map(|v| self.redactor.redact(v)),
                 base_commit,
                 routing_json,
                 budget_json,
@@ -1494,9 +1539,9 @@ impl KernelStore {
             None,
             json!({
                 "title": req.title,
-                "source_kind": req.source_kind,
-                "source_ref": req.source_ref,
-                "repo_path": req.repo_path,
+                "source_kind": self.redactor.redact(&req.source_kind),
+                "source_ref": req.source_ref.as_deref().map(|v| self.redactor.redact(v)),
+                "repo_path": req.repo_path.as_deref().map(|v| self.redactor.redact(v)),
                 "workspace_mode": req.workspace_mode.as_str(),
                 "base_ref": req.base_ref,
                 "base_commit": base_commit,
@@ -5378,6 +5423,9 @@ mod tests {
         let mut req = CreateTaskRequest::new("redact create");
         req.source_ref = Some(format!("https://example.invalid/{secret}"));
         req.base_ref = Some(format!("refs/heads/{secret}"));
+        req.source_kind = format!("kind-{secret}");
+        req.repo_path = Some(format!("/tmp/{secret}/repo"));
+        req.session_id = Some(format!("session-{secret}"));
         req.verification = vec![VerificationSpec {
             name: "check".to_string(),
             argv: vec!["run".to_string(), secret.to_string()],
@@ -5388,10 +5436,14 @@ mod tests {
         }];
         let created = store.create_task(&req, None, None, None).unwrap();
         let task = store.get_task(&created.task.id).unwrap().unwrap();
+        let run = store.get_run(&created.run.id).unwrap().unwrap();
         for (label, value) in [
             ("source_ref", task.source_ref.as_deref().unwrap_or_default()),
             ("base_ref", task.base_ref.as_deref().unwrap_or_default()),
             ("verification_json", task.verification_json.as_str()),
+            ("source_kind", task.source_kind.as_str()),
+            ("repo_path", task.repo_path.as_deref().unwrap_or_default()),
+            ("session_id", run.session_id.as_deref().unwrap_or_default()),
         ] {
             assert!(
                 !value.contains(secret),
