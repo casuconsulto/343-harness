@@ -1,4 +1,5 @@
 use crate::definition::{Tool, ToolExecutionResult};
+use crate::path_safety::PROCESS_ENV_ALLOWLIST;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -132,14 +133,21 @@ impl Tool for RunShellTool {
             .and_then(|v| v.as_u64())
             .unwrap_or(60);
         info!("Executing shell command in {:?}: {}", cwd_path, command_str);
-        let mut child = match Command::new(&shell_bin)
+        let mut command = Command::new(&shell_bin);
+        command
             .args(&shell_args)
             .current_dir(&cwd_path)
+            .env_clear()
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .spawn()
-        {
+            .kill_on_drop(true);
+        for key in PROCESS_ENV_ALLOWLIST {
+            if let Ok(value) = std::env::var(key) {
+                command.env(key, value);
+            }
+        }
+        let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) => return ToolExecutionResult::error(format!("Failed to spawn shell: {}", e)),
         };

@@ -13,6 +13,10 @@ impl Tool for ReadFileTool {
         "read_file"
     }
 
+    fn risk_class(&self) -> Option<&'static str> {
+        Some("read")
+    }
+
     fn description(&self) -> &str {
         "Read contents of a file in the workspace with optional line ranges (1-indexed)."
     }
@@ -47,10 +51,18 @@ impl Tool for ReadFileTool {
 
         let lines: Vec<&str> = content.lines().collect();
         let start = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-        let end = args.get("end_line").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(lines.len());
+        let end = args
+            .get("end_line")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(lines.len());
 
         if start > lines.len() {
-            return ToolExecutionResult::success(format!("File has {} lines. Line {} is beyond EOF.", lines.len(), start));
+            return ToolExecutionResult::success(format!(
+                "File has {} lines. Line {} is beyond EOF.",
+                lines.len(),
+                start
+            ));
         }
 
         let slice_start = start.saturating_sub(1);
@@ -71,6 +83,10 @@ pub struct WriteFileTool;
 impl Tool for WriteFileTool {
     fn name(&self) -> &str {
         "write_file"
+    }
+
+    fn risk_class(&self) -> Option<&'static str> {
+        Some("workspace_write")
     }
 
     fn description(&self) -> &str {
@@ -109,7 +125,11 @@ impl Tool for WriteFileTool {
             return ToolExecutionResult::error(format!("Failed to write file: {}", e));
         }
 
-        ToolExecutionResult::success(format!("Successfully wrote {} bytes to {:?}", content.len(), resolved))
+        ToolExecutionResult::success(format!(
+            "Successfully wrote {} bytes to {:?}",
+            content.len(),
+            resolved
+        ))
     }
 }
 
@@ -119,6 +139,10 @@ pub struct PatchFileTool;
 impl Tool for PatchFileTool {
     fn name(&self) -> &str {
         "patch_file"
+    }
+
+    fn risk_class(&self) -> Option<&'static str> {
+        Some("workspace_write")
     }
 
     fn description(&self) -> &str {
@@ -166,9 +190,13 @@ impl Tool for PatchFileTool {
         let normalized_search = search.replace("\r\n", "\n");
         let normalized_replace = replace.replace("\r\n", "\n");
 
-        let matches: Vec<_> = normalized_content.match_indices(&normalized_search).collect();
+        let matches: Vec<_> = normalized_content
+            .match_indices(&normalized_search)
+            .collect();
         if matches.is_empty() {
-            return ToolExecutionResult::error("Search target not found in file. Ensure exact whitespace and line match.");
+            return ToolExecutionResult::error(
+                "Search target not found in file. Ensure exact whitespace and line match.",
+            );
         }
         if matches.len() > 1 {
             return ToolExecutionResult::error(format!(
@@ -192,6 +220,10 @@ pub struct ListDirTool;
 impl Tool for ListDirTool {
     fn name(&self) -> &str {
         "list_dir"
+    }
+
+    fn risk_class(&self) -> Option<&'static str> {
+        Some("read")
     }
 
     fn description(&self) -> &str {
@@ -223,12 +255,16 @@ impl Tool for ListDirTool {
             .into_iter()
             .filter_entry(|e| {
                 let name = e.file_name().to_string_lossy();
-                !name.starts_with(".git") && name != "target" && name != "node_modules"
+                name != ".git" && name != "target" && name != "node_modules"
             })
             .flatten()
         {
             let rel = entry.path().strip_prefix(&resolved).unwrap_or(entry.path());
-            let kind = if entry.file_type().is_dir() { "dir" } else { "file" };
+            let kind = if entry.file_type().is_dir() {
+                "dir"
+            } else {
+                "file"
+            };
             entries.push(format!("[{}] {}", kind, rel.display()));
         }
 

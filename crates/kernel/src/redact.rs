@@ -97,14 +97,62 @@ impl Redactor {
     }
 
     pub fn redact_bytes(&self, bytes: &[u8]) -> Vec<u8> {
-        // Only redact when the content is valid UTF-8; binary
-        // artifacts (patches with binary hunks) pass through, and
-        // secret-like path exclusion is the guard there.
-        match std::str::from_utf8(bytes) {
+        // Known secrets are replaced at the byte level first, so a
+        // non-UTF8 artifact cannot smuggle one past redaction with
+        // a single invalid byte (slice-1 review M2).
+        let mut out = bytes.to_vec();
+        for secret in &self.known_secrets {
+            out = replace_bytes(&out, secret.as_bytes(), b"[redacted]");
+        }
+        match std::str::from_utf8(&out) {
             Ok(text) => self.redact(text).into_bytes(),
-            Err(_) => bytes.to_vec(),
+            Err(_) => {
+                // Pattern-redact ASCII runs in place, preserving
+                // the non-UTF8 bytes around them.
+                let mut result = Vec::with_capacity(out.len());
+                let mut run: Vec<u8> = Vec::new();
+                let flush = |run: &mut Vec<u8>, result: &mut Vec<u8>| {
+                    if !run.is_empty() {
+                        let text = String::from_utf8_lossy(run);
+                        result.extend_from_slice(self.redact(&text).as_bytes());
+                        run.clear();
+                    }
+                };
+                for byte in out {
+                    if byte == b'\n'
+                        || byte == b'\r'
+                        || byte == b'\t'
+                        || (0x20..0x7f).contains(&byte)
+                    {
+                        run.push(byte);
+                    } else {
+                        flush(&mut run, &mut result);
+                        result.push(byte);
+                    }
+                }
+                flush(&mut run, &mut result);
+                result
+            }
         }
     }
+}
+
+fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return haystack.to_vec();
+    }
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut idx = 0;
+    while idx < haystack.len() {
+        if haystack[idx..].starts_with(needle) {
+            out.extend_from_slice(replacement);
+            idx += needle.len();
+        } else {
+            out.push(haystack[idx]);
+            idx += 1;
+        }
+    }
+    out
 }
 
 pub fn is_secret_key_name(key: &str) -> bool {
@@ -128,30 +176,10 @@ pub fn is_secret_key_name(key: &str) -> bool {
 
 /// Paths whose contents must not be read into model context or
 /// included in diff artifacts by default (spec §7.6/§7.8).
+/// Delegates to the shared expanded list in tools::path_safety so
+/// kernel, gate, and search traversal agree (review H3).
 pub fn is_secret_like_path(path: &str) -> bool {
-    let lower = path.replace('\\', "/").to_lowercase();
-    let name = lower.rsplit('/').next().unwrap_or(&lower);
-    if name == ".env" || name.starts_with(".env.") {
-        return true;
-    }
-    if name.ends_with(".pem")
-        || name.ends_with(".key")
-        || name.ends_with(".p12")
-        || name.ends_with(".pfx")
-        || name == "id_rsa"
-        || name == "id_ed25519"
-        || name == "id_ecdsa"
-        || name == "credentials"
-        || name == ".netrc"
-        || name == ".npmrc"
-        || name == ".pypirc"
-    {
-        return true;
-    }
-    if lower.contains("/.ssh/") || lower.contains("/.aws/") || lower.contains("/.gnupg/") {
-        return true;
-    }
-    name.contains("secret") && !name.contains("secretary")
+    tools::path_safety::is_secret_like_path(path)
 }
 
 #[cfg(test)]
@@ -185,5 +213,46 @@ mod tests {
         assert!(is_secret_like_path("keys/prod.pem"));
         assert!(!is_secret_like_path("src/main.rs"));
         assert!(!is_secret_like_path("docs/secretary.md"));
+    }
+
+    #[test]
+    fn non_utf8_bytes_cannot_smuggle_known_secret() {
+        let r = Redactor::new(vec!["hunter2hunter2".to_string()]);
+        let mut bytes = b"prefix hunter2hunter2 suffix".to_vec();
+        bytes.push(0xff);
+        bytes.extend_from_slice(b"tail");
+        let out = r.redact_bytes(&bytes);
+        assert!(!out.windows(14).any(|w| w == b"hunter2hunter2"), "{out:?}");
+        assert!(out.contains(&0xff), "non-UTF8 byte preserved: {out:?}");
+        assert!(out.windows(10).any(|w| w == b"[redacted]"));
+    }
+
+    #[test]
+    fn non_utf8_bytes_pattern_redacted_in_ascii_runs() {
+        let r = Redactor::default();
+        let mut bytes = b"api_key=abcdefgh12345678 ".to_vec();
+        bytes.push(0xfe);
+        let out = r.redact_bytes(&bytes);
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains("abcdefgh12345678"), "{text}");
+        assert!(out.contains(&0xfe));
+    }
+
+    #[test]
+    fn expanded_secret_like_paths() {
+        for path in [
+            ".envrc",
+            "credentials.json",
+            "service-account.json",
+            ".git-credentials",
+            "auth.json",
+            "token.txt",
+            ".docker/config.json",
+            ".kube/config",
+            "release.keystore",
+        ] {
+            assert!(is_secret_like_path(path), "{path}");
+        }
+        assert!(!is_secret_like_path("src/main.rs"));
     }
 }

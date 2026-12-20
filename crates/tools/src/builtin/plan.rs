@@ -13,6 +13,10 @@ impl Tool for UpdateStepsTool {
         "update_steps"
     }
 
+    fn risk_class(&self) -> Option<&'static str> {
+        Some("read")
+    }
+
     fn description(&self) -> &str {
         "Show and update a live checklist of ordered steps (pending, in_progress, done, skipped, failed) visible to the user."
     }
@@ -58,6 +62,10 @@ pub struct UpdateFocusTool;
 impl Tool for UpdateFocusTool {
     fn name(&self) -> &str {
         "update_focus"
+    }
+
+    fn risk_class(&self) -> Option<&'static str> {
+        Some("read")
     }
 
     fn description(&self) -> &str {
