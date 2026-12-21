@@ -654,8 +654,22 @@ fn secret_shaped_string(s: &str) -> bool {
         "AIza",
         "-----BEGIN",
     ];
-    if PREFIXES.iter().any(|p| s.contains(p)) {
-        return true;
+    // Prefix must start a token: `sk-` inside `task-2` is an id,
+    // not a key. Preceded by an alphanumeric = mid-word, skip.
+    for prefix in PREFIXES {
+        let mut from = 0;
+        while let Some(pos) = s[from..].find(prefix) {
+            let at = from + pos;
+            let boundary = at == 0
+                || !s[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if boundary {
+                return true;
+            }
+            from = at + prefix.len();
+        }
     }
     // `api_key = <value>` / `password: <value>` assignment
     // shapes with a non-trivial value.

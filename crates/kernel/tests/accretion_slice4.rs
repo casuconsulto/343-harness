@@ -144,6 +144,9 @@ fn manifest_validation_closed_vocab_semver_hash_collision_secret() {
     assert!(parse_manifest_json(&v).is_err());
     // Env-var names are the sanctioned shape.
     reject_secret_shaped(&json!({"key_env": "GEMINI_API_KEY"}), "manifest").unwrap();
+    // `sk-` mid-word is an id, not a key (lane C live finding).
+    reject_secret_shaped(&json!({"reviewer": "agent:task-2"}), "gates").unwrap();
+    assert!(reject_secret_shaped(&json!({"note": "key sk-liveabcdefgh"}), "x").is_err());
     assert!(
         reject_secret_shaped(&json!({"key_env": "not a name!"}), "x").is_err()
             || reject_secret_shaped(&json!({"api_key": "abcdefgh"}), "x").is_err()
