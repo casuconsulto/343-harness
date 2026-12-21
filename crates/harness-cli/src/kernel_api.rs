@@ -380,6 +380,8 @@ const CREATE_FIELDS: &[&str] = &[
     // --grant-existing-checkout-write): mints/reuses the
     // expiring checkout grant, never a silent grant.
     "grant_existing_checkout_write",
+    // Slice 2 spawn policy for the root's subtree (§6.4).
+    "child_policy",
 ];
 const VERIFICATION_FIELDS: &[&str] = &["name", "argv", "shell", "cwd", "timeout_secs", "required"];
 const BUDGET_FIELDS: &[&str] = &[
@@ -776,9 +778,16 @@ fn parse_http_create_task(state: &AppState, body: &Value) -> Result<CreateTaskRe
         minimum_context_tokens: opt_u64("minimum_context_tokens")?,
         max_attempts: opt_u64("max_attempts")?,
         requested_model: opt_string("requested_model")?,
-        // Operator-created http roots default allow (slice 2
-        // §6.4); parsing a client-supplied policy is lane B.
-        child_policy: kernel::ChildPolicy::Allow,
+        child_policy: match opt_string("child_policy")? {
+            None => kernel::ChildPolicy::Allow,
+            Some(s) => kernel::ChildPolicy::parse(&s).ok_or_else(|| {
+                bad_request(
+                    state,
+                    "invalid_child_policy",
+                    "child_policy must be allow|approve_each|deny",
+                )
+            })?,
+        },
     })
 }
 
@@ -3507,6 +3516,43 @@ mod tests {
         assert_eq!(verification[0]["shell"], "cargo test");
         assert_eq!(verification[1]["argv"], json!(["cargo", "check"]));
         assert_eq!(value["task"]["source_kind"], "http");
+    }
+
+    #[tokio::test]
+    async fn http_create_accepts_child_policy_and_rejects_bad_value() {
+        // Slice 2 §6.4 over http: found live at deploy demo —
+        // child_policy was missing from CREATE_FIELDS, so every
+        // explicit-policy root 400'd as unknown_field.
+        let state = test_state(None);
+        let ws = temp_workspace();
+        let resp = handle_create_task(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({
+                "prompt": "x",
+                "repo_path": ws.display().to_string(),
+                "workspace_mode": "read_only_shared",
+                "child_policy": "approve_each",
+            })),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        assert_eq!(value["task"]["child_policy"], "approve_each");
+        let resp = handle_create_task(
+            AxumState(state.clone()),
+            HeaderMap::new(),
+            Json(json!({
+                "prompt": "x",
+                "repo_path": ws.display().to_string(),
+                "workspace_mode": "read_only_shared",
+                "child_policy": "sometimes",
+            })),
+        )
+        .await;
+        let (status, value) = body_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["code"], "invalid_child_policy");
     }
 
     #[tokio::test]
