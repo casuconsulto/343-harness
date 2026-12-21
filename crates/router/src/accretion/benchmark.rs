@@ -349,6 +349,45 @@ impl BenchmarkReport {
         }
     }
 
+    /// Score recomputed from per-task scores. Stored
+    /// earned/possible/score_ratio are never trusted (H6): a
+    /// hand-edited report cannot inflate its own ratio.
+    pub fn recomputed_ratio(&self) -> f64 {
+        let earned: u32 = self.task_scores.iter().map(|s| s.earned.min(s.possible)).sum();
+        let possible: u32 = self.task_scores.iter().map(|s| s.possible).sum();
+        if possible == 0 { 0.0 } else { earned as f64 / possible as f64 }
+    }
+
+    /// Structural validity: known pack, task ids exactly the
+    /// pack's, earned within possible, stored totals consistent
+    /// with the per-task scores. Anything else is not evidence.
+    pub fn validate_structure(&self) -> Result<(), String> {
+        if self.pack_version != BENCHMARK_PACK_V0_VERSION {
+            return Err(format!("benchmark pack '{}' is not the recorded pack {BENCHMARK_PACK_V0_VERSION}", self.pack_version));
+        }
+        let pack = benchmark_pack_v0();
+        if self.task_scores.len() != pack.tasks.len() {
+            return Err("benchmark task_scores do not cover the pack".to_string());
+        }
+        for (score, task) in self.task_scores.iter().zip(pack.tasks.iter()) {
+            if score.task_id != task.id || score.kind != task.kind || score.possible != task.weight {
+                return Err(format!("benchmark score for '{}' does not match pack task '{}'", score.task_id, task.id));
+            }
+            if score.earned > score.possible {
+                return Err(format!("benchmark score earned exceeds possible for '{}'", score.task_id));
+            }
+        }
+        let earned: u32 = self.task_scores.iter().map(|s| s.earned).sum();
+        let possible: u32 = self.task_scores.iter().map(|s| s.possible).sum();
+        if self.earned != earned || self.possible != possible {
+            return Err("benchmark stored totals do not match per-task scores".to_string());
+        }
+        if (self.score_ratio - self.recomputed_ratio()).abs() > 1e-9 {
+            return Err("benchmark stored score_ratio does not match recomputed ratio".to_string());
+        }
+        Ok(())
+    }
+
     /// Did the tool-use task(s) earn full marks? Tool reliability is
     /// a tier input separate from the blended score.
     pub fn tool_tasks_perfect(&self) -> bool {
@@ -512,6 +551,18 @@ pub fn assign_tier_from_evidence(evidence: &TierEvidence, now_unix: i64) -> Tier
             assigned_at_unix: now_unix,
         };
     };
+    if let Err(why) = benchmark.validate_structure() {
+        return TierAssignment {
+            tier: CapabilityTier::Weak,
+            evidence_tier: CapabilityTier::Weak,
+            source: TierSource::Evidence,
+            benchmark_pack_version: Some(benchmark.pack_version.clone()),
+            benchmark_score_ratio: None,
+            oz_override: None,
+            rationale: format!("benchmark evidence invalid ({why}); tier capped at weak"),
+            assigned_at_unix: now_unix,
+        };
+    }
     let probe_passed = evidence.probe.as_ref().map(|p| p.passed);
     let tool_probe_passed = evidence
         .probe
@@ -519,11 +570,15 @@ pub fn assign_tier_from_evidence(evidence: &TierEvidence, now_unix: i64) -> Tier
         .is_some_and(|p| p.check_passed(super::probe::ProbeKind::ToolRoundtrip));
     let tool_reliable = benchmark.tool_tasks_perfect() || tool_probe_passed;
     let context = evidence.context_window.unwrap_or(0);
-    let score = benchmark.score_ratio;
+    let score = benchmark.recomputed_ratio();
 
+    // Strong requires a passing probe on record (H6): no probe
+    // at all is missing evidence, not a pass. Context must come
+    // from probe-discovered model data at the call site, never
+    // the candidate's own claim.
     let (tier, rationale) = if score >= 0.85
         && benchmark.tool_tasks_perfect()
-        && probe_passed != Some(false)
+        && probe_passed == Some(true)
         && context >= 128_000
     {
         (
@@ -696,10 +751,11 @@ mod tests {
         let none = assign_tier_from_evidence(&TierEvidence::default(), 0);
         assert_eq!(none.tier, CapabilityTier::Weak);
 
-        // Perfect pack + context: strong.
+        // Perfect pack + context but NO probe: capped at
+        // standard — missing probe evidence is not a pass (H6).
         let perfect = report_with_ratio(&[true, true, true, true]);
         assert_eq!(perfect.score_ratio, 1.0);
-        let strong = assign_tier_from_evidence(
+        let no_probe = assign_tier_from_evidence(
             &TierEvidence {
                 benchmark: Some(perfect.clone()),
                 probe: None,
@@ -707,7 +763,44 @@ mod tests {
             },
             0,
         );
+        assert_eq!(no_probe.tier, CapabilityTier::Standard);
+        // With a passing probe bound to the candidate: strong.
+        let probe = ProbeReport {
+            schema_version: 1,
+            candidate_name: "cand".to_string(),
+            protocol: "openai".to_string(),
+            model: Some("model-1".to_string()),
+            checks: Vec::new(),
+            models: Vec::new(),
+            models_truncated: false,
+            quota: None,
+            calls_used: 1,
+            passed: true,
+            started_at_unix: 0,
+            finished_at_unix: 0,
+        };
+        let strong = assign_tier_from_evidence(
+            &TierEvidence {
+                benchmark: Some(perfect.clone()),
+                probe: Some(probe),
+                context_window: Some(200_000),
+            },
+            0,
+        );
         assert_eq!(strong.tier, CapabilityTier::Strong);
+        // Tampered stored ratio: invalid evidence, weak.
+        let mut tampered = perfect.clone();
+        tampered.score_ratio = 0.99;
+        tampered.task_scores[0].earned = 0;
+        let weak = assign_tier_from_evidence(
+            &TierEvidence {
+                benchmark: Some(tampered),
+                probe: None,
+                context_window: Some(200_000),
+            },
+            0,
+        );
+        assert_eq!(weak.tier, CapabilityTier::Weak);
 
         // Perfect pack but small context: standard, not strong.
         let capped = assign_tier_from_evidence(

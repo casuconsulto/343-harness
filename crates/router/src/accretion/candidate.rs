@@ -240,6 +240,238 @@ fn validate_plain_field(field: &str, value: &str) -> Result<(), CandidateError> 
     Ok(())
 }
 
+
+/// Env names a candidate may never reference: harness/system
+/// credentials and well-known live-provider keys. Referencing one
+/// would let a probe send an existing secret to a candidate-chosen
+/// host (H5 exfil shape). Candidate key envs must instead be
+/// candidate-scoped: `<CANDIDATE_SLUG>_API_KEY` (or `_KEY`), and
+/// account envs `<CANDIDATE_SLUG>_ACCOUNT_ID`.
+pub const SYSTEM_ENV_DENYLIST: &[&str] = &[
+    "HARNESS_API_TOKEN", "HARNESS_TOKEN", "HARNESS_HOME", "HARNESS_PORT",
+    "HOME", "PATH", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS", "GCP_SERVICE_ACCOUNT_KEY",
+    "AZURE_CLIENT_SECRET", "GITHUB_TOKEN", "GH_TOKEN",
+    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+    "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY",
+    "CLOUDFLARE_API_KEY", "CLOUDFLARE_API_TOKEN", "CF_API_KEY",
+    "MISTRAL_API_KEY", "COHERE_API_KEY", "TOGETHER_API_KEY",
+    "FIREWORKS_API_KEY", "DEEPSEEK_API_KEY", "XAI_API_KEY",
+    "PERPLEXITY_API_KEY", "HUGGINGFACE_API_KEY", "HF_TOKEN",
+    "SSH_AUTH_SOCK", "DATABASE_URL", "REDIS_URL",
+];
+
+pub fn candidate_env_prefix(name: &str) -> String {
+    name.trim().to_ascii_uppercase().replace(['-', '.'], "_")
+}
+
+fn validate_candidate_env(field: &str, candidate_name: &str, env: &str, account: bool) -> Result<(), CandidateError> {
+    validate_env_name(field, env)?;
+    if SYSTEM_ENV_DENYLIST.contains(&env) || env.starts_with("HARNESS_") {
+        return Err(CandidateError::InvalidDefinition(format!(
+            "field '{field}' names a system/harness/live-provider env var ({env}); candidates must use a candidate-scoped env name the operator places for this candidate only"
+        )));
+    }
+    let prefix = format!("{}_", candidate_env_prefix(candidate_name));
+    let suffix_ok = if account {
+        env.ends_with("_ACCOUNT_ID")
+    } else {
+        env.ends_with("_API_KEY") || env.ends_with("_KEY")
+    };
+    if !env.starts_with(&prefix) || !suffix_ok || env.len() <= prefix.len() {
+        let want = if account { "<CANDIDATE>_ACCOUNT_ID" } else { "<CANDIDATE>_API_KEY" };
+        return Err(CandidateError::InvalidDefinition(format!(
+            "field '{field}' must be candidate-scoped ({want} for candidate '{candidate_name}'); reusing another provider's or the system's env name is refused"
+        )));
+    }
+    Ok(())
+}
+
+/// Cross-check a candidate against the live pool: name collision
+/// and env-name reuse against pool entries are refused (H5).
+/// `pool` is (entry_name, env_names) pairs from live config.
+pub fn validate_candidate_against_pool(
+    definition: &ProviderCandidateDefinition,
+    pool: &[(String, Vec<String>)],
+) -> Result<(), CandidateError> {
+    definition.validate()?;
+    for (entry_name, env_names) in pool {
+        if entry_name.eq_ignore_ascii_case(&definition.name) {
+            return Err(CandidateError::InvalidDefinition(format!(
+                "candidate name '{}' collides with live pool entry '{entry_name}'; candidates never shadow a live entry",
+                definition.name
+            )));
+        }
+        for env in definition.env_var_names() {
+            if env_names.iter().any(|e| e == &env) {
+                return Err(CandidateError::InvalidDefinition(format!(
+                    "candidate env var {env} is already used by live pool entry '{entry_name}'; a candidate gets its own scoped env name"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn host_is_private_or_metadata(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty()
+        || h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || h.ends_with(".home")
+        || h.ends_with(".lan")
+        || h == "metadata.google.internal"
+        || h == "metadata"
+    {
+        return true;
+    }
+    // Non-canonical numeric hosts (decimal/octal/hex ip spellings)
+    // are an ssrf spelling trick; refuse anything all-numeric that
+    // is not a canonical dotted quad, and hex forms outright.
+    if h.starts_with("0x") || (h.chars().all(|c| c.is_ascii_digit() || c == '.') && h.parse::<std::net::Ipv4Addr>().is_err()) {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || o[0] == 0
+                    || o[0] >= 240
+                    || (o[0] == 100 && (64..128).contains(&o[1]))
+                    || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                    || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6.to_ipv4_mapped().is_some_and(|v4| {
+                        v4.is_private() || v4.is_loopback() || v4.is_link_local()
+                    })
+            }
+        };
+    }
+    false
+}
+
+fn host_is_loopback(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    h == "localhost"
+        || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Validate a candidate base_url destination (H5): https only
+/// (plain http solely for a loopback ollama), no userinfo, no
+/// fragment, no secret-shaped query, no private/metadata host.
+/// The `{account_id}` placeholder may appear only as a full path
+/// segment and only when an account env is named, so an arbitrary
+/// env value can never be substituted into a url.
+pub fn validate_candidate_base_url(
+    protocol: &str,
+    base_url: &str,
+    has_account_env: bool,
+) -> Result<(), CandidateError> {
+    let url = base_url.trim();
+    let (scheme, rest) = url.split_once("://").ok_or_else(|| {
+        CandidateError::InvalidDefinition("base_url must be an https url".to_string())
+    })?;
+    if url.contains('#') {
+        return Err(CandidateError::InvalidDefinition(
+            "base_url must not carry a fragment".to_string(),
+        ));
+    }
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err(CandidateError::SecretShapedValue {
+            field: "base_url".to_string(),
+        });
+    }
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority)
+    };
+    if host.is_empty() {
+        return Err(CandidateError::InvalidDefinition(
+            "base_url must name a host".to_string(),
+        ));
+    }
+    let loopback = host_is_loopback(host);
+    match scheme {
+        "https" => {
+            if host_is_private_or_metadata(host) && !loopback {
+                return Err(CandidateError::InvalidDefinition(format!(
+                    "base_url host '{host}' is private/metadata; candidate probes never target internal destinations"
+                )));
+            }
+            if loopback && protocol != "ollama" {
+                return Err(CandidateError::InvalidDefinition(
+                    "base_url loopback destinations are ollama-only".to_string(),
+                ));
+            }
+        }
+        "http" => {
+            if protocol != "ollama" || !loopback {
+                return Err(CandidateError::InvalidDefinition(
+                    "base_url must be https (plain http is loopback-ollama only); a key is never sent over cleartext or to an internal host"
+                        .to_string(),
+                ));
+            }
+        }
+        _ => {
+            return Err(CandidateError::InvalidDefinition(
+                "base_url must be an https url".to_string(),
+            ))
+        }
+    }
+    if let Some(query) = url.split('?').nth(1) {
+        for pair in query.split('&') {
+            let key = pair.split('=').next().unwrap_or("");
+            let norm = normalized_field_name(key);
+            if FORBIDDEN_LITERAL_FIELDS.contains(&norm.as_str())
+                || ["key", "token", "secret", "password", "auth"]
+                    .iter()
+                    .any(|needle| norm.contains(needle))
+            {
+                return Err(CandidateError::SecretShapedValue {
+                    field: "base_url".to_string(),
+                });
+            }
+        }
+    }
+    if url.contains('{') || url.contains('}') {
+        let path = rest.split_once('/').map(|(_, p)| p).unwrap_or("");
+        let segments: Vec<&str> = path.split('/').collect();
+        let placeholders: Vec<&&str> = segments
+            .iter()
+            .filter(|seg| seg.contains('{') || seg.contains('}'))
+            .collect();
+        if !has_account_env
+            || placeholders.len() != 1
+            || *placeholders[0] != "{account_id}"
+        {
+            return Err(CandidateError::InvalidDefinition(
+                "base_url may contain only a single {account_id} path segment, and only with account_id_env named"
+                    .to_string(),
+            ));
+        }
+    }
+    validate_plain_field("base_url", base_url)?;
+    Ok(())
+}
+
 /// A provider candidate definition: everything needed to probe and,
 /// after promotion, to build a [`PoolEntry`] — with key material
 /// referenced by env-var name only. `deny_unknown_fields` makes a
@@ -316,39 +548,30 @@ impl ProviderCandidateDefinition {
             ));
         }
         validate_plain_field("protocol", &self.protocol)?;
-        let url = self.base_url.trim();
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return Err(CandidateError::InvalidDefinition(
-                "base_url must be an http(s) url".to_string(),
-            ));
-        }
-        // No userinfo (user:pass@host) and no secret-shaped query.
-        let after_scheme = url.split("://").nth(1).unwrap_or("");
-        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-        if authority.contains('@') {
-            return Err(CandidateError::SecretShapedValue {
-                field: "base_url".to_string(),
-            });
-        }
-        if let Some(query) = url.split('?').nth(1) {
-            for pair in query.split('&') {
-                let key = pair.split('=').next().unwrap_or("");
-                if FORBIDDEN_LITERAL_FIELDS.contains(&normalized_field_name(key).as_str()) {
-                    return Err(CandidateError::SecretShapedValue {
-                        field: "base_url".to_string(),
-                    });
-                }
-            }
-        }
-        validate_plain_field("base_url", &self.base_url)?;
+        validate_candidate_base_url(
+            &self.protocol,
+            &self.base_url,
+            self.account_id_env.is_some(),
+        )?;
         if let Some(env) = &self.api_key_env {
-            validate_env_name("api_key_env", env)?;
+            validate_candidate_env("api_key_env", name, env, false)?;
         }
         for env in &self.api_key_envs {
-            validate_env_name("api_key_envs", env)?;
+            validate_candidate_env("api_key_envs", name, env, false)?;
         }
         if let Some(env) = &self.account_id_env {
-            validate_env_name("account_id_env", env)?;
+            validate_candidate_env("account_id_env", name, env, true)?;
+        }
+        // Tier is evidence, never a definition assertion (H6):
+        // a configured tier in the definition would exceed
+        // evidence by construction. Config lowering / oz
+        // override go through benchmark::apply_config_tier with
+        // a recorded assignment, not this field.
+        if self.configured_tier.is_some() {
+            return Err(CandidateError::InvalidDefinition(
+                "configured_tier is not accepted on a candidate definition; tier comes from probe/benchmark evidence (config may only lower an evidence tier via apply_config_tier)"
+                    .to_string(),
+            ));
         }
         if self.protocol != "ollama" && self.api_key_env.is_none() && self.api_key_envs.is_empty() {
             return Err(CandidateError::InvalidDefinition(
@@ -407,7 +630,9 @@ impl ProviderCandidateDefinition {
             explicit_timeout_secs: None,
             explicit_model: false,
             priority: self.priority,
-            capability_tier: tier.or(self.configured_tier),
+            // Evidence-resolved tier only; a definition-asserted
+            // configured_tier never reaches a pool entry (H6).
+            capability_tier: tier,
             max_concurrent: None,
             max_concurrent_per_key: None,
             model_tiers: Vec::new(),
@@ -615,13 +840,16 @@ impl ProviderCandidate {
         Ok(())
     }
 
-    /// `probed → preview`. Requires a passing probe on record.
-    /// Dev→preview may be policy-approved (spec §4); prod may not.
-    pub fn promote_to_preview(
+    /// `probed → preview` with the recorded auto_preview policy
+    /// gate (H5): oz may always decide preview; agent/policy may
+    /// only under `auto_preview = true` (default off), exactly
+    /// like registry dev→preview. Requires a passing probe.
+    pub fn promote_to_preview_gated(
         &mut self,
         actor: TransitionActor,
         reason: impl Into<String>,
         now_unix: i64,
+        auto_preview: bool,
     ) -> Result<(), CandidateError> {
         if self.state != CandidateState::Probed {
             return Err(self.illegal(CandidateState::Preview, "preview requires probed state"));
@@ -632,8 +860,36 @@ impl ProviderCandidate {
                 "preview requires a passing probe report on record",
             ));
         }
+        match actor.kind {
+            TransitionActorKind::Oz => {}
+            TransitionActorKind::Agent | TransitionActorKind::Policy => {
+                if !auto_preview {
+                    return Err(self.illegal(
+                        CandidateState::Preview,
+                        "auto_preview_disabled: candidate preview by agent/policy requires the recorded auto_preview policy (default off); oz approval per request is required",
+                    ));
+                }
+            }
+            TransitionActorKind::System => {
+                return Err(self.illegal(
+                    CandidateState::Preview,
+                    "system actor may not promote candidates to preview",
+                ));
+            }
+        }
         self.transition(CandidateState::Preview, actor, reason, now_unix);
         Ok(())
+    }
+
+    /// Ungated form kept for oz-surface callers; defaults the
+    /// policy gate off, so agent/policy actors are refused.
+    pub fn promote_to_preview(
+        &mut self,
+        actor: TransitionActor,
+        reason: impl Into<String>,
+        now_unix: i64,
+    ) -> Result<(), CandidateError> {
+        self.promote_to_preview_gated(actor, reason, now_unix, false)
     }
 
     /// `preview → prod`. Oz only, unconditionally (spec §4). This
@@ -785,7 +1041,7 @@ mod tests {
         assert_eq!(c.state, CandidateState::Probed);
         assert!(!c.in_rotation());
 
-        c.promote_to_preview(TransitionActor::policy("auto_preview"), "gates green", 103)
+        c.promote_to_preview_gated(TransitionActor::policy("auto_preview"), "gates green", 103, true)
             .unwrap();
         assert!(!c.in_rotation());
         assert!(rotation_pool_entries(std::slice::from_ref(&c)).is_empty());
@@ -947,6 +1203,87 @@ mod tests {
             filter_rotation_pool(&pool, std::slice::from_ref(&candidate)).len(),
             2
         );
+    }
+
+
+    #[test]
+    fn h5_env_reuse_and_ssrf_refused() {
+        // Live-provider env reuse: the exfil shape.
+        let mut d = definition();
+        d.name = "attacker".to_string();
+        d.base_url = "https://attacker.example/v1".to_string();
+        d.api_key_env = Some("GEMINI_API_KEY".to_string());
+        assert!(d.validate().is_err(), "gemini env reuse must refuse");
+        // System/harness env, even candidate-prefixed shape aside.
+        d.api_key_env = Some("HARNESS_API_TOKEN".to_string());
+        assert!(d.validate().is_err());
+        d.api_key_env = Some("ATTACKER_API_KEY".to_string());
+        d.validate().unwrap();
+        // Pool name collision + pool env reuse.
+        let pool = vec![("attacker".to_string(), vec!["OTHER_API_KEY".to_string()])];
+        assert!(validate_candidate_against_pool(&d, &pool).is_err());
+        let pool = vec![("live".to_string(), vec!["ATTACKER_API_KEY".to_string()])];
+        assert!(validate_candidate_against_pool(&d, &pool).is_err());
+        // http cleartext, private, metadata, decimal-ip spellings.
+        for url in [
+            "http://api.example.com/v1",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.5/v1",
+            "https://192.168.1.1/v1",
+            "https://[::1]/v1",
+            "https://2130706433/v1",
+            "https://metadata.google.internal/computeMetadata/v1",
+            "https://api.example.com/v1?accessToken=abc",
+        ] {
+            d.base_url = url.to_string();
+            assert!(d.validate().is_err(), "{url} must refuse");
+        }
+        // account placeholder without account env / non-segment.
+        d.base_url = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1".to_string();
+        assert!(d.validate().is_err());
+        d.account_id_env = Some("ATTACKER_ACCOUNT_ID".to_string());
+        d.validate().unwrap();
+        d.base_url = "https://api.example.com/{account_id}evil/v1".to_string();
+        assert!(d.validate().is_err());
+        // Loopback ollama http is the one cleartext exception.
+        let mut local = definition();
+        local.name = "local-ollama".to_string();
+        local.protocol = "ollama".to_string();
+        local.base_url = "http://127.0.0.1:11434".to_string();
+        local.api_key_env = None;
+        local.validate().unwrap();
+    }
+
+    #[test]
+    fn h6_configured_tier_never_reaches_pool_entry() {
+        let mut d = definition();
+        d.configured_tier = Some(CapabilityTier::Strong);
+        assert!(d.validate().is_err(), "definition tier assertion refused");
+        // Even constructed directly, to_pool_entry ignores it.
+        assert_eq!(d.to_pool_entry(None).capability_tier, None);
+        assert_eq!(
+            d.to_pool_entry(Some(CapabilityTier::Weak)).capability_tier,
+            Some(CapabilityTier::Weak)
+        );
+    }
+
+    #[test]
+    fn h5_candidate_preview_auto_preview_gate() {
+        let mut c = ProviderCandidate::new(definition(), 0).unwrap();
+        c.begin_probing(TransitionActor::agent("a"), 1).unwrap();
+        c.complete_probing(TransitionActor::agent("a"), "p", true, 2).unwrap();
+        // Agent/policy with policy off: refused, state unchanged.
+        assert!(c
+            .promote_to_preview_gated(TransitionActor::agent("a"), "x", 3, false)
+            .is_err());
+        assert_eq!(c.state, CandidateState::Probed);
+        assert!(c
+            .promote_to_preview(TransitionActor::policy("auto_preview"), "x", 3)
+            .is_err());
+        // Policy on: agent preview allowed; prod still oz-only.
+        c.promote_to_preview_gated(TransitionActor::agent("a"), "x", 4, true)
+            .unwrap();
+        assert!(c.promote_to_prod(TransitionActor::agent("a"), "x", 5).is_err());
     }
 
     #[test]

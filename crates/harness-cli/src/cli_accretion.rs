@@ -33,8 +33,10 @@ pub enum RegistryCommands {
         #[arg(long)]
         direct: bool,
     },
-    /// Promote an artifact one channel step (dev|preview|prod).
-    /// Prod is oz's call, unconditionally, hotfix included.
+    /// Promote an artifact one channel step. proposed->dev is
+    /// direct; preview/prod require an approved gated promotion
+    /// request (plus preview verification / confirm). Prod is
+    /// oz's call, unconditionally, hotfix included.
     Promote {
         artifact_id: String,
         /// proposed|dev|preview|prod
@@ -42,9 +44,18 @@ pub enum RegistryCommands {
         to_channel: String,
         #[arg(long)]
         hotfix: bool,
-        /// Rollback target JSON object (default: derived prior state)
+        /// Approved promotion request bound to this artifact/channel
         #[arg(long)]
-        rollback_target: Option<String>,
+        promotion_request_id: Option<String>,
+        /// Gate-built candidate binary for preview verification
+        #[arg(long)]
+        preview_binary: Option<String>,
+        /// Scratch git repo for the preview kernel-task step
+        #[arg(long)]
+        scratch_repo: Option<String>,
+        /// Prod confirmation naming the artifact
+        #[arg(long)]
+        confirm: Option<String>,
         #[arg(long)]
         idempotency_key: Option<String>,
     },
@@ -88,7 +99,9 @@ pub enum CandidateCommands {
         protocol: String,
         #[arg(long)]
         base_url: String,
-        /// Env-var name holding the key (never the value)
+        /// Candidate-scoped env-var name holding the key, e.g.
+        /// NEWPROV_API_KEY for candidate newprov (never the
+        /// value; live-provider/system env names are refused)
         #[arg(long)]
         api_key_env: Option<String>,
         #[arg(long)]
@@ -121,8 +134,11 @@ pub enum CandidateCommands {
 #[derive(Subcommand, Debug)]
 pub enum PromoteCommands {
     /// Create a promotion request; gates (§5.3) must all pass
-    /// or no request exists. Gates evidence is a JSON file
-    /// (build/test_log/baseline/review/changed_files/diff/…).
+    /// or no request exists. The server derives changed
+    /// files/diff from the task worktree and reruns
+    /// test/fmt/clippy/build itself; the gates JSON file only
+    /// carries declarations (review artifact id, migration
+    /// naming, dependency source/license, justifications).
     Request {
         /// deploy|artifact|provider
         #[arg(long)]
@@ -139,13 +155,17 @@ pub enum PromoteCommands {
         /// Manifest JSON file (kind=artifact: registers it)
         #[arg(long)]
         manifest: Option<PathBuf>,
-        /// Gates evidence JSON file
+        /// Payload file whose bytes bind the manifest hash
+        /// (required with --manifest)
+        #[arg(long)]
+        payload_file: Option<PathBuf>,
+        /// Gates declarations JSON file
         #[arg(long)]
         gates: PathBuf,
-        /// Rollback target JSON object (required for deploy/prod
-        /// when not derivable from an artifact)
+        /// Record oz review of a policy-surface diff (operator
+        /// surface stamps the decision server-side)
         #[arg(long)]
-        rollback_target: Option<String>,
+        oz_review: bool,
         #[arg(long)]
         hotfix: bool,
         #[arg(long)]
@@ -199,22 +219,28 @@ pub enum DeployCommands {
     },
 }
 
+fn encode_payload_b64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().fold(0u32, |acc, b| (acc << 8) | *b as u32)
+            << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            if i < chunk.len() + 1 {
+                out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 fn read_json_file(path: &PathBuf, what: &str) -> anyhow::Result<Value> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("cannot read {what} {}: {e}", path.display()))?;
     serde_json::from_str(&text)
         .map_err(|e| anyhow::anyhow!("{what} {} is not valid json: {e}", path.display()))
-}
-
-fn parse_json_arg(raw: Option<String>, what: &str) -> anyhow::Result<Option<Value>> {
-    match raw {
-        None => Ok(None),
-        Some(text) => {
-            Ok(Some(serde_json::from_str(&text).map_err(|e| {
-                anyhow::anyhow!("{what} is not valid json: {e}")
-            })?))
-        }
-    }
 }
 
 /// Candidate add fields (pure, contract-testable): env names
@@ -319,13 +345,20 @@ pub async fn run_registry_command(cmd: RegistryCommands) -> anyhow::Result<()> {
             artifact_id,
             to_channel,
             hotfix,
-            rollback_target,
+            promotion_request_id,
+            preview_binary,
+            scratch_repo,
+            confirm,
             idempotency_key,
         } => {
-            let mut body = json!({ "to_channel": to_channel, "hotfix": hotfix });
-            if let Some(target) = parse_json_arg(rollback_target, "--rollback-target")? {
-                body["rollback_target"] = target;
-            }
+            let body = json!({
+                "to_channel": to_channel,
+                "hotfix": hotfix,
+                "promotion_request_id": promotion_request_id,
+                "preview_binary": preview_binary,
+                "scratch_repo": scratch_repo,
+                "confirm": confirm,
+            });
             let key = new_idempotency_key(idempotency_key);
             let value = daemon_request_keyed(
                 "POST",
@@ -446,16 +479,18 @@ pub async fn run_promote_command(cmd: PromoteCommands) -> anyhow::Result<()> {
             artifact_id,
             candidate_name,
             manifest,
+            payload_file,
             gates,
-            rollback_target,
+            oz_review,
             hotfix,
             idempotency_key,
         } => {
             let mut body = json!({
                 "kind": kind,
                 "to_channel": to_channel,
-                "gates": read_json_file(&gates, "gates evidence")?,
+                "gates": read_json_file(&gates, "gates declarations")?,
                 "hotfix": hotfix,
+                "oz_review": oz_review,
             });
             if let Some(task_id) = task_id {
                 body["task_id"] = json!(task_id);
@@ -468,9 +503,13 @@ pub async fn run_promote_command(cmd: PromoteCommands) -> anyhow::Result<()> {
             }
             if let Some(manifest) = manifest {
                 body["manifest"] = read_json_file(&manifest, "manifest")?;
-            }
-            if let Some(target) = parse_json_arg(rollback_target, "--rollback-target")? {
-                body["rollback_target"] = target;
+                let Some(payload_file) = payload_file else {
+                    anyhow::bail!("--payload-file is required with --manifest: registration binds payload bytes");
+                };
+                let bytes = std::fs::read(&payload_file).map_err(|e| {
+                    anyhow::anyhow!("cannot read payload {}: {e}", payload_file.display())
+                })?;
+                body["payload_b64"] = json!(encode_payload_b64(&bytes));
             }
             let key = new_idempotency_key(idempotency_key);
             let value =

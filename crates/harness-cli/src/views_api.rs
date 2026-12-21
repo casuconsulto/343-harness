@@ -9,7 +9,10 @@
 //! - operator: bearer == configured api token, or tokenless
 //!   loopback (bind validation already refuses non-loopback
 //!   tokenless binds). Operator identity is `operator` (token) or
-//!   `local` (tokenless loopback).
+//!   `local` (tokenless loopback). Exception: accretion
+//!   promotion/prod/probe/deploy surfaces require a configured
+//!   token specifically (enforced in accretion_api), because
+//!   tokenless loopback is reachable by same-uid task shells.
 //! - view session: short-lived token minted by the shell route
 //!   (`POST /api/views/{id}/session`, operator-only), scoped to
 //!   view_id+version and the manifest capabilities. Presented as
@@ -476,6 +479,31 @@ pub(crate) fn authorize(
             None
         }
     });
+    // Promotion/prod surfaces require a valid operator token
+    // specifically (kernel::promotion_surface_requires_token):
+    // tokenless loopback is reachable by same-uid task shells,
+    // and a view token never satisfies these routes.
+    if kernel::Kernel::promotion_surface_requires_token(method.as_str(), path) {
+        let operator_token = normalize_api_token(state.api_token.clone());
+        let presented_ok = match (&operator_token, &presented) {
+            (Some(expected), Some(got)) => expected == got,
+            _ => false,
+        };
+        if !presented_ok {
+            return Err(api_error(
+                state,
+                StatusCode::FORBIDDEN,
+                "operator_token_required",
+                format!(
+                    "{method} {path} requires a valid operator token; loopback alone does not authorize promotion/prod surfaces"
+                ),
+                json!({}),
+            ));
+        }
+        return Ok(Principal::Operator {
+            identity: "operator".to_string(),
+        });
+    }
     let operator_token = normalize_api_token(state.api_token.clone());
     let Some(token) = presented else {
         return Ok(match operator_token {

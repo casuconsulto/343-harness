@@ -514,6 +514,53 @@ impl ProbeReport {
         self.check(kind)
             .is_some_and(|c| c.status == ProbeStatus::Passed)
     }
+
+    /// Evidence binding (H5): a stored probe report only counts
+    /// for the candidate/protocol it names, its `passed` flag
+    /// must be consistent with its own required checks, and a
+    /// passing report must name the model it probed. Callers
+    /// resolve the artifact by id and run this before any
+    /// state move rests on it.
+    pub fn validate_binding(&self, candidate_name: &str, protocol: &str) -> Result<(), String> {
+        if self.candidate_name != candidate_name {
+            return Err(format!(
+                "probe evidence is for candidate '{}', not '{candidate_name}'",
+                self.candidate_name
+            ));
+        }
+        if self.protocol != protocol {
+            return Err(format!(
+                "probe evidence protocol '{}' does not match candidate protocol '{protocol}'",
+                self.protocol
+            ));
+        }
+        if self.passed {
+            if self.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
+                return Err("passing probe evidence names no model".to_string());
+            }
+            for kind in [ProbeKind::Models, ProbeKind::Completion] {
+                if !self.check_passed(kind) {
+                    return Err(format!(
+                        "probe evidence claims passed but {kind:?} check did not pass"
+                    ));
+                }
+            }
+            if self.models.is_empty() {
+                return Err("passing probe evidence lists no models".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Context window discovered by probing (models list), for
+    /// tier evidence — never the candidate's claimed window.
+    pub fn discovered_context(&self) -> Option<usize> {
+        let model = self.model.as_deref()?;
+        self.models
+            .iter()
+            .find(|m| m.id == model)
+            .and_then(|m| m.context_length)
+    }
 }
 
 /// Bounds for one probe suite run. Every probe is a bounded,

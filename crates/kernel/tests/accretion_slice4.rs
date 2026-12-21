@@ -324,8 +324,19 @@ fn auto_preview_policy_allows_agent_preview_not_prod() {
     store
         .promote_artifact(&agent(), &row.id, Channel::Dev, None, None)
         .unwrap();
-    let row = store
+    // A task agent may not preview its own artifact; only the
+    // recorded auto_preview policy actor may (review medium).
+    assert!(store
         .promote_artifact(&agent(), &row.id, Channel::Preview, None, None)
+        .is_err());
+    let row = store
+        .promote_artifact(
+            &Actor::agent("auto_preview"),
+            &row.id,
+            Channel::Preview,
+            None,
+            None,
+        )
         .unwrap();
     assert_eq!(row.channel, "preview");
     assert!(store

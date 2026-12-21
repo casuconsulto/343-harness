@@ -62,6 +62,15 @@ pub struct AccretionConfig {
     pub live_home_path: Option<String>,
     pub live_ledger_path: Option<String>,
     pub live_kernel_db_path: Option<String>,
+    /// Scoped preview provider (H1): the ONLY provider the
+    /// preview shadow may call, with its own env name that must
+    /// not collide with any prod pool env. Unset = preview
+    /// verification fails named rather than spending prod quota.
+    pub preview_provider_name: Option<String>,
+    pub preview_provider_protocol: Option<String>,
+    pub preview_provider_base_url: Option<String>,
+    pub preview_provider_model: Option<String>,
+    pub preview_provider_key_env: Option<String>,
 }
 
 pub const ACCRETION_KEYS: &[&str] = &[
@@ -80,6 +89,11 @@ pub const ACCRETION_KEYS: &[&str] = &[
     "live_home_path",
     "live_ledger_path",
     "live_kernel_db_path",
+    "preview_provider_name",
+    "preview_provider_protocol",
+    "preview_provider_base_url",
+    "preview_provider_model",
+    "preview_provider_key_env",
 ];
 
 impl AccretionConfig {
@@ -197,6 +211,21 @@ impl AccretionConfig {
                 }
                 "live_kernel_db_path" => {
                     cfg.live_kernel_db_path = Some(parse_nonempty_string(key, value)?);
+                }
+                "preview_provider_name" => {
+                    cfg.preview_provider_name = Some(parse_nonempty_string(key, value)?);
+                }
+                "preview_provider_protocol" => {
+                    cfg.preview_provider_protocol = Some(parse_nonempty_string(key, value)?);
+                }
+                "preview_provider_base_url" => {
+                    cfg.preview_provider_base_url = Some(parse_nonempty_string(key, value)?);
+                }
+                "preview_provider_model" => {
+                    cfg.preview_provider_model = Some(parse_nonempty_string(key, value)?);
+                }
+                "preview_provider_key_env" => {
+                    cfg.preview_provider_key_env = Some(parse_nonempty_string(key, value)?);
                 }
                 _ => unreachable!("known-key check above"),
             }
@@ -592,6 +621,10 @@ pub fn authorize_promotion(
 #[serde(default)]
 pub struct BuildEvidence {
     pub ok: bool,
+    /// Path the server hashed itself; caller `ok`/hash claims
+    /// are overwritten from the file (B2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
     /// sha256 hex (optionally `sha256:`-prefixed) of the built
     /// binary/artifact payload.
     pub binary_hash: Option<String>,
@@ -621,6 +654,8 @@ pub struct MigrationEvidence {
 pub struct QuirkEvidence {
     pub passed: bool,
     pub fixtures: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -654,8 +689,26 @@ pub struct NewDependency {
 pub struct GateInput {
     pub author: String,
     pub build: Option<BuildEvidence>,
-    /// Full workspace test run log (cargo test output).
+    /// Full workspace test run log (cargo test output). The api
+    /// layer replaces this with a server rerun and binds it by
+    /// artifact id + sha256; caller-supplied logs never count.
     pub test_log: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_log_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_log_artifact_id: Option<String>,
+    /// Server-derived git binding: worktree head + diff hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_sha256: Option<String>,
+    /// True only when the api layer derived changed_files/diff
+    /// from the task worktree itself. Caller JSON cannot set
+    /// this past the api (it is stripped and re-derived).
+    #[serde(default)]
+    pub server_derived: bool,
     pub baseline_test_count: Option<u64>,
     pub removed_tests: Vec<RemovedTest>,
     pub fmt_ok: Option<bool>,
@@ -1040,6 +1093,16 @@ pub fn evaluate_gates(input: &GateInput) -> GateReport {
                 if !build.ok {
                     failures.push("release build did not succeed".to_string());
                 }
+                if build
+                    .binary_path
+                    .as_deref()
+                    .is_none_or(|p| p.trim().is_empty())
+                {
+                    failures.push(
+                        "build binary_path missing; the server hashes the binary itself, a claimed hash is not evidence"
+                            .to_string(),
+                    );
+                }
                 match &build.binary_hash {
                     None => failures.push("binary hash not recorded".to_string()),
                     Some(hash) if !valid_sha256(hash) => failures.push(format!(
@@ -1056,6 +1119,7 @@ pub fn evaluate_gates(input: &GateInput) -> GateReport {
             json!({
                 "ok": input.build.as_ref().map(|b| b.ok),
                 "binary_hash": input.build.as_ref().and_then(|b| b.binary_hash.clone()),
+                "binary_path": input.build.as_ref().and_then(|b| b.binary_path.clone()),
                 "target": input.build.as_ref().and_then(|b| b.target.clone()),
             }),
         ));
@@ -1082,6 +1146,29 @@ pub fn evaluate_gates(input: &GateInput) -> GateReport {
                     .to_string(),
             ),
             _ => {}
+        }
+        if let Some(log) = &input.test_log {
+            match &input.test_log_sha256 {
+                None => failures.push(
+                    "test log is not hash-bound to a stored artifact; caller-supplied logs are not evidence"
+                        .to_string(),
+                ),
+                Some(hash) if *hash != kernel::sha256::sha256_hex(log.as_bytes()) => failures.push(
+                    "test log hash does not match the log; evidence was tampered or mismatched"
+                        .to_string(),
+                ),
+                _ => {}
+            }
+            if input
+                .test_log_artifact_id
+                .as_deref()
+                .is_none_or(|a| a.trim().is_empty())
+            {
+                failures.push(
+                    "test log artifact id missing; evidence must resolve to a stored artifact"
+                        .to_string(),
+                );
+            }
         }
         if test_failures > 0 {
             failures.push(format!(
@@ -1189,6 +1276,31 @@ pub fn evaluate_gates(input: &GateInput) -> GateReport {
     // weakened tests without justification fail here (§5.6).
     {
         let mut failures = Vec::new();
+        if input.author.trim().is_empty() {
+            failures.push(
+                "author identity missing; independence cannot be checked against an empty author"
+                    .to_string(),
+            );
+        }
+        if !input.server_derived {
+            failures.push(
+                "changed_files/diff were not server-derived from the task worktree; caller-supplied diff evidence is not accepted"
+                    .to_string(),
+            );
+        }
+        if input.changed_files.is_empty() || diff.trim().is_empty() {
+            failures.push(
+                "server-derived diff is empty; an empty change cannot pass policy/migration/quirk/dependency gates vacuously"
+                    .to_string(),
+            );
+        }
+        if let Some(diff_hash) = &input.diff_sha256 {
+            if *diff_hash != kernel::sha256::sha256_hex(diff.as_bytes()) {
+                failures.push("diff hash does not match the server-derived diff".to_string());
+            }
+        } else if input.server_derived {
+            failures.push("diff hash missing from server-derived evidence".to_string());
+        }
         match &input.review {
             None => failures.push(
                 "independent review verdict missing (the authoring run's own success is necessary, never sufficient)"
@@ -1202,6 +1314,12 @@ pub fn evaluate_gates(input: &GateInput) -> GateReport {
                         "reviewer {} is the author; review must be independent",
                         review.reviewer
                     ));
+                }
+                if review.artifact_id.as_deref().is_none_or(|a| a.trim().is_empty()) {
+                    failures.push(
+                        "review artifact id missing; the verdict must resolve to a stored independent review artifact"
+                            .to_string(),
+                    );
                 }
                 if !matches!(
                     review.verdict.trim().to_ascii_lowercase().as_str(),
@@ -1336,13 +1454,14 @@ pub fn evaluate_gates(input: &GateInput) -> GateReport {
                 ));
             }
             match &input.oz_review {
-                None => failures.push(
-                    "policy-surface diff requires oz review recorded in the request".to_string(),
+                // Only an operator-recorded decision counts; the
+                // api stamps this shape from the authenticated
+                // operator surface and strips caller values (B2).
+                Some(review) if is_operator_recorded_review(review) => {}
+                _ => failures.push(
+                    "policy-surface diff requires an operator-recorded oz review decision (caller-supplied review strings do not count)"
+                        .to_string(),
                 ),
-                Some(review) if review.trim().is_empty() => failures.push(
-                    "policy-surface diff requires oz review recorded in the request".to_string(),
-                ),
-                _ => {}
             }
         }
         for dep in &input.new_dependencies {
@@ -1365,7 +1484,7 @@ pub fn evaluate_gates(input: &GateInput) -> GateReport {
             json!({
                 "policy_surface_files": policy_files,
                 "separate_policy_request": input.separate_policy_request,
-                "oz_review_recorded": input.oz_review.as_ref().map(|r| !r.trim().is_empty()).unwrap_or(false),
+                "oz_review_recorded": input.oz_review.as_deref().is_some_and(is_operator_recorded_review),
                 "new_dependencies": input.new_dependencies,
                 "detected_dependencies": detected_deps,
                 "undeclared_dependencies": undeclared,
@@ -1387,6 +1506,17 @@ pub fn evaluate_gates(input: &GateInput) -> GateReport {
         new_dependencies: input.new_dependencies.clone(),
         undeclared_dependencies: undeclared,
     }
+}
+
+/// Operator-recorded oz review stamp: `operator:<identity>:<decision>`
+/// written only by the api layer from the authenticated operator
+/// surface. A free-form caller string never matches by accident
+/// because the api strips the field before evaluation.
+pub fn is_operator_recorded_review(s: &str) -> bool {
+    let mut parts = s.splitn(3, ':');
+    matches!(parts.next(), Some("operator"))
+        && parts.next().is_some_and(|id| !id.trim().is_empty())
+        && parts.next().is_some_and(|d| !d.trim().is_empty())
 }
 
 fn same_identity(a: &str, b: &str) -> bool {
@@ -1665,8 +1795,28 @@ pub fn deploy_rollback(home: &Path, actor: &Actor) -> Result<Value, String> {
 // ---- preview shadow manager (§5.4) --------------------------------
 
 #[derive(Debug, Clone)]
+pub struct PreviewProvider {
+    pub name: String,
+    pub protocol: String,
+    pub base_url: String,
+    pub model: String,
+    /// Scoped preview key env name; must not collide with any
+    /// prod pool env (checked against `prod_env_names`).
+    pub key_env: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct PreviewSpec {
     pub binary: PathBuf,
+    /// Gate-recorded sha256 of the candidate binary; spawn
+    /// refuses a binary whose hash differs (H1 binding).
+    pub expected_binary_hash: String,
+    /// The only provider preview may call; None = empty pool,
+    /// verification then fails named (no prod quota fallback).
+    pub preview_provider: Option<PreviewProvider>,
+    /// Env names used by the prod pool; preview key env must
+    /// not be among them, and none are passed through.
+    pub prod_env_names: Vec<String>,
     pub preview_home: PathBuf,
     /// 0 = pick a free loopback port.
     pub port: u16,
@@ -1684,9 +1834,9 @@ pub struct PreviewSpec {
 }
 
 fn canonicalish(path: &Path) -> PathBuf {
-    // Lexical normalization sufficient for overlap refusal:
-    // absolute-ize against cwd, fold `.`/`..` without touching
-    // the filesystem (preview home may not exist yet).
+    // Canonicalize the deepest existing ancestor (resolving
+    // symlinks) and append the not-yet-existing tail lexically,
+    // so a preview home symlinked into prod overlaps prod (H1).
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -1694,22 +1844,45 @@ fn canonicalish(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     };
-    let mut out = PathBuf::new();
+    let mut lexical = PathBuf::new();
     for part in abs.components() {
         match part {
             std::path::Component::ParentDir => {
-                out.pop();
+                lexical.pop();
             }
             std::path::Component::CurDir => {}
-            other => out.push(other.as_os_str()),
+            other => lexical.push(other.as_os_str()),
         }
     }
-    out
+    let mut ancestor = lexical.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&ancestor) {
+            let mut out = canon;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match ancestor.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                ancestor.pop();
+            }
+            None => return lexical,
+        }
+    }
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
     let (a, b) = (canonicalish(a), canonicalish(b));
     a == b || a.starts_with(&b) || b.starts_with(&a)
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("cannot read {} for hashing: {e}", path.display()))?;
+    Ok(kernel::sha256::sha256_hex(&bytes))
 }
 
 /// Refuse any preview spec that could touch prod: overlapping
@@ -1750,7 +1923,7 @@ pub fn validate_preview_spec(spec: &PreviewSpec) -> Result<(), String> {
         }
     }
     if let Some(ledger) = &spec.ledger_source {
-        let dest = spec.preview_home.join("ledger.sqlite3");
+        let dest = spec.preview_home.join("config/harness/ledger.sqlite3");
         if canonicalish(ledger) == canonicalish(&dest) {
             return Err(
                 "preview_ledger_is_source: ledger copy destination must differ from its source"
@@ -1763,6 +1936,59 @@ pub fn validate_preview_spec(spec: &PreviewSpec) -> Result<(), String> {
             "preview_binary_missing: candidate binary {} does not exist",
             spec.binary.display()
         ));
+    }
+    // Symlinked preview home is refused outright, even if it
+    // currently points somewhere harmless.
+    if let Ok(meta) = std::fs::symlink_metadata(&spec.preview_home) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "preview_home_symlink: preview home {} is a symlink; preview homes are fresh real directories",
+                spec.preview_home.display()
+            ));
+        }
+    }
+    if !valid_sha256(&spec.expected_binary_hash) {
+        return Err(
+            "preview_binary_hash_required: preview spawn requires the gate-recorded binary sha256"
+                .to_string(),
+        );
+    }
+    let actual = sha256_file(&spec.binary)?;
+    let expected = spec
+        .expected_binary_hash
+        .strip_prefix("sha256:")
+        .unwrap_or(&spec.expected_binary_hash);
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(format!(
+            "preview_binary_hash_mismatch: candidate binary hash {actual} != gate-recorded {expected}; preview verifies the exact gated binary or nothing"
+        ));
+    }
+    if spec
+        .extra_args
+        .iter()
+        .any(|a| a == "--token" || a == &spec.token)
+    {
+        return Err(
+            "preview_token_in_argv: the preview token travels by env only, never argv".to_string(),
+        );
+    }
+    if let Some(provider) = &spec.preview_provider {
+        router::accretion::validate_candidate_base_url(
+            &provider.protocol,
+            &provider.base_url,
+            false,
+        )
+        .map_err(|e| format!("preview_provider_invalid: {e}"))?;
+        if let Some(env) = &provider.key_env {
+            if spec.prod_env_names.iter().any(|e| e == env)
+                || router::accretion::SYSTEM_ENV_DENYLIST.contains(&env.as_str())
+                || env.starts_with("HARNESS_")
+            {
+                return Err(format!(
+                    "preview_key_env_is_prod_env: preview key env {env} collides with prod/system env; preview gets a scoped key or none"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1806,7 +2032,9 @@ impl PreviewHandle {
         });
     }
     pub fn verification_passed(&self) -> bool {
-        !self.steps.is_empty() && self.steps.iter().all(|s| s.status != "failed")
+        // Every named step must pass; skipped_named is a failure
+        // to verify, never a pass (H1).
+        !self.steps.is_empty() && self.steps.iter().all(|s| s.status == "passed")
     }
 }
 
@@ -1819,23 +2047,111 @@ fn free_loopback_port() -> Result<u16, String> {
         .map_err(|e| format!("cannot read preview port: {e}"))
 }
 
-/// Spawn the candidate binary as a preview shadow: own
-/// HARNESS_HOME (created fresh or as-is), own loopback port, own
-/// token, ledger copied in. Prod home/db/port/token refusals run
-/// first (`validate_preview_spec`).
+fn toml_basic_string(v: &str) -> String {
+    format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The preview shadow's own providers.toml: at most the scoped
+/// preview provider, auto_preview off, nothing from prod config.
+/// Always written — a missing config file would fall back to the
+/// sample pool with prod env names.
+pub fn preview_config_toml(provider: Option<&PreviewProvider>) -> String {
+    let mut out = String::from("[accretion]\nauto_preview = false\n");
+    match provider {
+        Some(p) => {
+            out.push_str(&format!(
+                "\n[[pool]]\nname = {}\nprotocol = {}\nbase_url = {}\nmodel = {}\n",
+                toml_basic_string(&p.name),
+                toml_basic_string(&p.protocol),
+                toml_basic_string(&p.base_url),
+                toml_basic_string(&p.model),
+            ));
+            if let Some(env) = &p.key_env {
+                out.push_str(&format!("api_key_env = {}\n", toml_basic_string(env)));
+            }
+        }
+        None => out.push_str("\npool = []\n"),
+    }
+    out
+}
+
+/// Spawn the candidate binary as a preview shadow (H1): fresh
+/// real preview home, env_clear + allowlist (no prod provider
+/// keys, no prod token), own HOME/XDG dirs, generated preview
+/// config, ledger copied into the preview config dir (the path
+/// the candidate will actually open), token by env only.
 pub fn spawn_preview(spec: &PreviewSpec) -> Result<PreviewHandle, String> {
     validate_preview_spec(spec)?;
-    std::fs::create_dir_all(&spec.preview_home).map_err(|e| {
-        format!(
-            "cannot create preview home {}: {e}",
-            spec.preview_home.display()
-        )
-    })?;
+    if spec.preview_home.exists() {
+        let non_empty = std::fs::read_dir(&spec.preview_home)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(true);
+        if non_empty {
+            return Err(format!(
+                "preview_home_not_fresh: preview home {} already has contents; each verification run gets a fresh home",
+                spec.preview_home.display()
+            ));
+        }
+    }
+    for sub in ["", "home", "config/harness", "data", "cache"] {
+        let dir = if sub.is_empty() {
+            spec.preview_home.clone()
+        } else {
+            spec.preview_home.join(sub)
+        };
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create preview dir {}: {e}", dir.display()))?;
+    }
     let mut steps = Vec::new();
-    if let Some(ledger) = &spec.ledger_source {
-        let dest = spec.preview_home.join("ledger.sqlite3");
-        if ledger.exists() {
-            std::fs::copy(ledger, &dest).map_err(|e| {
+    steps.push(PreviewStep {
+        name: "binary_hash".to_string(),
+        status: "passed".to_string(),
+        detail: format!(
+            "binary sha256 {} matches gate evidence",
+            sha256_file(&spec.binary)?
+        ),
+    });
+    // Generated preview config (never prod providers.toml).
+    let config_path = spec.preview_home.join("providers.toml");
+    std::fs::write(
+        &config_path,
+        preview_config_toml(spec.preview_provider.as_ref()),
+    )
+    .map_err(|e| format!("cannot write preview config {}: {e}", config_path.display()))?;
+    steps.push(PreviewStep {
+        name: "preview_config".to_string(),
+        status: "passed".to_string(),
+        detail: match &spec.preview_provider {
+            Some(p) => format!(
+                "generated preview config with scoped provider '{}' only",
+                p.name
+            ),
+            None => "generated preview config with empty pool (no prod keys)".to_string(),
+        },
+    });
+    // Ledger copy into the preview config dir — where
+    // default_ledger_path resolves under preview XDG_CONFIG_HOME.
+    let ledger_dest = spec.preview_home.join("config/harness/ledger.sqlite3");
+    match &spec.ledger_source {
+        Some(ledger) if ledger.exists() => {
+            if canonicalish(ledger) == canonicalish(&ledger_dest) {
+                return Err(
+                    "preview_ledger_is_source: ledger copy destination must differ from its source"
+                        .to_string(),
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if let (Ok(src), Ok(dst)) =
+                    (std::fs::metadata(ledger), std::fs::metadata(&ledger_dest))
+                {
+                    if src.dev() == dst.dev() && src.ino() == dst.ino() {
+                        return Err("preview_ledger_hardlink: ledger destination is a hardlink to the prod ledger".to_string());
+                    }
+                }
+            }
+            std::fs::copy(ledger, &ledger_dest).map_err(|e| {
                 format!(
                     "cannot copy ledger {} into preview home: {e}",
                     ledger.display()
@@ -1844,16 +2160,25 @@ pub fn spawn_preview(spec: &PreviewSpec) -> Result<PreviewHandle, String> {
             steps.push(PreviewStep {
                 name: "ledger_copy".to_string(),
                 status: "passed".to_string(),
-                detail: format!("copied {} -> {}", ledger.display(), dest.display()),
+                detail: format!("copied {} -> {}", ledger.display(), ledger_dest.display()),
             });
-        } else {
+        }
+        Some(ledger) => {
             steps.push(PreviewStep {
-                name: "ledger_copy".to_string(),
-                status: "skipped_named".to_string(),
+                name: "ledger_isolation".to_string(),
+                status: "passed".to_string(),
                 detail: format!(
-                    "ledger source {} does not exist; preview starts with a fresh ledger",
+                    "ledger source {} does not exist; preview starts with a fresh ledger in its config dir",
                     ledger.display()
                 ),
+            });
+        }
+        None => {
+            steps.push(PreviewStep {
+                name: "ledger_isolation".to_string(),
+                status: "passed".to_string(),
+                detail: "fresh ledger under preview config dir; prod ledger never opened"
+                    .to_string(),
             });
         }
     }
@@ -1870,24 +2195,46 @@ pub fn spawn_preview(spec: &PreviewSpec) -> Result<PreviewHandle, String> {
         }
     }
     let mut command = std::process::Command::new(&spec.binary);
-    if let Some(config) = &spec.config_path {
-        command.arg("--config").arg(config);
-    }
     command
+        .arg("--config")
+        .arg(&config_path)
         .arg("serve")
         .arg("--host")
         .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string())
-        .arg("--token")
-        .arg(&spec.token)
         .args(&spec.extra_args)
+        .current_dir(&spec.preview_home)
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string()),
+        )
+        .env("HOME", spec.preview_home.join("home"))
+        .env("XDG_CONFIG_HOME", spec.preview_home.join("config"))
+        .env("XDG_DATA_HOME", spec.preview_home.join("data"))
+        .env("XDG_CACHE_HOME", spec.preview_home.join("cache"))
         .env("HARNESS_HOME", &spec.preview_home)
         .env("HARNESS_API_TOKEN", &spec.token)
         .env("HARNESS_PORT", port.to_string())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    for var in ["LANG", "LC_ALL", "TERM", "TZ"] {
+        if let Ok(v) = std::env::var(var) {
+            command.env(var, v);
+        }
+    }
+    // Scoped preview key only, validated non-prod above.
+    if let Some(env) = spec
+        .preview_provider
+        .as_ref()
+        .and_then(|p| p.key_env.as_ref())
+    {
+        if let Ok(value) = std::env::var(env) {
+            command.env(env, value);
+        }
+    }
     let child = command.spawn().map_err(|e| {
         format!(
             "cannot spawn preview candidate {}: {e}",
@@ -1898,7 +2245,7 @@ pub fn spawn_preview(spec: &PreviewSpec) -> Result<PreviewHandle, String> {
         name: "spawn".to_string(),
         status: "passed".to_string(),
         detail: format!(
-            "pid {} home {} port {} (own token, redacted)",
+            "pid {} home {} port {} (env_clear, own token by env, redacted)",
             child.id(),
             spec.preview_home.display(),
             port
@@ -1984,12 +2331,21 @@ pub async fn verify_preview(handle: &mut PreviewHandle, options: &PreviewVerifyO
                 .json::<Value>()
                 .await
                 .ok()
-                .and_then(|v| v.get("data").and_then(|d| d.as_array()).map(|a| a.len()));
-            handle.record(
-                "models",
-                "passed",
-                format!("GET /v1/models ok ({} models)", count.unwrap_or(0)),
-            );
+                .and_then(|v| v.get("data").and_then(|d| d.as_array()).map(|a| a.len()))
+                .unwrap_or(0);
+            if count == 0 {
+                handle.record(
+                    "models",
+                    "failed",
+                    "GET /v1/models returned zero models; an empty pool is not a verified preview",
+                );
+            } else {
+                handle.record(
+                    "models",
+                    "passed",
+                    format!("GET /v1/models ok ({count} models)"),
+                );
+            }
         }
         Ok(resp) => handle.record(
             "models",
@@ -2011,7 +2367,20 @@ pub async fn verify_preview(handle: &mut PreviewHandle, options: &PreviewVerifyO
         .await
     {
         Ok(resp) if resp.status().is_success() => {
-            handle.record("completion", "passed", "stateless completion ok");
+            let body = resp.json::<Value>().await.unwrap_or(json!({}));
+            let content = body
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if content.trim().is_empty() {
+                handle.record(
+                    "completion",
+                    "failed",
+                    "stateless completion returned empty content",
+                );
+            } else {
+                handle.record("completion", "passed", "stateless completion ok");
+            }
         }
         Ok(resp) => {
             let status = resp.status();
@@ -2035,8 +2404,8 @@ pub async fn verify_preview(handle: &mut PreviewHandle, options: &PreviewVerifyO
     match &options.scratch_repo {
         None => handle.record(
             "kernel_task",
-            "skipped_named",
-            "no scratch repo configured for preview verification",
+            "failed",
+            "no scratch repo configured; kernel-task verification is required, not skippable",
         ),
         Some(repo) => {
             let created = client
@@ -2157,7 +2526,7 @@ pub async fn verify_preview(handle: &mut PreviewHandle, options: &PreviewVerifyO
 /// only past the bound, recording which happened.
 pub fn stop_preview(handle: &mut PreviewHandle, bound: Duration) {
     let Some(mut child) = handle.child.take() else {
-        handle.record("sigterm_stop", "skipped_named", "no child running");
+        handle.record("sigterm_stop", "failed", "no child running to stop");
         return;
     };
     let pid = child.id();
@@ -2209,18 +2578,24 @@ mod tests {
     use super::*;
 
     fn passing_input() -> GateInput {
+        let test_log = "running 10 tests\ntest result: ok. 10 passed; 0 failed; 0 ignored\n\
+                 running 5 tests\ntest result: ok. 5 passed; 0 failed; 0 ignored\n"
+            .to_string();
+        let diff = "--- a/crates/kernel/src/executor.rs\n+++ b/crates/kernel/src/executor.rs\n@@ -1 +1 @@\n-old\n+new\n".to_string();
         GateInput {
             author: "agent:task_1".to_string(),
             build: Some(BuildEvidence {
                 ok: true,
+                binary_path: Some("/tmp/candidate/harness".to_string()),
                 binary_hash: Some("a".repeat(64)),
                 target: Some("x86_64-unknown-linux-gnu".to_string()),
             }),
-            test_log: Some(
-                "running 10 tests\ntest result: ok. 10 passed; 0 failed; 0 ignored\n\
-                 running 5 tests\ntest result: ok. 5 passed; 0 failed; 0 ignored\n"
-                    .to_string(),
-            ),
+            test_log_sha256: Some(kernel::sha256::sha256_hex(test_log.as_bytes())),
+            test_log_artifact_id: Some("art_test_log".to_string()),
+            test_log: Some(test_log),
+            diff_sha256: Some(kernel::sha256::sha256_hex(diff.as_bytes())),
+            diff_text: Some(diff),
+            server_derived: true,
             baseline_test_count: Some(15),
             fmt_ok: Some(true),
             clippy_ok: Some(true),
@@ -2297,6 +2672,9 @@ mod tests {
         // Green conclusion, failing tests inside: failed gate.
         let mut input = passing_input();
         input.test_log = Some("test result: ok. 14 passed; 1 failed; 0 ignored\n".to_string());
+        input.test_log_sha256 = Some(kernel::sha256::sha256_hex(
+            input.test_log.as_deref().unwrap().as_bytes(),
+        ));
         let report = evaluate_gates(&input);
         assert!(!report.passed);
         assert!(report
@@ -2365,6 +2743,7 @@ mod tests {
         );
 
         let mut input = passing_input();
+        input.diff_sha256 = Some(kernel::sha256::sha256_hex(diff.as_bytes()));
         input.diff_text = Some(diff.to_string());
         input.changed_files = vec!["crates/kernel/tests/x.rs".to_string()];
         let report = evaluate_gates(&input);
@@ -2389,7 +2768,7 @@ mod tests {
         assert_eq!(report.policy_surface_files.len(), 2);
         input.separate_policy_request = true;
         assert!(!evaluate_gates(&input).passed, "oz review still required");
-        input.oz_review = Some("oz reviewed 2026-12-20".to_string());
+        input.oz_review = Some("operator:oz:approve".to_string());
         assert!(evaluate_gates(&input).passed);
 
         // Grant/approval/promotion paths are policy surface too.
@@ -2415,6 +2794,7 @@ mod tests {
 ";
         assert_eq!(detect_new_dependencies(diff), vec!["newcrate".to_string()]);
         let mut input = passing_input();
+        input.diff_sha256 = Some(kernel::sha256::sha256_hex(diff.as_bytes()));
         input.diff_text = Some(diff.to_string());
         let report = evaluate_gates(&input);
         assert!(!report.passed);
@@ -2445,6 +2825,7 @@ mod tests {
         input.quirk = Some(QuirkEvidence {
             passed: true,
             fixtures: vec!["gemini thought_signature".to_string()],
+            artifact_id: Some("art_quirk".to_string()),
         });
         assert!(evaluate_gates(&input).passed);
     }
@@ -2499,6 +2880,9 @@ mod tests {
     fn preview_spec_refuses_prod_home_db_port_token() {
         let base = PreviewSpec {
             binary: PathBuf::from("/bin/true"),
+            expected_binary_hash: sha256_file(Path::new("/bin/true")).unwrap(),
+            preview_provider: None,
+            prod_env_names: vec!["GEMINI_API_KEY".to_string()],
             preview_home: PathBuf::from("/tmp/harness-preview"),
             port: 18085,
             token: "preview-token".to_string(),
@@ -2534,6 +2918,81 @@ mod tests {
         let mut spec = base.clone();
         spec.token = "  ".to_string();
         assert!(validate_preview_spec(&spec).is_err());
+    }
+
+    #[test]
+    fn preview_symlink_home_and_hash_mismatch_refused() {
+        let scratch = std::env::temp_dir().join(format!(
+            "harness-preview-symlink-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let prod = scratch.join("prod");
+        std::fs::create_dir_all(&prod).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&prod, scratch.join("link")).unwrap();
+        let spec = PreviewSpec {
+            binary: PathBuf::from("/bin/true"),
+            expected_binary_hash: sha256_file(Path::new("/bin/true")).unwrap(),
+            preview_provider: None,
+            prod_env_names: Vec::new(),
+            preview_home: scratch.join("link"),
+            port: 0,
+            token: "preview-token".to_string(),
+            prod_home: prod.clone(),
+            prod_port: None,
+            prod_token: None,
+            ledger_source: None,
+            config_path: None,
+            extra_args: Vec::new(),
+        };
+        assert!(
+            validate_preview_spec(&spec).is_err(),
+            "symlink into prod refused"
+        );
+        let mut spec2 = spec.clone();
+        spec2.preview_home = scratch.join("fresh");
+        spec2.expected_binary_hash = "b".repeat(64);
+        assert!(validate_preview_spec(&spec2)
+            .unwrap_err()
+            .contains("hash_mismatch"));
+        // Prod env collision for scoped preview key refused.
+        let mut spec3 = spec.clone();
+        spec3.preview_home = scratch.join("fresh2");
+        spec3.prod_env_names = vec!["PREVIEW_API_KEY".to_string()];
+        spec3.preview_provider = Some(PreviewProvider {
+            name: "preview".to_string(),
+            protocol: "openai".to_string(),
+            base_url: "https://api.example.com/v1".to_string(),
+            model: "m".to_string(),
+            key_env: Some("PREVIEW_API_KEY".to_string()),
+        });
+        assert!(validate_preview_spec(&spec3)
+            .unwrap_err()
+            .contains("preview_key_env_is_prod_env"));
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn gates_forged_evidence_fails() {
+        // Caller-shaped evidence without server derivation.
+        let mut input = passing_input();
+        input.server_derived = false;
+        assert!(!evaluate_gates(&input).passed);
+        // Empty author + self-review.
+        let mut input = passing_input();
+        input.author = String::new();
+        assert!(!evaluate_gates(&input).passed);
+        // Tampered test log hash.
+        let mut input = passing_input();
+        input.test_log = Some("test result: ok. 999 passed; 0 failed; 0 ignored\n".to_string());
+        assert!(!evaluate_gates(&input).passed);
+        // Free-form oz review string on policy surface.
+        let mut input = passing_input();
+        input.changed_files = vec!["crates/kernel/src/policy.rs".to_string()];
+        input.separate_policy_request = true;
+        input.oz_review = Some("oz reviewed it, trust me".to_string());
+        assert!(!evaluate_gates(&input).passed);
     }
 
     #[test]
@@ -2637,10 +3096,10 @@ import json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 args = sys.argv[1:]
 port = int(args[args.index("--port") + 1])
-token = args[args.index("--token") + 1]
+token = os.environ.get("HARNESS_API_TOKEN", "")
 home = os.environ["HARNESS_HOME"]
 with open(os.path.join(home, "preview-proof.json"), "w") as f:
-    json.dump({"port": port, "token_matches": token == "preview-token"}, f)
+    json.dump({"port": port, "token_matches": token == "preview-token", "argv_has_token": "preview-token" in args or "--token" in args, "has_prod_key": "GEMINI_API_KEY" in os.environ, "xdg_config": os.environ.get("XDG_CONFIG_HOME","")}, f)
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def _json(self, obj, code=200):
@@ -2686,6 +3145,9 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
         let ledger_source = scratch.join("ledger.sqlite3");
         std::fs::write(&ledger_source, b"fake-ledger").unwrap();
         let spec = PreviewSpec {
+            expected_binary_hash: sha256_file(&fake).unwrap(),
+            preview_provider: None,
+            prod_env_names: vec!["GEMINI_API_KEY".to_string()],
             binary: fake,
             preview_home: preview_home.clone(),
             port: 0,
@@ -2725,8 +3187,23 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
         }
         // Ledger copied, prod home untouched, proof in preview home.
         assert_eq!(
-            std::fs::read(preview_home.join("ledger.sqlite3")).unwrap(),
+            std::fs::read(preview_home.join("config/harness/ledger.sqlite3")).unwrap(),
             b"fake-ledger"
+        );
+        let proof: Value = serde_json::from_slice(
+            &std::fs::read(preview_home.join("preview-proof.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(proof["token_matches"], true);
+        assert_eq!(proof["argv_has_token"], false, "token never in argv");
+        assert_eq!(proof["has_prod_key"], false, "env_clear: no prod keys");
+        assert!(proof["xdg_config"]
+            .as_str()
+            .unwrap()
+            .starts_with(preview_home.to_str().unwrap()));
+        assert!(
+            preview_home.join("providers.toml").exists(),
+            "generated preview config"
         );
         assert!(!prod_home.join("preview-proof.json").exists());
         assert!(preview_home.join("preview-proof.json").exists());

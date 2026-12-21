@@ -24,7 +24,8 @@ pub use benchmark::{
     TierEvidence, TierSource, BENCHMARK_PACK_V0_VERSION,
 };
 pub use candidate::{
-    filter_rotation_pool, is_env_var_name, looks_like_secret_value,
+    candidate_env_prefix, filter_rotation_pool, is_env_var_name, looks_like_secret_value,
+    validate_candidate_against_pool, validate_candidate_base_url, SYSTEM_ENV_DENYLIST,
     parse_candidate_definition_json, parse_candidate_definition_toml, reject_literal_secret_fields,
     rotation_pool_entries, CandidateError, CandidateState, CandidateTransition, ProviderCandidate,
     ProviderCandidateDefinition, TransitionActor, TransitionActorKind,
