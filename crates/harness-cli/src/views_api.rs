@@ -1890,9 +1890,12 @@ state maps to snapshot/event fields, unknown renders as unknown, no color-only s
 {vocabulary}\n\n\
 Current bundle (manifest + files) at v{version}:\n{bundle_json}\n\n\
 Produce the patched bundle as generation lines (preferred) or a full bundle JSON \
-{{manifest, files}} in your final message, and nothing else after it. The operator \
-previews and applies it through POST /api/views/{view_id}/patch/propose; you do not \
-apply it yourself.",
+{{manifest, files}}. Your workspace is read-only and you need no tools: do not run \
+shell commands, do not write files, do not spawn children. Call the finish tool \
+exactly once with its summary containing ONLY the generation lines (or bundle JSON) \
+and nothing else — that summary is the harvest the operator proposes through \
+POST /api/views/{view_id}/patch/propose; a prose summary of what you would build \
+is a failed patch. You do not apply it yourself.",
         version = detail.version.version,
         vocabulary = prompt_from_vocabulary(),
     );
@@ -1907,7 +1910,12 @@ apply it yourself.",
     };
     req.source_ref = Some(format!("view-patch:{view_id}@{}", detail.version.version));
     req.repo_path = Some(state.default_workspace.display().to_string());
-    req.workspace_mode = WorkspaceMode::ExistingCheckout;
+    // Generation only: read-only workspace, no checkout card, no
+    // approval storm for a task that must not write anything.
+    // (Live 2026-12-20: existing-checkout author wandered the
+    // harness repo and finished with prose, no bundle.)
+    req.workspace_mode = WorkspaceMode::ReadOnlyShared;
+    req.child_policy = kernel::ChildPolicy::Deny;
     req.minimum_tier = Some("standard".to_string());
     let key = normalize_idempotency_key(
         headers
@@ -3301,6 +3309,12 @@ mod tests {
             "brief carries the generated vocabulary"
         );
         assert_eq!(task.source_ref.as_deref(), Some("view-patch:chat@1"));
+        assert_eq!(task.workspace_mode, "read_only_shared");
+        assert_eq!(task.child_policy, "deny");
+        assert!(
+            task.prompt.contains("summary containing ONLY"),
+            "brief names the harvest channel"
+        );
 
         // Generation lines propose against the pinned manifest
         // and synthesize a servable entry.
