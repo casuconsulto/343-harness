@@ -1649,8 +1649,7 @@ pub async fn run_server(
         )
         .route(
             "/api/providers/candidates",
-            get(accretion_api::handle_list_candidates)
-                .post(accretion_api::handle_add_candidate),
+            get(accretion_api::handle_list_candidates).post(accretion_api::handle_add_candidate),
         )
         .route(
             "/api/providers/candidates/{name}/probe",
@@ -1658,8 +1657,7 @@ pub async fn run_server(
         )
         .route(
             "/api/promotions",
-            get(accretion_api::handle_list_promotions)
-                .post(accretion_api::handle_create_promotion),
+            get(accretion_api::handle_list_promotions).post(accretion_api::handle_create_promotion),
         )
         .route(
             "/api/promotions/{id}/decide",

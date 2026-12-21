@@ -588,7 +588,11 @@ pub(crate) fn seg(raw: &str) -> String {
     out
 }
 
-pub(crate) async fn daemon_request(method: &str, path: &str, body: Option<Value>) -> anyhow::Result<Value> {
+pub(crate) async fn daemon_request(
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> anyhow::Result<Value> {
     daemon_request_keyed(method, path, body, None).await
 }
 

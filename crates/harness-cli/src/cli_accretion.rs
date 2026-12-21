@@ -217,32 +217,34 @@ fn parse_json_arg(raw: Option<String>, what: &str) -> anyhow::Result<Option<Valu
     }
 }
 
-/// Candidate add body (pure, contract-testable): env names only,
-/// no secret-shaped fields ever leave the cli.
-pub(crate) fn candidate_add_body(
-    name: &str,
-    protocol: &str,
-    base_url: &str,
-    api_key_env: Option<&str>,
-    account_id_env: Option<&str>,
-    model: Option<&str>,
-    claims_vision: bool,
-    claims_streaming: bool,
-) -> Value {
+/// Candidate add fields (pure, contract-testable): env names
+/// only, no secret-shaped fields ever leave the cli.
+pub(crate) struct CandidateAddBody<'a> {
+    pub name: &'a str,
+    pub protocol: &'a str,
+    pub base_url: &'a str,
+    pub api_key_env: Option<&'a str>,
+    pub account_id_env: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub claims_vision: bool,
+    pub claims_streaming: bool,
+}
+
+pub(crate) fn candidate_add_body(fields: CandidateAddBody<'_>) -> Value {
     let mut body = json!({
-        "name": name,
-        "protocol": protocol,
-        "base_url": base_url,
-        "claims_vision": claims_vision,
-        "claims_streaming": claims_streaming,
+        "name": fields.name,
+        "protocol": fields.protocol,
+        "base_url": fields.base_url,
+        "claims_vision": fields.claims_vision,
+        "claims_streaming": fields.claims_streaming,
     });
-    if let Some(env) = api_key_env {
+    if let Some(env) = fields.api_key_env {
         body["api_key_env"] = json!(env);
     }
-    if let Some(env) = account_id_env {
+    if let Some(env) = fields.account_id_env {
         body["account_id_env"] = json!(env);
     }
-    if let Some(model) = model {
+    if let Some(model) = fields.model {
         body["model"] = json!(model);
     }
     body
@@ -382,16 +384,16 @@ pub async fn run_provider_command(cmd: ProviderCommands) -> anyhow::Result<()> {
                 claims_streaming,
                 idempotency_key,
             } => {
-                let body = candidate_add_body(
-                    &name,
-                    &protocol,
-                    &base_url,
-                    api_key_env.as_deref(),
-                    account_id_env.as_deref(),
-                    model.as_deref(),
+                let body = candidate_add_body(CandidateAddBody {
+                    name: &name,
+                    protocol: &protocol,
+                    base_url: &base_url,
+                    api_key_env: api_key_env.as_deref(),
+                    account_id_env: account_id_env.as_deref(),
+                    model: model.as_deref(),
                     claims_vision,
                     claims_streaming,
-                );
+                });
                 let key = new_idempotency_key(idempotency_key);
                 let value = daemon_request_keyed(
                     "POST",

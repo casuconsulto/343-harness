@@ -16,7 +16,13 @@ evidence machinery lives in the router lane
   (`accretion::authorize_promotion`), at the api surface
   (operator-only routes, view sessions classified
   `OperatorOnly`), and again in the kernel store by actor
-  surface. there is no config switch for this.
+  surface. there is no config switch for this. **scope of
+  that claim, corrected after the slice-4 review (B1):** it
+  holds for actors the daemon can distinguish. it does not
+  hold against a same-uid shell process on the box — see
+  "security boundary, honestly" below. "unreachable from
+  every surface" was false as written and is not claimed
+  anymore.
 - **dev → preview may be policy-approved**: `[accretion]
   auto_preview` (default **off**). when on, a gates-passing
   dev→preview promotion request is decided immediately with
@@ -31,10 +37,63 @@ evidence machinery lives in the router lane
   requires an independent reviewer (reviewer ≠ author) with an
   approval verdict artifact.
 
+## security boundary, honestly (review B1)
+
+the daemon, its kernel tasks, and their shell processes run
+as the **same uid** on the same box. there is no process
+isolation between a task shell and the operator surface
+today, and every claim in this doc is bounded by that fact:
+
+- a kernel-task shell is loopback, and tokenless loopback is
+  an operator principal on the general routes. with a token
+  configured, a same-uid shell can read it from the daemon's
+  environ (`/proc/*/environ`) or skip the api entirely and
+  write the kernel db directly. the review probed both
+  shapes as Allow.
+- the protected-path shell check is **exact-substring
+  scanning: a tripwire, not a boundary**. relative paths,
+  variable expansion, string concatenation, symlinks, and
+  script-on-stdin shapes all evade it (probed). it catches
+  the honest/direct shape and names it; it does not confine
+  a process that wants around it. the structured
+  write_file/process-cwd path checks are stronger (lexical
+  normalization, symlink resolution) but they only govern
+  the tools that call them.
+- verification commands and the legacy agent-turn/tui/mcp
+  gate historically bypassed the protected registry
+  entirely; the fix batch classifies them through it, which
+  raises the tripwire, not the ceiling.
+
+mitigations in the fix batch (operator token unreachable
+from task shells, `/proc` environ shapes denied, protected
+registry in the legacy gate, verification classified
+through protected paths) shrink the hole. they do not close
+it: same-uid is same-uid. **the real boundary is process
+isolation, and it is its own future slice — slice 9,
+process isolation / operator-surface separation** (spec
+amendment §17): operator surface on a separate uid or a
+unix socket with peer credentials task processes cannot
+satisfy, task shells under a uid that cannot read the
+daemon environ, token file, state home, or db, and
+protected paths enforced by the filesystem instead of
+string scanning. until slice 9 lands, treat every
+"oz-only" / "denied outright" statement in this doc and the
+spec as *policy enforced against distinguishable actors,
+tripwire against same-uid shells* — and do not let registry
+artifacts start executing on the strength of the stronger
+reading.
+
 ## promotion gates (§5.3)
 
 `accretion::evaluate_gates` reads evidence supplied with the
-request and trusts none of it implicitly:
+request. honesty note (review B2/H8): the evidence is
+caller-supplied and, until the fix batch's server-derived /
+hash-bound evidence lands, nothing binds it to the task,
+commit, or artifact being promoted — a fabricated passing
+report passes. the gates check shape and internal
+consistency; they are not yet proof. detector evasions are
+pinned as ignored tests in
+`crates/harness-cli/tests/accretion_detectors_slice4.rs`.
 
 1. **build** — ok + sha256 binary hash recorded.
 2. **tests** — full-suite count **parsed from the run log**

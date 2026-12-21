@@ -421,10 +421,26 @@ fn provider_candidates_and_quirk_fixtures() {
         .update_provider_candidate(&agent(), "cerebras", None, None, Some("strong"), None, None)
         .is_err());
     let probe = store
-        .create_artifact(None, None, "provider_probe", "application/json", b"{}", None, json!({}))
+        .create_artifact(
+            None,
+            None,
+            "provider_probe",
+            "application/json",
+            b"{}",
+            None,
+            json!({}),
+        )
         .unwrap();
     let bench = store
-        .create_artifact(None, None, "benchmark", "application/json", b"{}", None, json!({}))
+        .create_artifact(
+            None,
+            None,
+            "benchmark",
+            "application/json",
+            b"{}",
+            None,
+            json!({}),
+        )
         .unwrap();
     let row = store
         .update_provider_candidate(
@@ -667,8 +683,10 @@ fn self_task_identity_mode_and_brief_helpers() {
             "{url}"
         );
     }
-    let mut cfg = AccretionConfig::default();
-    cfg.harness_repo_remote = Some("https://github.com/casuconsulto/343-harness".into());
+    let cfg = AccretionConfig {
+        harness_repo_remote: Some("https://github.com/casuconsulto/343-harness".into()),
+        ..AccretionConfig::default()
+    };
     assert!(is_harness_repo(
         Some("git@github.com:casuconsulto/343-harness.git"),
         None,

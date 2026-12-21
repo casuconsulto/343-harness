@@ -420,9 +420,7 @@ pub(crate) fn classify(method: &Method, path: &str) -> RouteAccess {
                 ["api", "registry", _, "revoke"] => RouteAccess::OperatorOnly,
                 ["api", "registry", _, "rollback"] => RouteAccess::OperatorOnly,
                 ["api", "providers", "candidates"] if post => RouteAccess::OperatorOnly,
-                ["api", "providers", "candidates", _, "probe"] => {
-                    RouteAccess::OperatorOnly
-                }
+                ["api", "providers", "candidates", _, "probe"] => RouteAccess::OperatorOnly,
                 ["api", "promotions"] if post => RouteAccess::OperatorOnly,
                 ["api", "promotions", _, "decide"] => RouteAccess::OperatorOnly,
                 ["api", "deploy", "rollback"] => RouteAccess::OperatorOnly,

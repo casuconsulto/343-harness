@@ -581,7 +581,7 @@ and cli are harness-cli's. A view is a client: snapshot +
 sequenced events in, commands through the same api out. The
 kernel stores bundles and never executes view code.
 
-- **registry** (schema migration 2, additive: `views`,
+- **registry** (schema migration 3, additive: `views`,
   `view_versions`, `view_patches`, `view_sessions`, same
   checksum discipline as migration 1; a v1 DB upgrades in
   place, a checksum mismatch that does not verify refuses).
@@ -701,7 +701,15 @@ surface in `docs/accretion.md`.
 - **prod decide is oz-only at every layer**: gate policy,
   api operator-only classification, and the kernel store's
   actor-surface check all refuse agent/view/policy, hotfix
-  included. no config exception exists.
+  included. no config exception exists. scope, corrected
+  after the slice-4 review (B1): those layers distinguish
+  actors inside the daemon; a same-uid task shell is not
+  separated from the operator surface (loopback principal,
+  daemon environ, direct db write all probed), and shell
+  protected-path scanning is a tripwire, not confinement.
+  full separation is slice 9 (process isolation /
+  operator-surface separation); see `docs/accretion.md`,
+  "security boundary, honestly".
 - **`auto_preview` defaults off**: dev → preview waits for oz
   per request until oz enables the recorded policy switch;
   when on, policy decisions record basis
