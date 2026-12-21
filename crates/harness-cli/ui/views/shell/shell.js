@@ -84,6 +84,8 @@
   frames.live = { el: liveFrame, ready: false, lastHeartbeat: 0, seq: null, approvalIds: [] };
   frames.preview = { el: previewFrame, ready: false, lastHeartbeat: 0, seq: null, approvalIds: [] };
 
+  /* Notices live in the expandable panel; only blocking failures
+   * surface as a banner over the conversation. */
   function notice(text) {
     var p = document.createElement('p');
     p.textContent = text;
@@ -91,6 +93,10 @@
     box.appendChild(p);
     while (box.children.length > 30) box.removeChild(box.firstChild);
     box.scrollTop = box.scrollHeight;
+    if (/failed|refused|needs an operator token|HTTP 4|HTTP 5/i.test(text)) {
+      $('alert-text').textContent = text;
+      $('alert-banner').classList.add('show');
+    }
   }
 
   function setStatus(icon, label) {
@@ -762,6 +768,9 @@
   };
   $('reload-btn').addEventListener('click', reloadLive);
   $('frozen-reload-btn').addEventListener('click', reloadLive);
+  $('alert-dismiss').addEventListener('click', function () {
+    $('alert-banner').classList.remove('show');
+  });
 
   var dialog = $('token-dialog');
   $('token-btn').addEventListener('click', function () {

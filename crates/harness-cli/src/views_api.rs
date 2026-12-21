@@ -3518,6 +3518,12 @@ mod tests {
         assert!(html.contains("/views/shell/shell.js"), "{html:.200}");
         assert!(html.contains("/views/shared/fold.js"));
         assert!(html.contains("sandbox=\"allow-scripts\""));
+        // Minimal genesis surface: plumbing behind one expandable
+        // affordance, no visible header chrome by default.
+        assert!(html.contains("shell-panel"), "{html:.200}");
+        assert!(html.contains("<details"), "{html:.200}");
+        assert!(!html.contains("shell-bar"), "{html:.200}");
+        assert!(!html.contains("<header"), "{html:.200}");
         let csp = headers
             .get(header::CONTENT_SECURITY_POLICY)
             .unwrap()
@@ -3556,7 +3562,7 @@ mod tests {
                 )
                 .await,
                 "text/css",
-                "shell-bar",
+                "shell-panel",
             ),
             (
                 handle_shared_asset(

@@ -3,28 +3,40 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>343-harness — views</title>
-<meta name="description" content="authenticated shell for 343-harness registry views; base conversational interface, everything else generated">
+<title>343-harness</title>
+<meta name="description" content="base conversational interface; everything else generated">
 <!-- system fonts only; no external requests of any kind (§6.5) -->
 <link rel="stylesheet" href="/views/shell/shell.css">
 </head>
 <body>
-<header class="shell-bar">
-  <h1>343-harness views</h1>
-  <label>view
-    <select id="view-select" aria-label="registry view"></select>
-  </label>
-  <span class="status" id="conn-status" role="status">
-    <span class="icon" aria-hidden="true">○</span><span id="conn-label">starting</span>
-  </span>
-  <span class="seq" id="seq-label">seq —</span>
-  <span class="spacer"></span>
-  <button id="preview-btn" type="button" aria-pressed="false">preview frame</button>
-  <button id="export-btn" type="button">static export</button>
-  <button id="reload-btn" type="button">reload view</button>
-  <button id="token-btn" type="button">operator token</button>
-</header>
+<!-- genesis surface: the conversation fills the viewport. all shell
+     plumbing lives behind one expandable affordance; nothing else
+     is visible until asked for or until it blocks use. -->
+<details class="shell-panel" id="shell-panel">
+  <summary aria-label="shell controls">⋯</summary>
+  <div class="panel-body">
+    <h1>343-harness</h1>
+    <label>view
+      <select id="view-select" aria-label="registry view"></select>
+    </label>
+    <p class="status" id="conn-status" role="status">
+      <span class="icon" aria-hidden="true">○</span><span id="conn-label">starting</span>
+      <span class="seq" id="seq-label">seq —</span>
+    </p>
+    <div class="panel-actions">
+      <button id="preview-btn" type="button" aria-pressed="false">preview frame</button>
+      <button id="export-btn" type="button">static export</button>
+      <button id="reload-btn" type="button">reload view</button>
+      <button id="token-btn" type="button">operator token</button>
+    </div>
+    <section class="notices" id="notices" aria-live="polite" aria-label="shell notices"></section>
+  </div>
+</details>
 
+<div class="banner alert" id="alert-banner" role="alert">
+  <span aria-hidden="true">▲</span> <span id="alert-text"></span>
+  <button id="alert-dismiss" type="button">dismiss</button>
+</div>
 <div class="banner replay" id="replay-banner" role="alert"></div>
 <div class="banner frozen" id="frozen-banner" role="alert">
   <span aria-hidden="true">■</span> view frame frozen — no heartbeat.
@@ -38,7 +50,7 @@
 
 <main class="frames">
   <div class="frame-wrap live" id="live-wrap">
-    <div class="frame-label" id="live-label">● live view</div>
+    <div class="frame-label sr-only" id="live-label">● live view</div>
     <!-- sandbox="allow-scripts" only: opaque origin, no same-origin,
          no storage, no top navigation (§6.5). src is set by shell.js
          to /views/{view_id}/bundle -->
@@ -53,8 +65,6 @@
       sandbox="allow-scripts"></iframe>
   </div>
 </main>
-
-<section class="notices" id="notices" aria-live="polite" aria-label="shell notices"></section>
 
 <dialog class="token-dialog" id="token-dialog" aria-labelledby="token-title">
   <h2 id="token-title">operator token</h2>
