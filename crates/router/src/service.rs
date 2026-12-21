@@ -7,6 +7,11 @@
 //! limits, quota reservations, health cooldowns, and capability rules.
 
 use crate::adapters::{AdapterRegistry, CompletionResponse, ProviderRequest, ToolDefinition};
+use crate::capability::{
+    default_embed_model, default_rerank_model, dialect_for, CapabilityDialect, CohereAdapter,
+    EmbedAdapter, EmbedRequest, EmbedResponse, GeminiEmbedAdapter, OllamaEmbedAdapter,
+    OpenAiEmbedAdapter, RerankAdapter, RerankRequest, RerankResponse,
+};
 use crate::compactor::{compact_messages_to_target, estimate_messages_tokens, CompactionRecord};
 use crate::config::{CapabilityTier, PoolEntry, RouterConfig};
 use crate::error::{ErrorAction, ProviderError};
@@ -756,6 +761,20 @@ impl ReservationManager {
 // RouterService
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone)]
+pub struct RoutedEmbed {
+    pub response: EmbedResponse,
+    pub provider_entry: String,
+    pub key_alias: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoutedRerank {
+    pub response: RerankResponse,
+    pub provider_entry: String,
+    pub key_alias: String,
+}
+
 struct RouterServiceInner {
     config: RouterConfig,
     client: reqwest::Client,
@@ -1205,6 +1224,212 @@ impl RouterService {
     /// that entry, a known negotiated model resolves to its entry, and an
     /// unknown model is a preference with autopick failover.
     #[allow(clippy::too_many_arguments)]
+
+    fn capability_candidates(
+        &self,
+        cap: &str,
+        provider: Option<&str>,
+        model_pin: Option<&str>,
+        kind_model: fn(&PoolEntry) -> Option<String>,
+    ) -> Vec<(PoolEntry, String)> {
+        let now = Utc::now().timestamp().max(0) as u64;
+        let mut out: Vec<(PoolEntry, String)> = self
+            .inner
+            .config
+            .pool
+            .iter()
+            .filter(|e| e.supports_capability(cap))
+            .filter(|e| dialect_for(e) != CapabilityDialect::Unsupported)
+            .filter(|e| match provider {
+                None => true,
+                Some(p) => {
+                    e.name == p
+                        || e.name
+                            .strip_prefix(p)
+                            .map(|rest| rest.starts_with('-'))
+                            .unwrap_or(false)
+                }
+            })
+            .filter(|e| e.protocol == "ollama" || e.is_configured())
+            .filter(|e| {
+                self.inner.ledger.is_provider_available(&e.name, now)
+                    && self.inner.ledger.available_for_rotation(&e.name)
+            })
+            .filter_map(|e| {
+                let model = kind_model(e)?;
+                if let Some(pin) = model_pin {
+                    if pin != model {
+                        return None;
+                    }
+                }
+                Some((e.clone(), model))
+            })
+            .collect();
+        out.sort_by_key(|(e, _)| e.priority);
+        out
+    }
+
+    /// Embed via embed-capable pool entries (oz 2026-12-21): key
+    /// rotation, cooldown, ledger shared with chat. Model pin is
+    /// never silently substituted.
+    pub async fn embed(
+        &self,
+        req: &EmbedRequest,
+        provider: Option<&str>,
+        client_name: &str,
+        user_name: &str,
+    ) -> Result<RoutedEmbed> {
+        let (provider, model_pin) = match (provider, req.model.as_deref()) {
+            (None, Some(m)) if self.inner.config.pool.iter().any(|e| e.name == m) => (Some(m), None),
+            _ => (provider, req.model.as_deref()),
+        };
+        let candidates = self.capability_candidates("embed", provider, model_pin, default_embed_model);
+        if candidates.is_empty() {
+            anyhow::bail!("no embed-capable pool entry available (capability opt-in, model pin, cooldown, or keys)");
+        }
+        let mut last_err = String::new();
+        for (entry, model) in candidates {
+            let adapter: Arc<dyn EmbedAdapter> = match dialect_for(&entry) {
+                CapabilityDialect::Gemini => Arc::new(GeminiEmbedAdapter),
+                CapabilityDialect::Cohere => Arc::new(CohereAdapter),
+                CapabilityDialect::Ollama => Arc::new(OllamaEmbedAdapter),
+                _ => Arc::new(OpenAiEmbedAdapter),
+            };
+            let keys = entry.resolved_keys();
+            let keys_to_try: Vec<(Option<String>, String)> = if keys.is_empty() {
+                vec![(None, "local".to_string())]
+            } else {
+                keys.into_iter().map(|(k, a)| (Some(k), a)).collect()
+            };
+            for (api_key, key_alias) in &keys_to_try {
+                if self.inner.ledger.is_key_cooling_down(&entry.name, key_alias) {
+                    continue;
+                }
+                let started = Instant::now();
+                let res = adapter.embed(&self.inner.client, &entry, api_key.as_deref(), &model, req).await;
+                let dur_ms = started.elapsed().as_millis() as i64;
+                match res {
+                    Ok(response) => {
+                        info!("[embed] entry={} model={} key={} texts={} dims={} dur_ms={}",
+                            entry.name, model, key_alias, req.texts.len(), response.dimensions, dur_ms);
+                        self.inner.ledger.record_provider_success(&entry.name);
+                        self.inner.ledger.record_key_success(&entry.name, key_alias);
+                        self.inner.ledger.record_full(
+                            client_name, user_name, &entry.name, &model,
+                            req.model.as_deref(), Some(&response.model), key_alias,
+                            response.input_tokens.unwrap_or(0) as u64, 0,
+                            Some(0.0), "capability_embed", "success", "http_embed",
+                            Some(dur_ms), None,
+                        );
+                        return Ok(RoutedEmbed {
+                            response,
+                            provider_entry: entry.name.clone(),
+                            key_alias: key_alias.clone(),
+                        });
+                    }
+                    Err(err) => {
+                        warn!("[embed] entry={} model={} key={} error={}", entry.name, model, key_alias, err);
+                        last_err = err.to_string();
+                        match err.classify(
+                            self.inner.config.routing.default_cooldown_secs,
+                            self.inner.config.routing.rate_limit_cooldown_secs,
+                        ) {
+                            ErrorAction::Failover { cooldown_secs, detail, .. } => {
+                                self.inner.ledger.record_key_failure(&entry.name, key_alias, cooldown_secs, &detail, None);
+                                self.inner.ledger.record_full(
+                                    client_name, user_name, &entry.name, &model,
+                                    req.model.as_deref(), None, key_alias, 0, 0,
+                                    Some(0.0), "unknown", "error_failover", "http_embed",
+                                    Some(dur_ms), Some(&detail),
+                                );
+                                continue;
+                            }
+                            ErrorAction::FatalClientError { detail } => {
+                                anyhow::bail!("Provider rejected embed request: {}", detail);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        anyhow::bail!("embed failed across embed-capable entries: {}", last_err)
+    }
+
+    /// Rerank via rerank-capable pool entries (cohere first).
+    pub async fn rerank(
+        &self,
+        req: &RerankRequest,
+        provider: Option<&str>,
+        client_name: &str,
+        user_name: &str,
+    ) -> Result<RoutedRerank> {
+        let (provider, model_pin) = match (provider, req.model.as_deref()) {
+            (None, Some(m)) if self.inner.config.pool.iter().any(|e| e.name == m) => (Some(m), None),
+            _ => (provider, req.model.as_deref()),
+        };
+        let candidates = self.capability_candidates("rerank", provider, model_pin, default_rerank_model);
+        if candidates.is_empty() {
+            anyhow::bail!("no rerank-capable pool entry available (capability opt-in, model pin, cooldown, or keys)");
+        }
+        let mut last_err = String::new();
+        for (entry, model) in candidates {
+            if dialect_for(&entry) != CapabilityDialect::Cohere {
+                continue;
+            }
+            let adapter = CohereAdapter;
+            let keys = entry.resolved_keys();
+            let keys_to_try: Vec<(Option<String>, String)> = if keys.is_empty() {
+                vec![(None, "local".to_string())]
+            } else {
+                keys.into_iter().map(|(k, a)| (Some(k), a)).collect()
+            };
+            for (api_key, key_alias) in &keys_to_try {
+                if self.inner.ledger.is_key_cooling_down(&entry.name, key_alias) {
+                    continue;
+                }
+                let started = Instant::now();
+                let res = adapter.rerank(&self.inner.client, &entry, api_key.as_deref(), &model, req).await;
+                let dur_ms = started.elapsed().as_millis() as i64;
+                match res {
+                    Ok(response) => {
+                        info!("[rerank] entry={} model={} key={} docs={} hits={} dur_ms={}",
+                            entry.name, model, key_alias, req.documents.len(), response.results.len(), dur_ms);
+                        self.inner.ledger.record_provider_success(&entry.name);
+                        self.inner.ledger.record_key_success(&entry.name, key_alias);
+                        self.inner.ledger.record_full(
+                            client_name, user_name, &entry.name, &model,
+                            req.model.as_deref(), Some(&response.model), key_alias,
+                            0, 0, Some(0.0), "capability_rerank", "success",
+                            "http_rerank", Some(dur_ms), None,
+                        );
+                        return Ok(RoutedRerank {
+                            response,
+                            provider_entry: entry.name.clone(),
+                            key_alias: key_alias.clone(),
+                        });
+                    }
+                    Err(err) => {
+                        warn!("[rerank] entry={} model={} key={} error={}", entry.name, model, key_alias, err);
+                        last_err = err.to_string();
+                        match err.classify(
+                            self.inner.config.routing.default_cooldown_secs,
+                            self.inner.config.routing.rate_limit_cooldown_secs,
+                        ) {
+                            ErrorAction::Failover { cooldown_secs, detail, .. } => {
+                                self.inner.ledger.record_key_failure(&entry.name, key_alias, cooldown_secs, &detail, None);
+                                continue;
+                            }
+                            ErrorAction::FatalClientError { detail } => {
+                                anyhow::bail!("Provider rejected rerank request: {}", detail);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        anyhow::bail!("rerank failed across rerank-capable entries: {}", last_err)
+    }
+
     pub async fn complete_stateless_chat(
         &self,
         requested_model: Option<&str>,

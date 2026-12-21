@@ -270,6 +270,15 @@ pub struct PoolEntry {
     pub explicit_model: bool,
     #[serde(default = "default_priority")]
     pub priority: u32,
+    /// Capability opt-ins beyond chat: "embed", "rerank" (oz
+    /// 2026-12-21). Empty = chat only. Absent capability is never
+    /// routed here — the nvidia embed activation gate.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub embed_model: String,
+    #[serde(default)]
+    pub rerank_model: String,
     /// Capability tier for models on this entry. Defaults to weak for
     /// ollama and standard for cloud entries when omitted.
     #[serde(default)]
@@ -286,6 +295,10 @@ pub struct PoolEntry {
 }
 
 impl PoolEntry {
+    pub fn supports_capability(&self, cap: &str) -> bool {
+        cap == "chat" || self.capabilities.iter().any(|c| c.eq_ignore_ascii_case(cap))
+    }
+
     pub fn capability_tier_for_model(&self, model: &str) -> CapabilityTier {
         let model_lc = model.to_lowercase();
         for rule in &self.model_tiers {
@@ -555,6 +568,9 @@ pub fn generate_sample_config() -> RouterConfig {
                 explicit_timeout_secs: None,
                 explicit_model: false,
                 priority: 5,
+                capabilities: Vec::new(),
+                embed_model: String::new(),
+                rerank_model: String::new(),
                 capability_tier: None,
                 max_concurrent: None,
                 max_concurrent_per_key: None,
@@ -582,6 +598,9 @@ pub fn generate_sample_config() -> RouterConfig {
                 explicit_timeout_secs: None,
                 explicit_model: false,
                 priority: 10,
+                capabilities: Vec::new(),
+                embed_model: String::new(),
+                rerank_model: String::new(),
                 capability_tier: None,
                 max_concurrent: None,
                 max_concurrent_per_key: None,
@@ -609,6 +628,9 @@ pub fn generate_sample_config() -> RouterConfig {
                 explicit_timeout_secs: None,
                 explicit_model: false,
                 priority: 20,
+                capabilities: Vec::new(),
+                embed_model: String::new(),
+                rerank_model: String::new(),
                 capability_tier: None,
                 max_concurrent: None,
                 max_concurrent_per_key: None,
@@ -636,6 +658,9 @@ pub fn generate_sample_config() -> RouterConfig {
                 explicit_timeout_secs: None,
                 explicit_model: false,
                 priority: 30,
+                capabilities: Vec::new(),
+                embed_model: String::new(),
+                rerank_model: String::new(),
                 capability_tier: None,
                 max_concurrent: None,
                 max_concurrent_per_key: None,

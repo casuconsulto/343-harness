@@ -3,6 +3,7 @@ pub use async_trait::async_trait;
 pub mod accretion;
 pub mod adapters;
 pub mod capabilities;
+pub mod capability;
 pub mod compactor;
 pub mod config;
 pub mod error;
@@ -35,6 +36,8 @@ pub use negotiator::{ModelFetcher, ModelListResult, ModelNegotiator, ResolvedMod
 pub use ollama::{IntentClassification, OllamaRouter, TaskComplexity};
 #[allow(deprecated)]
 pub use pool::PoolRouter;
+pub use capability::{EmbedRequest, EmbedResponse, EmbedRole, RerankRequest, RerankResponse};
+pub use service::{RoutedEmbed, RoutedRerank};
 pub use service::{
     AttemptOutcome, CancelToken, ChatCompletionOutcome, InferenceAttempt, InferencePriority,
     InferenceRequest, InferenceTurnKind, RoutedCompletion, RouterService, RouterServiceBuilder,

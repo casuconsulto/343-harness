@@ -725,6 +725,9 @@ impl ProviderCandidateDefinition {
             explicit_timeout_secs: None,
             explicit_model: false,
             priority: self.priority,
+            capabilities: Vec::new(),
+            embed_model: String::new(),
+            rerank_model: String::new(),
             // Evidence-resolved tier only; a definition-asserted
             // configured_tier never reaches a pool entry (H6).
             capability_tier: tier,
