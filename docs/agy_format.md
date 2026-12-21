@@ -36,7 +36,7 @@ Each line is a single UTF-8 JSON object representing a conversation turn:
   "type": "PLANNER_RESPONSE",
   "status": "DONE",
   "created_at": "2026-11-30T01:24:39Z",
-  "model": "gemini-3.8-flash-medium",
+  "model": "acme-chat-x",
   "input_tokens": 13752,
   "cache_read_tokens": 0,
   "output_tokens": 119,
