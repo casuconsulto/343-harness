@@ -8,6 +8,103 @@ use tracing::{debug, warn};
 
 pub struct GeminiAdapter;
 
+/// Gemini function-declaration parameters are an OpenAPI-subset
+/// Schema proto, not full JSON Schema: unknown fields are a hard
+/// 400 ("Unknown name additionalProperties"), and `type` is a
+/// single enum, never a list. Tool schemas in this codebase are
+/// authored as JSON Schema (additionalProperties:false, nullable
+/// type arrays), so sanitize recursively at the adapter boundary:
+/// keep only Schema-proto fields, fold `["x","null"]` into
+/// `type:"x", nullable:true`. Found live 2026-12-20: slice-2
+/// child tools 400'd every gemini-routed run before first token.
+fn sanitize_gemini_schema(schema: &Value) -> Value {
+    const ALLOWED: &[&str] = &[
+        "type",
+        "format",
+        "title",
+        "description",
+        "nullable",
+        "default",
+        "items",
+        "minItems",
+        "maxItems",
+        "enum",
+        "properties",
+        "required",
+        "minProperties",
+        "maxProperties",
+        "minimum",
+        "maximum",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "example",
+        "anyOf",
+        "propertyOrdering",
+    ];
+    match schema {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, value) in map {
+                if !ALLOWED.contains(&key.as_str()) {
+                    continue;
+                }
+                match key.as_str() {
+                    "type" => match value {
+                        Value::Array(types) => {
+                            let mut nullable = false;
+                            let mut chosen = None;
+                            for t in types {
+                                match t.as_str() {
+                                    Some("null") => nullable = true,
+                                    Some(other) if chosen.is_none() => {
+                                        chosen = Some(other.to_string())
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if let Some(chosen) = chosen {
+                                out.insert("type".into(), Value::String(chosen));
+                            }
+                            if nullable {
+                                out.insert("nullable".into(), Value::Bool(true));
+                            }
+                        }
+                        _ => {
+                            out.insert(key.clone(), value.clone());
+                        }
+                    },
+                    "properties" => {
+                        if let Value::Object(props) = value {
+                            let sanitized: serde_json::Map<String, Value> = props
+                                .iter()
+                                .map(|(k, v)| (k.clone(), sanitize_gemini_schema(v)))
+                                .collect();
+                            out.insert(key.clone(), Value::Object(sanitized));
+                        }
+                    }
+                    "items" | "anyOf" => match value {
+                        Value::Array(items) => {
+                            out.insert(
+                                key.clone(),
+                                Value::Array(items.iter().map(sanitize_gemini_schema).collect()),
+                            );
+                        }
+                        _ => {
+                            out.insert(key.clone(), sanitize_gemini_schema(value));
+                        }
+                    },
+                    _ => {
+                        out.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
 /// Split a `data:<mime>;base64,<payload>` url into (mime, base64 payload).
 /// Returns None for anything else — a remote http(s) url has no Gemini
 /// inline form (fileData needs a Files API uri), so the caller drops it
@@ -185,7 +282,7 @@ impl ProviderAdapter for GeminiAdapter {
                     json!({
                         "name": t.name,
                         "description": t.description,
-                        "parameters": t.parameters
+                        "parameters": sanitize_gemini_schema(&t.parameters)
                     })
                 })
                 .collect();
@@ -359,6 +456,43 @@ mod tests {
             map.insert(name, HeaderValue::from_str(v).unwrap());
         }
         map
+    }
+
+    #[test]
+    fn sanitize_schema_strips_json_schema_only_fields() {
+        // Live 2026-12-20: child-tool schemas 400'd on gemini —
+        // additionalProperties unknown, type list not repeating.
+        let schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "budget": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "max_estimated_cost_usd": {"type": ["number", "null"], "minimum": 0},
+                        "name": {"type": "string", "description": "n"}
+                    },
+                    "required": ["name"]
+                },
+                "tags": {"type": "array", "items": {"type": ["string", "null"], "additionalProperties": false}}
+            },
+            "required": ["budget"]
+        });
+        let out = sanitize_gemini_schema(&schema);
+        let text = out.to_string();
+        assert!(!text.contains("additionalProperties"), "{text}");
+        assert_eq!(
+            out["properties"]["budget"]["properties"]["max_estimated_cost_usd"]["type"],
+            "number"
+        );
+        assert_eq!(
+            out["properties"]["budget"]["properties"]["max_estimated_cost_usd"]["nullable"],
+            true
+        );
+        assert_eq!(out["properties"]["tags"]["items"]["type"], "string");
+        assert_eq!(out["properties"]["tags"]["items"]["nullable"], true);
+        assert_eq!(out["required"], json!(["budget"]));
     }
 
     #[test]
