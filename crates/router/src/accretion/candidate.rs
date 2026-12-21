@@ -1,0 +1,961 @@
+//! Provider candidate lifecycle (slice 4 spec §6.1).
+//!
+//! A candidate is a pool-entry *definition* that starts disabled:
+//! present in config/registry, absent from rotation, invisible to
+//! tasks. Keys arrive by env-var name only — the definition type has
+//! no field that can hold a key value, unknown/literal-key fields are
+//! rejected at parse time, and secret-shaped values in any field are
+//! rejected at validation time. An agent may propose a definition and
+//! run probes; it never handles the value.
+
+use crate::config::{CapabilityTier, PoolEntry};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use thiserror::Error;
+
+/// Who performed a lifecycle transition. Provenance is recorded on
+/// every transition; prod promotion requires `Oz` (spec §4: prod is
+/// oz's call, unconditionally).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionActorKind {
+    Oz,
+    Agent,
+    Policy,
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransitionActor {
+    pub kind: TransitionActorKind,
+    pub name: String,
+}
+
+impl TransitionActor {
+    pub fn oz(name: impl Into<String>) -> Self {
+        Self {
+            kind: TransitionActorKind::Oz,
+            name: name.into(),
+        }
+    }
+    pub fn agent(name: impl Into<String>) -> Self {
+        Self {
+            kind: TransitionActorKind::Agent,
+            name: name.into(),
+        }
+    }
+    pub fn policy(name: impl Into<String>) -> Self {
+        Self {
+            kind: TransitionActorKind::Policy,
+            name: name.into(),
+        }
+    }
+    pub fn system(name: impl Into<String>) -> Self {
+        Self {
+            kind: TransitionActorKind::System,
+            name: name.into(),
+        }
+    }
+}
+
+/// Candidate lifecycle states (spec §6.1):
+/// `candidate → probing → probed → preview → prod`, or `→ rejected`
+/// with reasons recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateState {
+    Candidate,
+    Probing,
+    Probed,
+    Preview,
+    Prod,
+    Rejected,
+}
+
+impl CandidateState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CandidateState::Candidate => "candidate",
+            CandidateState::Probing => "probing",
+            CandidateState::Probed => "probed",
+            CandidateState::Preview => "preview",
+            CandidateState::Prod => "prod",
+            CandidateState::Rejected => "rejected",
+        }
+    }
+
+    /// Only `prod` joins rotation. Every other state — including a
+    /// fully probed candidate — is disabled and absent from rotation.
+    pub fn in_rotation(self) -> bool {
+        matches!(self, CandidateState::Prod)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateTransition {
+    pub from: CandidateState,
+    pub to: CandidateState,
+    pub actor: TransitionActor,
+    pub reason: String,
+    pub at_unix: i64,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum CandidateError {
+    #[error("invalid candidate definition: {0}")]
+    InvalidDefinition(String),
+    #[error("secret-shaped value rejected in field '{field}': candidates carry env-var names only, never key values")]
+    SecretShapedValue { field: String },
+    #[error("literal secret field '{field}' rejected: use an env-var name field (api_key_env / account_id_env) instead")]
+    LiteralSecretField { field: String },
+    #[error("illegal candidate transition {from} -> {to}: {reason}")]
+    IllegalTransition {
+        from: &'static str,
+        to: &'static str,
+        reason: String,
+    },
+    #[error("prod promotion requires oz; actor kind {0:?} cannot promote to prod")]
+    ProdRequiresOz(TransitionActorKind),
+}
+
+/// Field names that would carry a literal secret (or a literal
+/// account id, which the spec also routes through an env name).
+/// Matched case-insensitively, ignoring `-`/`_` differences.
+const FORBIDDEN_LITERAL_FIELDS: &[&str] = &[
+    "api_key",
+    "api_keys",
+    "apikey",
+    "key",
+    "keys",
+    "secret",
+    "client_secret",
+    "token",
+    "access_token",
+    "auth_token",
+    "refresh_token",
+    "password",
+    "passwd",
+    "private_key",
+    "authorization",
+    "account_id",
+    "extra_headers",
+    "headers",
+];
+
+fn normalized_field_name(name: &str) -> String {
+    name.to_lowercase().replace('-', "_")
+}
+
+/// Does this string look like a credential value rather than a name,
+/// url, or label? Conservative shape check: well-known key prefixes,
+/// bearer/basic auth blobs, and long unbroken high-entropy-looking
+/// tokens. Env-var names (`GEMINI_API_KEY`) and urls do not match.
+pub fn looks_like_secret_value(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() {
+        return false;
+    }
+    let lower = v.to_lowercase();
+    for prefix in [
+        "sk-ant-",
+        "sk-proj-",
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "aiza",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "bearer ",
+        "basic ",
+        "-----begin",
+    ] {
+        if lower.starts_with(prefix) && v.len() > prefix.len() + 4 {
+            return true;
+        }
+    }
+    // Long unbroken token with mixed character classes: a key value
+    // pasted where a name belongs. Env names are all-caps + digits +
+    // underscore; urls contain `://`; model ids contain `-`/`/`/`.`
+    // but are short. Require length + at least three classes.
+    if v.len() >= 32
+        && !v.contains("://")
+        && !v.contains(char::is_whitespace)
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '='))
+    {
+        let has_lower = v.chars().any(|c| c.is_ascii_lowercase());
+        let has_upper = v.chars().any(|c| c.is_ascii_uppercase());
+        let has_digit = v.chars().any(|c| c.is_ascii_digit());
+        let classes = [has_lower, has_upper, has_digit]
+            .iter()
+            .filter(|b| **b)
+            .count();
+        // An all-caps env name has one class; a pasted key has 2-3.
+        if classes >= 2 && !(has_upper && has_digit && !has_lower) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A valid env-var *name*: `^[A-Z_][A-Z0-9_]*$`, bounded length.
+pub fn is_env_var_name(value: &str) -> bool {
+    let v = value.trim();
+    !v.is_empty()
+        && v.len() <= 128
+        && v.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+        && v.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn validate_env_name(field: &str, value: &str) -> Result<(), CandidateError> {
+    if looks_like_secret_value(value) {
+        return Err(CandidateError::SecretShapedValue {
+            field: field.to_string(),
+        });
+    }
+    if !is_env_var_name(value) {
+        return Err(CandidateError::InvalidDefinition(format!(
+            "field '{field}' must be an env-var name (^[A-Z_][A-Z0-9_]*$), got a value that is not one"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_plain_field(field: &str, value: &str) -> Result<(), CandidateError> {
+    if looks_like_secret_value(value) {
+        return Err(CandidateError::SecretShapedValue {
+            field: field.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// A provider candidate definition: everything needed to probe and,
+/// after promotion, to build a [`PoolEntry`] — with key material
+/// referenced by env-var name only. `deny_unknown_fields` makes a
+/// literal `api_key = "…"` a parse error, not a silent ignore.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderCandidateDefinition {
+    pub name: String,
+    /// Adapter protocol: "openai" | "anthropic" | "gemini" | "ollama"
+    /// (openai-compatible endpoints use "openai").
+    pub protocol: String,
+    pub base_url: String,
+    /// Env-var name holding the key. The operator places the value;
+    /// this type never sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_key_envs: Vec<String>,
+    /// Env-var name holding an account id (e.g. cloudflare
+    /// `{account_id}` base-url placeholder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id_env: Option<String>,
+    /// Config-exact model pin for upstreams with no models endpoint
+    /// (cloudflare precedent). Empty/`None` = negotiate live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default = "default_candidate_context_window")]
+    pub context_window: usize,
+    /// Claimed capabilities. Claims are probed, never assumed
+    /// (spec §6.2): vision/streaming are only recorded as proven
+    /// when a probe proves them.
+    #[serde(default = "default_true")]
+    pub claims_tools: bool,
+    #[serde(default)]
+    pub claims_vision: bool,
+    #[serde(default)]
+    pub claims_streaming: bool,
+    #[serde(default = "default_candidate_priority")]
+    pub priority: u32,
+    /// Config-pinned tier ceiling/floor assertion. Config may lower
+    /// a tier freely; raising above evidence needs a recorded oz
+    /// override (see `benchmark::apply_config_tier`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_tier: Option<CapabilityTier>,
+}
+
+fn default_candidate_context_window() -> usize {
+    128_000
+}
+fn default_candidate_priority() -> u32 {
+    100
+}
+fn default_true() -> bool {
+    true
+}
+
+impl ProviderCandidateDefinition {
+    pub fn validate(&self) -> Result<(), CandidateError> {
+        let name = self.name.trim();
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(CandidateError::InvalidDefinition(format!(
+                "name '{name}' must be a short slug (alphanumeric, '-', '_', '.')"
+            )));
+        }
+        validate_plain_field("name", &self.name)?;
+        if self.protocol.trim().is_empty() {
+            return Err(CandidateError::InvalidDefinition(
+                "protocol must not be empty".to_string(),
+            ));
+        }
+        validate_plain_field("protocol", &self.protocol)?;
+        let url = self.base_url.trim();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err(CandidateError::InvalidDefinition(
+                "base_url must be an http(s) url".to_string(),
+            ));
+        }
+        // No userinfo (user:pass@host) and no secret-shaped query.
+        let after_scheme = url.split("://").nth(1).unwrap_or("");
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return Err(CandidateError::SecretShapedValue {
+                field: "base_url".to_string(),
+            });
+        }
+        if let Some(query) = url.split('?').nth(1) {
+            for pair in query.split('&') {
+                let key = pair.split('=').next().unwrap_or("");
+                if FORBIDDEN_LITERAL_FIELDS.contains(&normalized_field_name(key).as_str()) {
+                    return Err(CandidateError::SecretShapedValue {
+                        field: "base_url".to_string(),
+                    });
+                }
+            }
+        }
+        validate_plain_field("base_url", &self.base_url)?;
+        if let Some(env) = &self.api_key_env {
+            validate_env_name("api_key_env", env)?;
+        }
+        for env in &self.api_key_envs {
+            validate_env_name("api_key_envs", env)?;
+        }
+        if let Some(env) = &self.account_id_env {
+            validate_env_name("account_id_env", env)?;
+        }
+        if self.protocol != "ollama" && self.api_key_env.is_none() && self.api_key_envs.is_empty() {
+            return Err(CandidateError::InvalidDefinition(
+                "non-ollama candidates must name a key env var (api_key_env or api_key_envs); the operator places the value".to_string(),
+            ));
+        }
+        if let Some(model) = &self.model {
+            validate_plain_field("model", model)?;
+        }
+        if self.context_window == 0 {
+            return Err(CandidateError::InvalidDefinition(
+                "context_window must be positive".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// All env-var names this definition references (key + account).
+    pub fn env_var_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        if let Some(env) = &self.api_key_env {
+            names.push(env.clone());
+        }
+        names.extend(self.api_key_envs.iter().cloned());
+        if let Some(env) = &self.account_id_env {
+            if !names.contains(env) {
+                names.push(env.clone());
+            }
+        }
+        names
+    }
+
+    /// Build the pool entry this candidate would become. Literal key
+    /// fields are always empty/`None`; only env names carry over.
+    /// `tier` is the evidence/override-resolved tier, if assigned.
+    pub fn to_pool_entry(&self, tier: Option<CapabilityTier>) -> PoolEntry {
+        PoolEntry {
+            name: self.name.clone(),
+            protocol: self.protocol.clone(),
+            base_url: self.base_url.clone(),
+            api_key: None,
+            api_keys: Vec::new(),
+            api_key_env: self.api_key_env.clone(),
+            api_key_envs: self.api_key_envs.clone(),
+            key_aliases: HashMap::new(),
+            extra_headers: HashMap::new(),
+            account_id: None,
+            account_id_env: self.account_id_env.clone(),
+            model: self.model.clone().unwrap_or_default(),
+            context_window: self.context_window,
+            supports_tools: self.claims_tools,
+            tool_capable_models: Vec::new(),
+            preferred_models: Vec::new(),
+            explicit_only_models: Vec::new(),
+            timeout_secs: None,
+            explicit_timeout_secs: None,
+            explicit_model: false,
+            priority: self.priority,
+            capability_tier: tier.or(self.configured_tier),
+            max_concurrent: None,
+            max_concurrent_per_key: None,
+            model_tiers: Vec::new(),
+        }
+    }
+}
+
+/// Reject literal secret fields and secret-shaped values anywhere in
+/// a raw definition document (JSON value form), before typed parsing.
+/// This catches `api_key = "…"` with a named reason instead of a
+/// generic unknown-field error, and nested occurrences too.
+pub fn reject_literal_secret_fields(value: &serde_json::Value) -> Result<(), CandidateError> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, v) in map {
+                if FORBIDDEN_LITERAL_FIELDS.contains(&normalized_field_name(key).as_str()) {
+                    return Err(CandidateError::LiteralSecretField { field: key.clone() });
+                }
+                reject_literal_secret_fields(v)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                reject_literal_secret_fields(item)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::String(s) => {
+            if looks_like_secret_value(s) {
+                return Err(CandidateError::SecretShapedValue {
+                    field: "(value)".to_string(),
+                });
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Parse + validate a candidate definition from a JSON document.
+pub fn parse_candidate_definition_json(
+    text: &str,
+) -> Result<ProviderCandidateDefinition, CandidateError> {
+    let raw: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| CandidateError::InvalidDefinition(format!("json parse: {e}")))?;
+    reject_literal_secret_fields(&raw)?;
+    let definition: ProviderCandidateDefinition = serde_json::from_value(raw)
+        .map_err(|e| CandidateError::InvalidDefinition(e.to_string()))?;
+    definition.validate()?;
+    Ok(definition)
+}
+
+/// Parse + validate a candidate definition from a TOML document
+/// (the `providers.toml` authoring shape).
+pub fn parse_candidate_definition_toml(
+    text: &str,
+) -> Result<ProviderCandidateDefinition, CandidateError> {
+    let raw: toml::Value = toml::from_str(text)
+        .map_err(|e| CandidateError::InvalidDefinition(format!("toml parse: {e}")))?;
+    let as_json =
+        serde_json::to_value(&raw).map_err(|e| CandidateError::InvalidDefinition(e.to_string()))?;
+    reject_literal_secret_fields(&as_json)?;
+    let definition: ProviderCandidateDefinition = raw
+        .try_into()
+        .map_err(|e| CandidateError::InvalidDefinition(e.to_string()))?;
+    definition.validate()?;
+    Ok(definition)
+}
+
+/// A provider candidate: definition + lifecycle state + recorded
+/// evidence references. Serializable for the registry tables
+/// (spec §11 `provider_candidates`); probe/benchmark artifacts
+/// themselves are stored by the kernel and referenced by id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderCandidate {
+    pub definition: ProviderCandidateDefinition,
+    pub state: CandidateState,
+    /// Tier resolved from evidence/config/override, once assigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<super::benchmark::TierAssignment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probe_report_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejection_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<CandidateTransition>,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+}
+
+impl ProviderCandidate {
+    /// New candidates start in `candidate` state: disabled, absent
+    /// from rotation (spec §6.1, default 6).
+    pub fn new(
+        definition: ProviderCandidateDefinition,
+        now_unix: i64,
+    ) -> Result<Self, CandidateError> {
+        definition.validate()?;
+        Ok(Self {
+            definition,
+            state: CandidateState::Candidate,
+            tier: None,
+            probe_report_ids: Vec::new(),
+            last_probe_passed: None,
+            rejection_reasons: Vec::new(),
+            history: Vec::new(),
+            created_at_unix: now_unix,
+            updated_at_unix: now_unix,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.definition.name
+    }
+
+    pub fn in_rotation(&self) -> bool {
+        self.state.in_rotation()
+    }
+
+    fn transition(
+        &mut self,
+        to: CandidateState,
+        actor: TransitionActor,
+        reason: impl Into<String>,
+        now_unix: i64,
+    ) {
+        let from = self.state;
+        self.state = to;
+        self.updated_at_unix = now_unix;
+        self.history.push(CandidateTransition {
+            from,
+            to,
+            actor,
+            reason: reason.into(),
+            at_unix: now_unix,
+        });
+    }
+
+    fn illegal(&self, to: CandidateState, reason: &str) -> CandidateError {
+        CandidateError::IllegalTransition {
+            from: self.state.as_str(),
+            to: to.as_str(),
+            reason: reason.to_string(),
+        }
+    }
+
+    /// `candidate|probed|preview → probing`. Re-probing a probed or
+    /// preview candidate is allowed (recalibration); a prod entry is
+    /// probed via a fresh candidate, not in place, and a rejected
+    /// candidate must be re-proposed, not silently revived.
+    pub fn begin_probing(
+        &mut self,
+        actor: TransitionActor,
+        now_unix: i64,
+    ) -> Result<(), CandidateError> {
+        match self.state {
+            CandidateState::Candidate | CandidateState::Probed | CandidateState::Preview => {
+                self.transition(
+                    CandidateState::Probing,
+                    actor,
+                    "probe suite started",
+                    now_unix,
+                );
+                Ok(())
+            }
+            _ => Err(self.illegal(
+                CandidateState::Probing,
+                "only candidate/probed/preview may enter probing",
+            )),
+        }
+    }
+
+    /// `probing → probed`, recording the probe artifact reference
+    /// and whether the required probes passed. A failed probe still
+    /// lands in `probed` (evidence recorded); it just cannot be
+    /// promoted to preview until a passing probe exists.
+    pub fn complete_probing(
+        &mut self,
+        actor: TransitionActor,
+        probe_report_id: impl Into<String>,
+        passed: bool,
+        now_unix: i64,
+    ) -> Result<(), CandidateError> {
+        if self.state != CandidateState::Probing {
+            return Err(self.illegal(
+                CandidateState::Probed,
+                "complete_probing requires probing state",
+            ));
+        }
+        self.probe_report_ids.push(probe_report_id.into());
+        self.last_probe_passed = Some(passed);
+        self.transition(
+            CandidateState::Probed,
+            actor,
+            if passed {
+                "probe suite passed"
+            } else {
+                "probe suite recorded failures"
+            },
+            now_unix,
+        );
+        Ok(())
+    }
+
+    /// `probed → preview`. Requires a passing probe on record.
+    /// Dev→preview may be policy-approved (spec §4); prod may not.
+    pub fn promote_to_preview(
+        &mut self,
+        actor: TransitionActor,
+        reason: impl Into<String>,
+        now_unix: i64,
+    ) -> Result<(), CandidateError> {
+        if self.state != CandidateState::Probed {
+            return Err(self.illegal(CandidateState::Preview, "preview requires probed state"));
+        }
+        if self.last_probe_passed != Some(true) {
+            return Err(self.illegal(
+                CandidateState::Preview,
+                "preview requires a passing probe report on record",
+            ));
+        }
+        self.transition(CandidateState::Preview, actor, reason, now_unix);
+        Ok(())
+    }
+
+    /// `preview → prod`. Oz only, unconditionally (spec §4). This
+    /// is the only transition that puts a candidate in rotation.
+    pub fn promote_to_prod(
+        &mut self,
+        actor: TransitionActor,
+        reason: impl Into<String>,
+        now_unix: i64,
+    ) -> Result<(), CandidateError> {
+        if actor.kind != TransitionActorKind::Oz {
+            return Err(CandidateError::ProdRequiresOz(actor.kind));
+        }
+        if self.state != CandidateState::Preview {
+            return Err(self.illegal(CandidateState::Prod, "prod requires preview state"));
+        }
+        self.transition(CandidateState::Prod, actor, reason, now_unix);
+        Ok(())
+    }
+
+    /// `prod → preview`: provider rollback (spec §5.5: disable the
+    /// entry, keep history; keys stay in env until oz removes them).
+    /// Removing from rotation is always allowed to be fast.
+    pub fn rollback_to_preview(
+        &mut self,
+        actor: TransitionActor,
+        reason: impl Into<String>,
+        now_unix: i64,
+    ) -> Result<(), CandidateError> {
+        if self.state != CandidateState::Prod {
+            return Err(self.illegal(CandidateState::Preview, "rollback requires prod state"));
+        }
+        self.transition(CandidateState::Preview, actor, reason, now_unix);
+        Ok(())
+    }
+
+    /// `candidate|probing|probed|preview → rejected`, reasons
+    /// required and recorded. A prod entry rolls back to preview
+    /// first; it is never rejected out from under rotation.
+    pub fn reject(
+        &mut self,
+        actor: TransitionActor,
+        reasons: Vec<String>,
+        now_unix: i64,
+    ) -> Result<(), CandidateError> {
+        if matches!(self.state, CandidateState::Prod | CandidateState::Rejected) {
+            return Err(self.illegal(
+                CandidateState::Rejected,
+                "prod must roll back to preview before rejection; rejected is terminal",
+            ));
+        }
+        let reasons: Vec<String> = reasons
+            .into_iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect();
+        if reasons.is_empty() {
+            return Err(self.illegal(
+                CandidateState::Rejected,
+                "rejection requires at least one recorded reason",
+            ));
+        }
+        self.rejection_reasons = reasons.clone();
+        self.transition(
+            CandidateState::Rejected,
+            actor,
+            reasons.join("; "),
+            now_unix,
+        );
+        Ok(())
+    }
+
+    /// The pool entry for this candidate *if* it is in rotation
+    /// (prod). Disabled candidates yield `None` — absent from
+    /// rotation by construction, not by a filter someone can forget.
+    pub fn rotation_pool_entry(&self) -> Option<PoolEntry> {
+        if !self.in_rotation() {
+            return None;
+        }
+        Some(
+            self.definition
+                .to_pool_entry(self.tier.as_ref().map(|t| t.tier)),
+        )
+    }
+}
+
+/// Pool entries for exactly the candidates in rotation (prod).
+/// Candidate/probing/probed/preview/rejected are absent.
+pub fn rotation_pool_entries(candidates: &[ProviderCandidate]) -> Vec<PoolEntry> {
+    candidates
+        .iter()
+        .filter_map(|c| c.rotation_pool_entry())
+        .collect()
+}
+
+/// Filter a configured pool against candidate states: an entry whose
+/// name matches a non-prod candidate is removed (disabled candidate
+/// absent from rotation even if a stale pool entry exists); entries
+/// with no candidate record pass through unchanged, so existing live
+/// routing is untouched.
+pub fn filter_rotation_pool(
+    pool: &[PoolEntry],
+    candidates: &[ProviderCandidate],
+) -> Vec<PoolEntry> {
+    let disabled: std::collections::HashSet<&str> = candidates
+        .iter()
+        .filter(|c| !c.in_rotation())
+        .map(|c| c.name())
+        .collect();
+    pool.iter()
+        .filter(|entry| !disabled.contains(entry.name.as_str()))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn definition() -> ProviderCandidateDefinition {
+        ProviderCandidateDefinition {
+            name: "new-provider".to_string(),
+            protocol: "openai".to_string(),
+            base_url: "https://api.example.invalid/v1".to_string(),
+            api_key_env: Some("NEW_PROVIDER_API_KEY".to_string()),
+            api_key_envs: Vec::new(),
+            account_id_env: None,
+            model: None,
+            context_window: 131_072,
+            claims_tools: true,
+            claims_vision: false,
+            claims_streaming: false,
+            priority: 50,
+            configured_tier: None,
+        }
+    }
+
+    #[test]
+    fn lifecycle_happy_path_and_rotation_gate() {
+        let mut c = ProviderCandidate::new(definition(), 100).unwrap();
+        assert_eq!(c.state, CandidateState::Candidate);
+        assert!(!c.in_rotation());
+        assert!(c.rotation_pool_entry().is_none());
+
+        c.begin_probing(TransitionActor::agent("tacitus"), 101)
+            .unwrap();
+        c.complete_probing(TransitionActor::agent("tacitus"), "probe-1", true, 102)
+            .unwrap();
+        assert_eq!(c.state, CandidateState::Probed);
+        assert!(!c.in_rotation());
+
+        c.promote_to_preview(TransitionActor::policy("auto_preview"), "gates green", 103)
+            .unwrap();
+        assert!(!c.in_rotation());
+        assert!(rotation_pool_entries(std::slice::from_ref(&c)).is_empty());
+
+        // Policy/agent cannot promote to prod; oz can.
+        assert!(matches!(
+            c.promote_to_prod(TransitionActor::policy("auto_preview"), "ship", 104),
+            Err(CandidateError::ProdRequiresOz(_))
+        ));
+        assert!(matches!(
+            c.promote_to_prod(TransitionActor::agent("tacitus"), "ship", 104),
+            Err(CandidateError::ProdRequiresOz(_))
+        ));
+        c.promote_to_prod(TransitionActor::oz("oz"), "ship it", 105)
+            .unwrap();
+        assert!(c.in_rotation());
+        let entry = c.rotation_pool_entry().unwrap();
+        assert_eq!(entry.name, "new-provider");
+        assert!(entry.api_key.is_none() && entry.api_keys.is_empty());
+        assert_eq!(entry.api_key_env.as_deref(), Some("NEW_PROVIDER_API_KEY"));
+
+        // Rollback disables immediately, history kept.
+        c.rollback_to_preview(TransitionActor::oz("oz"), "bad quota", 106)
+            .unwrap();
+        assert!(!c.in_rotation());
+        assert_eq!(c.history.len(), 5);
+    }
+
+    #[test]
+    fn illegal_transitions_and_failed_probe_gate() {
+        let mut c = ProviderCandidate::new(definition(), 0).unwrap();
+        // Cannot skip probing/preview.
+        assert!(c
+            .promote_to_preview(TransitionActor::oz("oz"), "x", 1)
+            .is_err());
+        assert!(c
+            .promote_to_prod(TransitionActor::oz("oz"), "x", 1)
+            .is_err());
+        c.begin_probing(TransitionActor::agent("a"), 2).unwrap();
+        c.complete_probing(TransitionActor::agent("a"), "p1", false, 3)
+            .unwrap();
+        // Failed probe on record blocks preview.
+        assert!(c
+            .promote_to_preview(TransitionActor::oz("oz"), "x", 4)
+            .is_err());
+        // Re-probe, pass, preview works.
+        c.begin_probing(TransitionActor::agent("a"), 5).unwrap();
+        c.complete_probing(TransitionActor::agent("a"), "p2", true, 6)
+            .unwrap();
+        c.promote_to_preview(TransitionActor::oz("oz"), "ok", 7)
+            .unwrap();
+    }
+
+    #[test]
+    fn rejection_requires_reasons_and_is_terminal() {
+        let mut c = ProviderCandidate::new(definition(), 0).unwrap();
+        assert!(c.reject(TransitionActor::agent("a"), vec![], 1).is_err());
+        c.reject(
+            TransitionActor::agent("a"),
+            vec!["402 billing_no_api_budget_configured".to_string()],
+            2,
+        )
+        .unwrap();
+        assert_eq!(c.state, CandidateState::Rejected);
+        assert_eq!(c.rejection_reasons.len(), 1);
+        assert!(c.begin_probing(TransitionActor::agent("a"), 3).is_err());
+    }
+
+    #[test]
+    fn literal_key_fields_rejected_by_name() {
+        let json = r#"{"name":"x","protocol":"openai","base_url":"https://e.invalid/v1","api_key":"whatever"}"#;
+        assert!(matches!(
+            parse_candidate_definition_json(json),
+            Err(CandidateError::LiteralSecretField { .. })
+        ));
+        let toml_src = "name=\"x\"\nprotocol=\"openai\"\nbase_url=\"https://e.invalid/v1\"\napi_keys=[\"whatever\"]\n";
+        assert!(matches!(
+            parse_candidate_definition_toml(toml_src),
+            Err(CandidateError::LiteralSecretField { .. })
+        ));
+        // Nested literal field too.
+        let nested = r#"{"name":"x","protocol":"openai","base_url":"https://e.invalid/v1","api_key_env":"X_KEY","extra":{"token":"abc"}}"#;
+        assert!(matches!(
+            parse_candidate_definition_json(nested),
+            Err(CandidateError::LiteralSecretField { .. })
+        ));
+        // Literal account_id rejected; env name accepted.
+        let acct = r#"{"name":"cf","protocol":"openai","base_url":"https://e.invalid/{account_id}/v1","api_key_env":"CF_KEY","account_id":"abc123"}"#;
+        assert!(matches!(
+            parse_candidate_definition_json(acct),
+            Err(CandidateError::LiteralSecretField { .. })
+        ));
+    }
+
+    #[test]
+    fn secret_shaped_values_rejected_env_names_accepted() {
+        // A key value pasted into the env-name field.
+        let mut d = definition();
+        d.api_key_env = Some("sk-live-1234567890abcdef1234567890".to_string());
+        assert!(matches!(
+            d.validate(),
+            Err(CandidateError::SecretShapedValue { .. })
+        ));
+        // Lowercase "env name" is not an env name.
+        d.api_key_env = Some("new_provider_key".to_string());
+        assert!(d.validate().is_err());
+        // Secret in base_url query / userinfo.
+        d = definition();
+        d.base_url = "https://api.example.invalid/v1?api_key=abc".to_string();
+        assert!(d.validate().is_err());
+        d.base_url = "https://user:pass@api.example.invalid/v1".to_string();
+        assert!(d.validate().is_err());
+        // Clean definition passes; env names listed.
+        d = definition();
+        d.account_id_env = Some("NEW_PROVIDER_ACCOUNT_ID".to_string());
+        d.validate().unwrap();
+        assert_eq!(
+            d.env_var_names(),
+            vec!["NEW_PROVIDER_API_KEY", "NEW_PROVIDER_ACCOUNT_ID"]
+        );
+        assert!(!looks_like_secret_value("GEMINI_API_KEY"));
+        assert!(!looks_like_secret_value("https://api.groq.com/openai/v1"));
+        assert!(looks_like_secret_value(
+            "AIzaSyD1234567890abcdefghijklmnopqrstu"
+        ));
+    }
+
+    #[test]
+    fn disabled_candidate_absent_from_rotation_pool() {
+        let mut candidate = ProviderCandidate::new(definition(), 0).unwrap();
+        let pool = vec![definition().to_pool_entry(None), {
+            let mut other = definition();
+            other.name = "existing".to_string();
+            other.to_pool_entry(None)
+        }];
+        // Candidate state: its stale pool entry is filtered out,
+        // unrelated live entries pass through unchanged.
+        let filtered = filter_rotation_pool(&pool, std::slice::from_ref(&candidate));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "existing");
+
+        candidate
+            .begin_probing(TransitionActor::agent("a"), 1)
+            .unwrap();
+        candidate
+            .complete_probing(TransitionActor::agent("a"), "p", true, 2)
+            .unwrap();
+        candidate
+            .promote_to_preview(TransitionActor::oz("oz"), "ok", 3)
+            .unwrap();
+        assert_eq!(
+            filter_rotation_pool(&pool, std::slice::from_ref(&candidate)).len(),
+            1
+        );
+        candidate
+            .promote_to_prod(TransitionActor::oz("oz"), "ship", 4)
+            .unwrap();
+        assert_eq!(
+            filter_rotation_pool(&pool, std::slice::from_ref(&candidate)).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn candidate_serde_roundtrip() {
+        let c = ProviderCandidate::new(definition(), 42).unwrap();
+        let text = serde_json::to_string(&c).unwrap();
+        let back: ProviderCandidate = serde_json::from_str(&text).unwrap();
+        assert_eq!(c, back);
+        // Serialized form carries env names only.
+        assert!(text.contains("NEW_PROVIDER_API_KEY"));
+    }
+}

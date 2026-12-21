@@ -1,5 +1,6 @@
 pub use async_trait::async_trait;
 
+pub mod accretion;
 pub mod adapters;
 pub mod capabilities;
 pub mod compactor;
@@ -38,4 +39,14 @@ pub use service::{
     AttemptOutcome, CancelToken, ChatCompletionOutcome, InferenceAttempt, InferencePriority,
     InferenceRequest, InferenceTurnKind, RoutedCompletion, RouterService, RouterServiceBuilder,
     RoutingConstraints, RoutingError,
+};
+
+pub use accretion::{
+    apply_config_tier, assign_tier_from_evidence, benchmark_pack_v0, builtin_quirk_registry,
+    filter_rotation_pool, parse_candidate_definition_json, parse_candidate_definition_toml,
+    rotation_pool_entries, run_benchmark_pack, run_probe_suite, AdapterProbeBackend, BenchmarkPack,
+    BenchmarkReport, CandidateState, CapabilityAccounting, DegradationContext, DegradationDecision,
+    DegradationPolicy, DegradationStep, DegradedLabel, OzTierOverride, ProbeBackend, ProbeOptions,
+    ProbeReport, ProviderCandidate, ProviderCandidateDefinition, QuirkRegistry, TierAssignment,
+    TierEvidence, TransitionActor,
 };

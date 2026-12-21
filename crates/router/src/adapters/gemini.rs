@@ -17,7 +17,7 @@ pub struct GeminiAdapter;
 /// keep only Schema-proto fields, fold `["x","null"]` into
 /// `type:"x", nullable:true`. Found live 2026-12-20: slice-2
 /// child tools 400'd every gemini-routed run before first token.
-fn sanitize_gemini_schema(schema: &Value) -> Value {
+pub(crate) fn sanitize_gemini_schema(schema: &Value) -> Value {
     const ALLOWED: &[&str] = &[
         "type",
         "format",
@@ -165,7 +165,7 @@ fn function_call_part(tc: &ToolCall) -> Value {
 
 /// Assistant message -> Gemini `parts`: content parts, then one
 /// functionCall part per tool call.
-fn assistant_parts(msg: &CanonicalMessage) -> Vec<Value> {
+pub(crate) fn assistant_parts(msg: &CanonicalMessage) -> Vec<Value> {
     let mut parts = gemini_parts(msg);
     for tc in &msg.tool_calls {
         parts.push(function_call_part(tc));
@@ -176,7 +176,7 @@ fn assistant_parts(msg: &CanonicalMessage) -> Vec<Value> {
 /// Candidate content parts -> (joined text, tool calls). The
 /// part-level `thoughtSignature` is captured onto the call so the
 /// next request can echo it (see `function_call_part`).
-fn parse_candidate_parts(parts: &[Value]) -> (String, Vec<ToolCall>) {
+pub(crate) fn parse_candidate_parts(parts: &[Value]) -> (String, Vec<ToolCall>) {
     let mut text_parts = Vec::new();
     let mut tool_calls = Vec::new();
     for (idx, part) in parts.iter().enumerate() {

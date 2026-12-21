@@ -13,7 +13,7 @@ pub mod gemini;
 pub mod ollama;
 pub mod openai;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,
