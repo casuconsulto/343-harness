@@ -51,6 +51,45 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tools::definition::{ToolContext, ToolExecutionResult};
 
+/// Self-task identity (slice 4 §5.1, review H2): derived
+/// from the task's recorded source_kind OR repo identity
+/// (canonical remote / registered repo key / live checkout
+/// path), never from client assertion alone. Children of a
+/// self-task inherit the restrictions through this check at
+/// spawn and at execute, whatever mode they requested.
+fn task_is_self(inner: &KernelInner, task: &TaskRow) -> bool {
+    if task.source_kind == "self_modification" {
+        return true;
+    }
+    // Same canonical all-remotes identity as task creation
+    // (kernel::repo_is_self): a child must not evade the
+    // restriction through a remote spelling (`./`, `//`,
+    // `/.git`, non-origin remote) that creation would catch.
+    crate::kernel::repo_is_self(
+        task.repo_path.as_deref(),
+        task.repo_key.as_deref(),
+        &inner.config.accretion,
+    )
+}
+
+/// Pin recheck (review medium): revoked/rejected/missing pins
+/// and store errors fail closed at every use, not once
+/// pre-work with errors swallowed.
+fn pin_violation_reason(inner: &KernelInner, task_id: &str) -> Option<String> {
+    match inner.store.check_task_pins(task_id) {
+        Ok(violations) if violations.is_empty() => None,
+        Ok(violations) => Some(format!(
+            "pinned registry artifact(s) no longer runnable: {}",
+            violations
+                .iter()
+                .map(|v| format!("{}/{}@{} {}", v.kind, v.name, v.version, v.problem))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        Err(e) => Some(format!("registry pin check failed closed: {e}")),
+    }
+}
+
 fn lease_ms(inner: &KernelInner) -> i64 {
     // Config is validated at build/parse (caps >= 1,
     // lease > heartbeat); no silent clamping here.
@@ -740,7 +779,27 @@ async fn execute_run_inner(
     // Slice 4 §7.3: per-task artifact pins are exact versions.
     // A revoked/rejected/missing pin fails honestly before
     // work starts — never a silent version swap mid-run.
+    if task_is_self(&inner, &task) && mode != WorkspaceMode::Worktree {
+        return finish_attention(
+            &inner,
+            &task,
+            &run,
+            "self_task_workspace_mode",
+            "self-modification tasks run in a worktree only; existing/read-only mode is refused for the harness repo (slice 4 §§4, 5.1)",
+        )
+        .await;
+    }
     match store.check_task_pins(&task.id) {
+        Err(e) => {
+            return finish_attention(
+                &inner,
+                &task,
+                &run,
+                "registry_pin_check_failed",
+                &format!("registry pin check failed closed: {e}"),
+            )
+            .await;
+        }
         Ok(violations) if !violations.is_empty() => {
             let detail = violations
                 .iter()
@@ -2020,12 +2079,7 @@ fn budget_for(task: &TaskRow) -> Budget {
 /// no subtree can outlive it while park time stays excluded.
 fn effective_budget(inner: &KernelInner, task: &TaskRow, usage: &Usage) -> Budget {
     let allocated = budget_for(task);
-    let Some(remainder) = inner
-        .store
-        .parent_remainder(&task.id)
-        .ok()
-        .flatten()
-    else {
+    let Some(remainder) = inner.store.parent_remainder(&task.id).ok().flatten() else {
         return allocated;
     };
     Budget {
@@ -2153,7 +2207,9 @@ fn routing_constraints(
                     .unwrap_or_default()
                     .into_iter()
                     .rev()
-                    .find(|run| matches!(run.status.as_str(), "preparing" | "running" | "verifying"));
+                    .find(|run| {
+                        matches!(run.status.as_str(), "preparing" | "running" | "verifying")
+                    });
                 if let Some(run) = active_run {
                     if let Ok(Some(entry)) = inner.store.latest_provider_entry_for_run(&run.id) {
                         if !avoid.contains(&entry) {
@@ -3001,6 +3057,40 @@ fn classify_tool(
         // Recording only; never executes (M10).
         return PolicyDecision::Allow;
     }
+    let kernel_mediated = matches!(
+        tool_name,
+        "run_process" | "process_control" | "propose_verification"
+    ) || tools::builtin::is_child_tool(tool_name);
+    let knowledge = ToolKnowledge {
+        known: registry.has_tool(tool_name) || kernel_mediated,
+        // Declared risk from the tool object, never derived from
+        // the name (B2): an MCP tool named like a builtin must
+        // not inherit its trust. Kernel-reserved and
+        // kernel-mediated child tools declare via builtin_risk
+        // (external registration of those names is refused).
+        declared_risk: if kernel_mediated {
+            policy::builtin_risk(tool_name)
+        } else {
+            registry.tool_risk_class(tool_name)
+        },
+    };
+    // Slice 4 §5.2: protected-path registry denies outright
+    // (live deployment), FIRST — before the secret-like/MCP
+    // cards below (review medium: a protected .env became
+    // cardable/grantable because the secret card preempted
+    // the deny) and before any grant coverage downstream.
+    let protected = ctx.inner.config.accretion.protected_path_list();
+    let decision = policy::classify_with_protected_paths(
+        tool_name,
+        args,
+        &ctx.workspace,
+        ctx.mode,
+        &knowledge,
+        &protected,
+    );
+    if matches!(decision, PolicyDecision::Deny(_)) {
+        return decision;
+    }
     if tool_name == "process_control" && args.get("action").and_then(|v| v.as_str()) == Some("kill")
     {
         // Killing the run's own background process is allowed
@@ -3058,35 +3148,6 @@ fn classify_tool(
             }
         }
     }
-    let kernel_mediated = matches!(
-        tool_name,
-        "run_process" | "process_control" | "propose_verification"
-    ) || tools::builtin::is_child_tool(tool_name);
-    let knowledge = ToolKnowledge {
-        known: registry.has_tool(tool_name) || kernel_mediated,
-        // Declared risk from the tool object, never derived from
-        // the name (B2): an MCP tool named like a builtin must
-        // not inherit its trust. Kernel-reserved and
-        // kernel-mediated child tools declare via builtin_risk
-        // (external registration of those names is refused).
-        declared_risk: if kernel_mediated {
-            policy::builtin_risk(tool_name)
-        } else {
-            registry.tool_risk_class(tool_name)
-        },
-    };
-    // Slice 4 §5.2: protected-path registry denies outright
-    // (live deployment), layered over ordinary classification
-    // and before any grant coverage check downstream.
-    let protected = ctx.inner.config.accretion.protected_path_list();
-    let decision = policy::classify_with_protected_paths(
-        tool_name,
-        args,
-        &ctx.workspace,
-        ctx.mode,
-        &knowledge,
-        &protected,
-    );
     // keep-alive is a grant/approval decision, never a model
     // self-grant (H7). Layer it over an otherwise-allowed or
     // approval-bound process spawn.
@@ -3117,7 +3178,13 @@ async fn handle_tool_call(
     registry: &tools::registry::ToolRegistry,
     tc: &agy_session::models::ToolCall,
 ) -> Result<LoopOutcome> {
-    let decision = classify_tool(ctx, registry, &tc.name, &tc.arguments_json);
+    // Pin revoke recheck at every use (review medium): a
+    // version revoked mid-run denies the next tool call,
+    // never silently swaps or continues on the revoked pin.
+    let decision = match pin_violation_reason(&ctx.inner, &ctx.task.id) {
+        Some(reason) => PolicyDecision::Deny(reason),
+        None => classify_tool(ctx, registry, &tc.name, &tc.arguments_json),
+    };
     let risk_class = match &decision {
         PolicyDecision::NeedsApproval { risk_class, .. } => risk_class.clone(),
         _ => registry
@@ -3553,9 +3620,7 @@ async fn dispatch_tool(
                     let env = env.clone();
                     Box::pin(async move { child_tool_dispatch(env, name, args).await })
                 });
-            if tools::builtin::is_child_tool(&row.tool_name)
-                && !registry.has_tool(&row.tool_name)
-            {
+            if tools::builtin::is_child_tool(&row.tool_name) && !registry.has_tool(&row.tool_name) {
                 return child_callback(row.tool_name.clone(), args.clone()).await;
             }
             let tool_ctx = ToolContext {
@@ -3674,6 +3739,12 @@ fn process_spec_from_args(
         })
         .unwrap_or_default();
     for key in env.keys() {
+        if key.to_ascii_uppercase().starts_with("HARNESS_") {
+            return Err(format!(
+                "env override '{}' is denied (harness token/home are unreachable from task processes)",
+                key
+            ));
+        }
         if crate::process::env_override_denied(key) {
             return Err(format!(
                 "env override '{}' is denied (loader/PATH hijack keys cannot be set by tool args)",
@@ -3969,11 +4040,46 @@ async fn authorize_verification(
     } else {
         spec.argv.join(" ")
     };
-    let write_risk = policy::destructive_command(&command_text);
-    let needs_approval = ctx.mode == WorkspaceMode::ReadOnlyShared || write_risk;
-    if !needs_approval {
-        return Ok(Authorization::Allow);
+    // Verification is classified through the protected
+    // registry like any process tool (review B1: it bypassed
+    // protected classification entirely, and parent-declared
+    // child verification is agent-authored shell). Protected
+    // deny is absolute — no grant, no card. Read-only mode
+    // keeps its cardable shape (M5): the read-only process
+    // deny becomes an approval, protected deny does not.
+    if let Some(reason) = pin_violation_reason(&ctx.inner, &ctx.task.id) {
+        return Err(reason);
     }
+    let protected = ctx.inner.config.accretion.protected_path_list();
+    let knowledge = ToolKnowledge {
+        known: true,
+        declared_risk: policy::builtin_risk(tool_name),
+    };
+    let decision = policy::classify_with_protected_paths(
+        tool_name,
+        args,
+        &ctx.workspace,
+        ctx.mode,
+        &knowledge,
+        &protected,
+    );
+    let classified_scope = match decision {
+        PolicyDecision::Deny(reason) => {
+            if ctx.mode == WorkspaceMode::ReadOnlyShared && !reason.starts_with("protected path:") {
+                None
+            } else {
+                return Err(format!("verification '{}' denied: {reason}", spec.name));
+            }
+        }
+        PolicyDecision::Allow => {
+            if ctx.mode == WorkspaceMode::ReadOnlyShared {
+                None
+            } else {
+                return Ok(Authorization::Allow);
+            }
+        }
+        PolicyDecision::NeedsApproval { scope, .. } => Some(scope),
+    };
     if verification_grant {
         return Ok(Authorization::GrantCovered(GrantScope {
             tool_name: Some(tool_name.to_string()),
@@ -3983,11 +4089,21 @@ async fn authorize_verification(
             ..Default::default()
         }));
     }
+    if let Some(scope) = &classified_scope {
+        if checkout_authorization_covers(ctx, scope)
+            || grants.iter().any(|g| grant_row_covers(g, scope))
+        {
+            return Ok(Authorization::GrantCovered(scope.clone()));
+        }
+    }
     let scope = GrantScope {
         tool_name: Some(tool_name.to_string()),
         risk_class: Some("process".to_string()),
         path: Some(ctx.workspace.display().to_string()),
         capability: Some("verification_execute".to_string()),
+        command_hash: classified_scope
+            .as_ref()
+            .and_then(|s| s.command_hash.clone()),
         ..Default::default()
     };
     let cancel = ctx.cancel.clone();
@@ -4711,11 +4827,7 @@ pub(crate) async fn cancel_cleanup(inner: &Arc<KernelInner>, run_ids: &[String])
     inner.notify.notify_waiters();
 }
 
-async fn child_tool_dispatch(
-    env: ChildToolEnv,
-    name: String,
-    args: Value,
-) -> ToolExecutionResult {
+async fn child_tool_dispatch(env: ChildToolEnv, name: String, args: Value) -> ToolExecutionResult {
     match name.as_str() {
         "spawn_child" => spawn_child_tool(&env, args).await,
         "wait_children" => wait_children_tool(&env, args),
@@ -4815,9 +4927,7 @@ async fn spawn_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResul
         Some(other) => {
             return tool_err(
                 "invalid_args",
-                format!(
-                    "workspace_mode '{other}' is not one of worktree|read_only|existing"
-                ),
+                format!("workspace_mode '{other}' is not one of worktree|read_only|existing"),
             )
         }
     };
@@ -4845,6 +4955,21 @@ async fn spawn_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResul
         .repo_path
         .clone()
         .unwrap_or_else(|| env.workspace.display().to_string());
+    // Self-task restrictions inherit (review H2): a self-task
+    // parent spawns worktree children only. Existing/read-only
+    // child modes are refused outright, not carded — the live
+    // checkout is a protected path and no checkout grant
+    // covers it.
+    let parent_is_self = task_is_self(&env.inner, &parent);
+    if parent_is_self && mode != WorkspaceMode::Worktree {
+        return tool_err(
+            "self_task_workspace_mode",
+            format!(
+                "self-modification tasks spawn worktree children only; workspace_mode '{}' is refused for the harness repo (slice 4 §§4, 5.1)",
+                mode.as_str()
+            ),
+        );
+    }
     // Resolve base before the store transaction (§7.3).
     let base_commit = match &parsed.base_ref {
         Some(base_ref) => {
@@ -4889,7 +5014,8 @@ async fn spawn_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResul
     for artifact_id in &context.artifact_ids {
         match store.get_artifact(artifact_id) {
             Ok(Some(artifact)) => {
-                attachment_bytes = attachment_bytes.saturating_add(artifact.byte_len.max(0) as usize);
+                attachment_bytes =
+                    attachment_bytes.saturating_add(artifact.byte_len.max(0) as usize);
                 context_artifact_ids.push(artifact_id.clone());
             }
             _ => {
@@ -4963,10 +5089,7 @@ async fn spawn_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResul
             &env.run,
             None,
             "context_attachment",
-            &format!(
-                "attach secret-like file {} as child context",
-                file.raw
-            ),
+            &format!("attach secret-like file {} as child context", file.raw),
             json!({
                 "path": file.resolved.display().to_string(),
                 "raw_path": file.raw,
@@ -4992,9 +5115,7 @@ async fn spawn_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResul
                     ),
                 )
             }
-            Ok(ApprovalOutcome::Denied(reason)) => {
-                return tool_err("approval_denied", reason)
-            }
+            Ok(ApprovalOutcome::Denied(reason)) => return tool_err("approval_denied", reason),
             Ok(ApprovalOutcome::Cancelled) => {
                 return tool_err("cancelled", "spawn cancelled during approval")
             }
@@ -5153,9 +5274,7 @@ async fn spawn_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResul
                     "approved scope does not cover this spawn",
                 )
             }
-            Ok(ApprovalOutcome::Denied(reason)) => {
-                return tool_err("approval_denied", reason)
-            }
+            Ok(ApprovalOutcome::Denied(reason)) => return tool_err("approval_denied", reason),
             Ok(ApprovalOutcome::Cancelled) => {
                 return tool_err("cancelled", "spawn cancelled during approval")
             }
@@ -5222,9 +5341,7 @@ async fn spawn_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResul
             .map(|r| r.denied_entries.clone())
             .unwrap_or_default(),
         requires_vision: routing.as_ref().map(|r| r.requires_vision).unwrap_or(false),
-        minimum_context_tokens: routing
-            .as_ref()
-            .and_then(|r| r.minimum_context_tokens),
+        minimum_context_tokens: routing.as_ref().and_then(|r| r.minimum_context_tokens),
         max_attempts: routing.as_ref().and_then(|r| r.max_attempts),
         requested_model: routing.as_ref().and_then(|r| r.requested_model.clone()),
         allow_lower_tier: parsed.allow_lower_tier,
@@ -5242,14 +5359,17 @@ async fn spawn_child_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResul
         workspace_approved,
         priority: parsed.priority,
     };
-    let spawned = match store.spawn_child(
-        &env.run.id,
-        &request,
-        &env.idempotency_key("spawn_child"),
-    ) {
-        Ok(spawned) => spawned,
-        Err(e) => return tool_err("spawn_rejected", format!("{e}")),
-    };
+    let spawned =
+        match store.spawn_child(&env.run.id, &request, &env.idempotency_key("spawn_child")) {
+            Ok(spawned) => spawned,
+            Err(e) => return tool_err("spawn_rejected", format!("{e}")),
+        };
+    if parent_is_self {
+        // Child row is created as plain `child`; stamp the
+        // derived self-modification provenance (execute-time
+        // identity check covers the window before this lands).
+        let _ = store.set_task_source_kind(&spawned.task.id, "self_modification");
+    }
     env.inner.notify.notify_waiters();
     let (workspace_path, branch) = match mode {
         WorkspaceMode::Worktree => {
@@ -5432,15 +5552,11 @@ fn wait_children_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResult {
         Ok(parsed) => parsed,
         Err(e) => return e,
     };
-    let child_task_ids = match resolve_wait_set(
-        &env.inner,
-        &env.task.id,
-        &env.run.id,
-        parsed.child_task_ids,
-    ) {
-        Ok(ids) => ids,
-        Err(e) => return e,
-    };
+    let child_task_ids =
+        match resolve_wait_set(&env.inner, &env.task.id, &env.run.id, parsed.child_task_ids) {
+            Ok(ids) => ids,
+            Err(e) => return e,
+        };
     // Already settled (or empty set / zero timeout): answer
     // now, no park. Events still record the wait.
     if child_task_ids.is_empty()
@@ -5587,8 +5703,7 @@ async fn handle_waiting_tool_call(ctx: &mut RunContext) -> Result<Option<LoopOut
         ctx.inner.notify.notify_waiters();
         return Ok(Some(LoopOutcome::Parked));
     };
-    let args: Value =
-        serde_json::from_str(&waiting_call.arguments_json).unwrap_or(json!({}));
+    let args: Value = serde_json::from_str(&waiting_call.arguments_json).unwrap_or(json!({}));
     let explicit = args
         .get("child_task_ids")
         .and_then(|v| v.as_array())
@@ -5598,8 +5713,7 @@ async fn handle_waiting_tool_call(ctx: &mut RunContext) -> Result<Option<LoopOut
                 .collect::<Vec<String>>()
         });
     let child_task_ids =
-        resolve_wait_set(&ctx.inner, &ctx.task.id, &ctx.run.id, explicit)
-            .unwrap_or_default();
+        resolve_wait_set(&ctx.inner, &ctx.task.id, &ctx.run.id, explicit).unwrap_or_default();
     let result = tool_ok(wait_result_json(&ctx.inner, &child_task_ids, outcome));
     let _ = ctx.inner.store.update_tool_call(
         &waiting_call.id,
@@ -5642,7 +5756,11 @@ fn list_children_tool(env: &ChildToolEnv, args: Value) -> ToolExecutionResult {
         Ok(parsed) => parsed,
         Err(e) => return e,
     };
-    let children = env.inner.store.children_of(&env.task.id).unwrap_or_default();
+    let children = env
+        .inner
+        .store
+        .children_of(&env.task.id)
+        .unwrap_or_default();
     let review_queue: Vec<String> = env
         .inner
         .store
@@ -6130,7 +6248,9 @@ fn compose_child_brief(
     if let Some(brief_id) = &task.brief_artifact_id {
         if let Ok(Some(brief)) = store.get_artifact(brief_id) {
             if let Ok(metadata) = serde_json::from_str::<Value>(&brief.metadata_json) {
-                if let Some(ids) = metadata.get("context_artifact_ids").and_then(|v| v.as_array())
+                if let Some(ids) = metadata
+                    .get("context_artifact_ids")
+                    .and_then(|v| v.as_array())
                 {
                     context_ids = ids
                         .iter()
@@ -6182,7 +6302,9 @@ fn compose_child_brief(
     let verification: Vec<VerificationSpec> =
         parse_verification_json(&task.verification_json).unwrap_or_default();
     if verification.is_empty() {
-        text.push_str("- verification: none declared; you can finish succeeded_unverified at best.\n");
+        text.push_str(
+            "- verification: none declared; you can finish succeeded_unverified at best.\n",
+        );
     } else {
         text.push_str("- verification specs:\n");
         for spec in &verification {
@@ -6193,7 +6315,10 @@ fn compose_child_brief(
         }
     }
     if let Some(summary) = &parent_summary {
-        text.push_str(&format!("\nParent summary:\n{}\n", truncate(summary, 16_384)));
+        text.push_str(&format!(
+            "\nParent summary:\n{}\n",
+            truncate(summary, 16_384)
+        ));
     }
     for artifact_id in &context_ids {
         text.push_str(&format!("\nContext attachment {artifact_id}:\n"));
@@ -6268,14 +6393,19 @@ fn write_child_handoff(
     // existence check below and the artifact create are not
     // one store transaction, and both callers can race on
     // the same terminal child (handoff sweep race).
-    let _handoff_guard = inner
-        .handoff_lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _handoff_guard = inner.handoff_lock.lock().unwrap_or_else(|e| e.into_inner());
     let store = &inner.store;
     // Fresh rows: status/budget/integration may have moved.
-    let task = store.get_task(&task.id).ok().flatten().unwrap_or_else(|| task.clone());
-    let run = store.get_run(&run.id).ok().flatten().unwrap_or_else(|| run.clone());
+    let task = store
+        .get_task(&task.id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| task.clone());
+    let run = store
+        .get_run(&run.id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| run.clone());
     if !run_is_terminal(&run.status) {
         return None;
     }
@@ -6301,13 +6431,11 @@ fn write_child_handoff(
                     files_changed = files
                         .iter()
                         .filter_map(|f| {
-                            f.as_str()
-                                .map(|s| s.to_string())
-                                .or_else(|| {
-                                    f.get("path")
-                                        .and_then(|p| p.as_str())
-                                        .map(|s| s.to_string())
-                                })
+                            f.as_str().map(|s| s.to_string()).or_else(|| {
+                                f.get("path")
+                                    .and_then(|p| p.as_str())
+                                    .map(|s| s.to_string())
+                            })
                         })
                         .collect();
                 }
@@ -6342,11 +6470,7 @@ fn write_child_handoff(
                     max_output_tokens: Some(0),
                 })
             };
-            (
-                json!(status.allocated),
-                json!(status.consumed),
-                released,
-            )
+            (json!(status.allocated), json!(status.consumed), released)
         }
         None => (json!(null), json!(null), json!(null)),
     };
@@ -6363,7 +6487,9 @@ fn write_child_handoff(
             after = event.seq;
             match event.kind.as_str() {
                 "inference.finished" => {
-                    if let Some(entry) = event.payload.get("provider_entry").and_then(|v| v.as_str()) {
+                    if let Some(entry) =
+                        event.payload.get("provider_entry").and_then(|v| v.as_str())
+                    {
                         if !routing_entries.iter().any(|e| e == entry) {
                             routing_entries.push(entry.to_string());
                         }
@@ -6375,7 +6501,11 @@ fn write_child_handoff(
                     }
                 }
                 "diff.captured" if files_changed.is_empty() => {
-                    if let Some(files) = event.payload.get("changed_files").and_then(|v| v.as_array()) {
+                    if let Some(files) = event
+                        .payload
+                        .get("changed_files")
+                        .and_then(|v| v.as_array())
+                    {
                         files_changed = files
                             .iter()
                             .filter_map(|f| f.as_str().map(|s| s.to_string()))
@@ -6473,12 +6603,7 @@ fn write_child_handoff(
         }),
     ) {
         Ok(artifact) => {
-            let _ = store.record_child_handoff(
-                &task.id,
-                Some(&run.id),
-                &artifact.id,
-                &run.status,
-            );
+            let _ = store.record_child_handoff(&task.id, Some(&run.id), &artifact.id, &run.status);
             inner.notify.notify_waiters();
             Some(artifact.id)
         }

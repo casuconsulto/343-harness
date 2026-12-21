@@ -6,9 +6,9 @@
 use crate::accretion::{
     authorize_transition, parse_semver, reject_secret_shaped, validate_manifest,
     validate_provider_candidate_definition, validate_skill_allowlist, Actor, ActorSurface,
-    ArtifactKind, Channel, Manifest, PinViolation, PromotionRequestRow, ProviderCandidateRow,
-    ProviderCandidateState, QuirkFixtureRow, RegistryArtifactRow, RegistryPromotionRow,
-    TaskArtifactPinRow,
+    ArtifactKind, AuthorKind, Channel, ExecutionMode, Manifest, PinViolation, PromotionRequestRow,
+    ProviderCandidateRow, ProviderCandidateState, QuirkFixtureRow, RegistryArtifactRow,
+    RegistryPromotionRow, RiskClass, TaskArtifactPinRow,
 };
 use crate::model::*;
 use crate::redact::Redactor;
@@ -1863,6 +1863,9 @@ impl OwnerStore {
     }
     pub fn check_task_pins(&self, task_id: &str) -> StoreResult<Vec<PinViolation>> {
         self.inner.check_task_pins(task_id)
+    }
+    pub fn set_task_source_kind(&self, task_id: &str, source_kind: &str) -> StoreResult<()> {
+        self.inner.set_task_source_kind(task_id, source_kind)
     }
     pub fn upsert_provider_candidate(
         &self,
@@ -7915,14 +7918,188 @@ fn task_pin_from_row(row: &rusqlite::Row) -> rusqlite::Result<TaskArtifactPinRow
     })
 }
 
+/// Risk ordering for server-stamped manifest risk (review
+/// H3): the claimed risk is a floor the server raises from
+/// capabilities/entrypoint/execution, never a value the caller
+/// can lower by assertion (`risk=read` with all capabilities).
+fn risk_rank(risk: RiskClass) -> u8 {
+    match risk {
+        RiskClass::Read => 0,
+        RiskClass::Write => 1,
+        RiskClass::Process => 2,
+        RiskClass::Network => 3,
+        RiskClass::External => 4,
+        RiskClass::Unknown => 5,
+    }
+}
+
+fn derived_risk_floor(manifest: &Manifest) -> RiskClass {
+    let mut floor = RiskClass::Read;
+    let mut raise = |risk: RiskClass| {
+        if risk_rank(risk) > risk_rank(floor) {
+            floor = risk;
+        }
+    };
+    for capability in &manifest.capabilities {
+        match capability.as_str() {
+            "fs.write.workspace" | "artifact.write" => raise(RiskClass::Write),
+            "fs.write.outside_workspace" | "fs.read.outside_workspace" => {
+                raise(RiskClass::External)
+            }
+            "process.spawn.argv" | "process.spawn.shell" | "view.command" => {
+                raise(RiskClass::Process)
+            }
+            "network.http" | "network.listen.loopback" => raise(RiskClass::Network),
+            "provider.probe" | "registry.propose" => raise(RiskClass::External),
+            "env.read.allowlist" => raise(RiskClass::Write),
+            _ => {}
+        }
+    }
+    // An entrypoint executes something; in-process executes in
+    // the daemon. Neither is ever `read`.
+    if manifest.entrypoint.is_some()
+        && matches!(
+            manifest.kind,
+            ArtifactKind::Tool | ArtifactKind::Adapter | ArtifactKind::View
+        )
+    {
+        raise(RiskClass::Process);
+    }
+    if manifest.execution.is_some() {
+        raise(RiskClass::Process);
+    }
+    floor
+}
+
+/// Canonical content hash (review H3): sha256 over the
+/// canonical (key-sorted) stamped manifest JSON with
+/// `content_hash` removed, a newline, and the payload bytes.
+/// The hash binds entrypoint/capabilities/author/risk AND the
+/// payload; a hash of unrelated bytes binds nothing and is
+/// replaced server-side at registration.
+fn canonical_manifest_hash(manifest: &Manifest, payload: &[u8]) -> StoreResult<String> {
+    let mut value = serde_json::to_value(manifest)
+        .map_err(|e| StoreError::Validation(format!("manifest does not serialize: {e}")))?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("content_hash");
+    }
+    let canonical = serde_json::to_string(&value)
+        .map_err(|e| StoreError::Validation(format!("manifest does not serialize: {e}")))?;
+    let mut bytes = canonical.into_bytes();
+    bytes.push(b'\n');
+    bytes.extend_from_slice(payload);
+    Ok(format!("sha256:{}", sha256_hex(&bytes)))
+}
+
+/// Stamp manifest authority from the acting principal (review
+/// H3): author derives from actor surface (agent can never
+/// claim oz/import; operator may record an import), risk is
+/// raised to the derived floor, in-process execution is
+/// rejected by actor (not by claimed author), and agent
+/// entrypoints must be payload-relative (no `/bin/sh`).
+fn stamp_manifest(actor: &Actor, manifest: &Manifest) -> StoreResult<Manifest> {
+    let mut stamped = manifest.clone();
+    stamped.provenance.author = match actor.surface {
+        ActorSurface::Agent => AuthorKind::Agent,
+        ActorSurface::Operator => {
+            if manifest.provenance.author == AuthorKind::Import {
+                AuthorKind::Import
+            } else {
+                AuthorKind::Oz
+            }
+        }
+        ActorSurface::View => {
+            return Err(StoreError::Validation(
+                "view surface may not register registry artifacts; views are clients".into(),
+            ))
+        }
+    };
+    if actor.surface == ActorSurface::Agent && stamped.execution == Some(ExecutionMode::InProcess) {
+        return Err(StoreError::Validation(format!(
+            "agent-authored tool '{}' declares in_process execution: agent-authored code never runs in-process in the daemon; declare managed_process (spec §§7.2, 14.4)",
+            stamped.name
+        )));
+    }
+    if actor.surface == ActorSurface::Agent {
+        if let Some(entry) = &stamped.entrypoint {
+            let path = Path::new(entry);
+            if path.is_absolute() || entry.split(['/', '\\']).any(|segment| segment == "..") {
+                return Err(StoreError::Validation(format!(
+                    "agent manifest '{}' entrypoint '{entry}' must be payload-relative; absolute/system entrypoints (e.g. /bin/sh) are not payload-addressed",
+                    stamped.name
+                )));
+            }
+        }
+    }
+    let floor = derived_risk_floor(&stamped);
+    if risk_rank(floor) > risk_rank(stamped.risk) {
+        stamped.risk = floor;
+    }
+    Ok(stamped)
+}
+
+/// Agent ownership of a registry artifact: provenance run/task
+/// matching the actor id. Unowned agent-authored artifacts
+/// (registered through a surface that recorded no provenance)
+/// are promotable to dev by an agent, but never revocable/
+/// rollback-able by one — those are the destructive directions
+/// review probed against other agents' artifacts.
+fn agent_owns(actor: &Actor, artifact: &RegistryArtifactRow) -> bool {
+    artifact.provenance_run_id.as_deref() == Some(actor.id.as_str())
+        || artifact.provenance_task_id.as_deref() == Some(actor.id.as_str())
+}
+
+fn agent_may_promote(actor: &Actor, artifact: &RegistryArtifactRow) -> bool {
+    agent_owns(actor, artifact)
+        || (artifact.author == AuthorKind::Agent.as_str()
+            && artifact.provenance_run_id.is_none()
+            && artifact.provenance_task_id.is_none())
+}
+
+/// Caller-supplied rollback extras that may ride along with
+/// the server-derived target (deploy bookkeeping). Everything
+/// else — channel, version, artifact identity — is
+/// server-derived and caller values are ignored (review H4).
+const ROLLBACK_EXTRA_KEYS: &[&str] = &[
+    "db_backup_id",
+    "backup_id",
+    "binary_hash",
+    "prior_binary_hash",
+    "deploy_id",
+    "revoke_reason",
+];
+
+fn rollback_extras(caller: Option<&Value>) -> StoreResult<serde_json::Map<String, Value>> {
+    let mut extras = serde_json::Map::new();
+    if let Some(value) = caller {
+        if !value.is_object() {
+            return Err(StoreError::Validation(
+                "rollback_target must be a JSON object; the recorded target is server-derived, caller extras are deploy bookkeeping only".into(),
+            ));
+        }
+        reject_secret_shaped(value, "rollback target").map_err(StoreError::Validation)?;
+        if let Some(obj) = value.as_object() {
+            for key in ROLLBACK_EXTRA_KEYS {
+                if let Some(extra) = obj.get(*key) {
+                    extras.insert(key.to_string(), extra.clone());
+                }
+            }
+        }
+    }
+    Ok(extras)
+}
+
 impl KernelStore {
-    /// Register a manifest (spec §7): validates the closed
-    /// capability vocabulary, semver, content hash (against
-    /// `payload` when supplied), name collisions, skill
-    /// narrowing, and secret-shaped values before anything is
-    /// stored. Lands in `proposed`. Re-registering the same
-    /// (kind, name, version) with the same content hash is an
-    /// idempotent replay; a different hash under the same
+    /// Register a manifest (spec §7): authority is stamped
+    /// from the acting principal, never asserted (review H3) —
+    /// author derives from actor surface, risk is raised to
+    /// the capability/entrypoint floor, in-process is rejected
+    /// by actor, and `content_hash` is recomputed server-side
+    /// over the canonical stamped manifest + payload. Payload
+    /// is required: a manifest without payload bytes binds
+    /// nothing. Lands in `proposed`. Re-registering the same
+    /// (kind, name, version) with the same canonical hash is
+    /// an idempotent replay; a different hash under the same
     /// version is a conflict — versions are immutable.
     pub fn register_artifact(
         &self,
@@ -7936,13 +8113,72 @@ impl KernelStore {
                 "view surface may not register registry artifacts; views are clients".into(),
             ));
         }
-        validate_manifest(manifest, payload).map_err(StoreError::Validation)?;
+        let payload = payload.ok_or_else(|| {
+            StoreError::Validation(
+                "registry registration requires payload bytes: content_hash is computed server-side over the canonical manifest + payload, and a payload-less manifest binds nothing (review H3)"
+                    .into(),
+            )
+        })?;
+        let mut stamped = stamp_manifest(actor, manifest)?;
+        // Validate the stamped manifest (claimed hash shape
+        // included); payload binding is the canonical hash
+        // below, not the caller's claimed hash.
+        validate_manifest(&stamped, None).map_err(StoreError::Validation)?;
+        stamped.content_hash = canonical_manifest_hash(&stamped, payload)?;
+        let manifest = &stamped;
         let mut conn = self.lock_writable()?;
         let tx = conn.transaction()?;
         if manifest.kind == ArtifactKind::Skill {
+            // Skills narrow, never widen (review medium): the
+            // allowlist universe is benign builtins (no spawn/
+            // shell/process/child tools) plus live registered
+            // tools, and dangerous capabilities on the skill
+            // itself reject (the probed bypass).
+            for capability in &manifest.capabilities {
+                if matches!(
+                    capability.as_str(),
+                    "fs.read.outside_workspace"
+                        | "fs.write.workspace"
+                        | "fs.write.outside_workspace"
+                        | "view.command"
+                        | "env.read.allowlist"
+                        | "registry.read"
+                        | "registry.propose"
+                        | "provider.probe"
+                ) || capability.starts_with("process.")
+                    || capability.starts_with("network.")
+                {
+                    return Err(StoreError::Validation(format!(
+                        "skill '{}' declares capability '{capability}': skills shape context and narrow tools, they grant nothing",
+                        manifest.name
+                    )));
+                }
+            }
+            const SKILL_FORBIDDEN_TOOLS: &[&str] = &[
+                "spawn_child",
+                "run_shell",
+                "run_process",
+                "process_control",
+                "wait_children",
+                "message_child",
+                "cancel_child",
+                "list_children",
+                "topup_child",
+                "mark_integrated",
+                "resume_child",
+                "finish",
+            ];
+            for tool in &manifest.tool_allowlist {
+                if SKILL_FORBIDDEN_TOOLS.contains(&tool.as_str()) {
+                    return Err(StoreError::Validation(format!(
+                        "skill '{}' tool_allowlist names '{tool}': process/child tools are never skill-allowlistable",
+                        manifest.name
+                    )));
+                }
+            }
             let mut available: Vec<String> = tools::path_safety::BUILTIN_TOOL_NAMES
                 .iter()
-                .chain(tools::path_safety::KERNEL_RESERVED_TOOL_NAMES.iter())
+                .filter(|name| !SKILL_FORBIDDEN_TOOLS.contains(name))
                 .map(|s| s.to_string())
                 .collect();
             let mut stmt = tx.prepare(
@@ -7973,6 +8209,32 @@ impl KernelStore {
                 manifest.version,
                 existing.content_hash
             )));
+        }
+        // Provenance ids must resolve; a dangling claim is a
+        // named validation error, not an FK failure.
+        if let Some(task_id) = &manifest.provenance.task {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1)",
+                params![task_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(StoreError::Validation(format!(
+                    "manifest provenance task {task_id} does not exist"
+                )));
+            }
+        }
+        if let Some(run_id) = &manifest.provenance.run {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE id = ?1)",
+                params![run_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(StoreError::Validation(format!(
+                    "manifest provenance run {run_id} does not exist"
+                )));
+            }
         }
         let now = now_ms();
         let id = new_id("reg");
@@ -8054,17 +8316,26 @@ impl KernelStore {
             .optional()?)
     }
 
-    /// Highest semver registered for (kind, name), any channel.
+    /// Highest semver registered for (kind, name) in a live
+    /// channel (revoked/rejected never resolve as latest;
+    /// a release outranks its prereleases).
     pub fn latest_registry_artifact(
         &self,
         kind: &str,
         name: &str,
     ) -> StoreResult<Option<RegistryArtifactRow>> {
+        fn version_key(version: &str) -> ((u64, u64, u64), u8, String) {
+            let core = parse_semver(version).unwrap_or((0, 0, 0));
+            match version.split_once('-') {
+                Some((_, pre)) => (core, 0, pre.to_string()),
+                None => (core, 1, String::new()),
+            }
+        }
         let rows = self.list_registry_artifacts(Some(kind), None, 10_000)?;
         Ok(rows
             .into_iter()
-            .filter(|r| r.name == name)
-            .max_by_key(|r| parse_semver(&r.version).unwrap_or((0, 0, 0))))
+            .filter(|r| r.name == name && !matches!(r.channel.as_str(), "revoked" | "rejected"))
+            .max_by_key(|r| version_key(&r.version)))
     }
 
     pub fn list_registry_artifacts(
@@ -8088,21 +8359,27 @@ impl KernelStore {
 
     pub fn registry_history(&self, artifact_id: &str) -> StoreResult<Vec<RegistryPromotionRow>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT * FROM registry_promotions WHERE artifact_id = ?1 ORDER BY created_at_ms, id",
-        )?;
+        let mut stmt = conn
+            .prepare("SELECT * FROM registry_promotions WHERE artifact_id = ?1 ORDER BY rowid")?;
         let rows = stmt.query_map(params![artifact_id], registry_promotion_from_row)?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Promote/reject/revoke one artifact along the lifecycle
-    /// (spec §7.3). The rollback target is recorded in the
-    /// promotion row before the channel moves (spec §4): an
-    /// explicit `rollback_target` object when the caller has a
-    /// richer one (db backup id, prior binary hash), otherwise
-    /// the exact prior state derived here. A null/non-object
-    /// explicit target refuses — a promotion without a recorded
-    /// rollback target does not start.
+    /// (spec §7.3). The rollback target is server-derived and
+    /// recorded in the promotion row before the channel moves
+    /// (review H4): prior channel/version/hash of this
+    /// artifact plus the incumbent version holding the
+    /// destination channel (preview/prod are single-holder per
+    /// kind+name; the incumbent demotes to the vacated channel
+    /// and rollback restores it). Caller `rollback_target` is
+    /// advisory deploy bookkeeping only — allowlisted extras
+    /// ride along, identity/channel/version keys are ignored,
+    /// secret-shaped values reject. Promotion rows carry a
+    /// monotonic seq (sqlite rowid, recorded in the target);
+    /// history/rollback order by seq, never wall-clock+uuid.
+    /// Agent surface: own artifacts only, preview only via
+    /// the recorded auto_preview policy actor.
     pub fn promote_artifact(
         &self,
         actor: &Actor,
@@ -8112,13 +8389,7 @@ impl KernelStore {
         rollback_target: Option<Value>,
     ) -> StoreResult<RegistryArtifactRow> {
         self.ensure_writable()?;
-        if let Some(target) = &rollback_target {
-            if !target.is_object() {
-                return Err(StoreError::Validation(
-                    "rollback_target must be a JSON object naming the prior version/channel (and db backup / binary hash when they ride along); a promotion without a recorded rollback target refuses to start".into(),
-                ));
-            }
-        }
+        let extras = rollback_extras(rollback_target.as_ref())?;
         let auto_preview = self.kernel_config().accretion.auto_preview;
         let mut conn = self.lock_writable()?;
         let tx = conn.transaction()?;
@@ -8147,17 +8418,80 @@ impl KernelStore {
             )));
         }
         authorize_transition(actor, from, to, auto_preview).map_err(StoreError::Validation)?;
-        let rollback_target = rollback_target.unwrap_or_else(|| {
-            json!({
-                "artifact_id": current.id,
-                "kind": current.kind,
-                "name": current.name,
-                "version": current.version,
-                "content_hash": current.content_hash,
-                "channel": from.as_str(),
-            })
-        });
+        if actor.surface == ActorSurface::Agent {
+            // Preview by agent is policy machinery only
+            // (recorded auto_preview), not any agent actor
+            // (review medium: auto_preview unscoped).
+            if to == Channel::Preview && actor.id != "auto_preview" {
+                return Err(StoreError::Validation(
+                    "dev -> preview by an agent requires the recorded auto_preview policy actor; a task agent may not preview its own artifact".into(),
+                ));
+            }
+            if matches!(to, Channel::Rejected | Channel::Revoked) {
+                if !agent_owns(actor, &current) {
+                    return Err(StoreError::Validation(format!(
+                        "agent may {} only its own artifacts (provenance run/task must match the actor); {} {} {} belongs to another principal",
+                        to.as_str(),
+                        current.kind,
+                        current.name,
+                        current.version
+                    )));
+                }
+                if matches!(from, Channel::Preview | Channel::Prod) {
+                    return Err(StoreError::Validation(format!(
+                        "agent may not {} an artifact in {}; preview/prod revocation is the operator's",
+                        to.as_str(),
+                        from.as_str()
+                    )));
+                }
+            } else if !agent_may_promote(actor, &current) {
+                return Err(StoreError::Validation(format!(
+                    "agent may promote only its own artifacts; {} {} {} belongs to another principal",
+                    current.kind, current.name, current.version
+                )));
+            }
+        }
+        // Incumbent holder of the destination channel
+        // (preview/prod single-holder): recorded for
+        // version-restoring rollback, demoted to the vacated
+        // channel in the same transaction.
+        let incumbent: Option<RegistryArtifactRow> = if matches!(
+            to,
+            Channel::Preview | Channel::Prod
+        ) {
+            tx.query_row(
+                    "SELECT * FROM registry_artifacts WHERE kind = ?1 AND name = ?2 AND channel = ?3 AND id != ?4 ORDER BY updated_at_ms DESC, rowid DESC LIMIT 1",
+                    params![current.kind, current.name, to.as_str(), artifact_id],
+                    registry_artifact_from_row,
+                )
+                .optional()?
+        } else {
+            None
+        };
         let now = now_ms();
+        let mut target = serde_json::Map::new();
+        target.insert("artifact_id".into(), json!(current.id));
+        target.insert("kind".into(), json!(current.kind));
+        target.insert("name".into(), json!(current.name));
+        target.insert("version".into(), json!(current.version));
+        target.insert("content_hash".into(), json!(current.content_hash));
+        target.insert("channel".into(), json!(from.as_str()));
+        target.insert(
+            "restore_artifact".into(),
+            match &incumbent {
+                Some(inc) => json!({
+                    "artifact_id": inc.id,
+                    "version": inc.version,
+                    "content_hash": inc.content_hash,
+                    "channel": to.as_str(),
+                }),
+                None => Value::Null,
+            },
+        );
+        for (key, value) in extras {
+            target.insert(key, value);
+        }
+        let rollback_target = Value::Object(target);
         tx.execute(
             "INSERT INTO registry_promotions(id, artifact_id, from_channel, to_channel, actor, actor_surface, evidence_artifact_id, rollback_target_json, created_at_ms)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -8173,6 +8507,22 @@ impl KernelStore {
                 now
             ],
         )?;
+        // Monotonic seq = promotion rowid, stamped into the
+        // recorded target in the same transaction.
+        let seq = tx.last_insert_rowid();
+        let mut target = rollback_target.as_object().cloned().unwrap_or_default();
+        target.insert("seq".into(), json!(seq));
+        let rollback_target = Value::Object(target);
+        tx.execute(
+            "UPDATE registry_promotions SET rollback_target_json = ?1 WHERE rowid = ?2",
+            params![rollback_target.to_string(), seq],
+        )?;
+        if let Some(inc) = &incumbent {
+            tx.execute(
+                "UPDATE registry_artifacts SET channel = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![from.as_str(), now, inc.id],
+            )?;
+        }
         tx.execute(
             "UPDATE registry_artifacts SET channel = ?1, updated_at_ms = ?2,
                     revoked_at_ms = CASE WHEN ?1 = 'revoked' THEN ?2 ELSE revoked_at_ms END
@@ -8201,6 +8551,7 @@ impl KernelStore {
                 "to_channel": to.as_str(),
                 "evidence_artifact_id": evidence_artifact_id,
                 "rollback_target": rollback_target,
+                "seq": seq,
                 "actor": actor.provenance(),
             }),
         )?;
@@ -8215,15 +8566,27 @@ impl KernelStore {
 
     /// Revocation is immediate and recorded (spec §7.3).
     /// Idempotent: revoking an already-revoked artifact returns
-    /// it unchanged.
+    /// it unchanged. The reason is secret-shape checked before
+    /// it is stored/evented (review medium).
     pub fn revoke_artifact(
         &self,
         actor: &Actor,
         artifact_id: &str,
         reason: Option<&str>,
     ) -> StoreResult<RegistryArtifactRow> {
+        if let Some(reason) = reason {
+            reject_secret_shaped(&json!({ "revoke_reason": reason }), "revoke reason")
+                .map_err(StoreError::Validation)?;
+        }
         if let Some(current) = self.get_registry_artifact(artifact_id)? {
             if current.channel == Channel::Revoked.as_str() {
+                // Idempotent for the operator; an agent still
+                // may not claim another principal's revocation.
+                if actor.surface == ActorSurface::Agent && !agent_owns(actor, &current) {
+                    return Err(StoreError::Validation(
+                        "agent may revoke only its own artifacts".into(),
+                    ));
+                }
                 return Ok(current);
             }
         }
@@ -8236,11 +8599,14 @@ impl KernelStore {
         )
     }
 
-    /// Roll back to the channel recorded in the latest
-    /// promotion's rollback target (spec §5.5). No recorded
-    /// target is an operator incident, not a command: it
-    /// errors naming the missing target. Leaving prod is an
-    /// operator act, like entering it.
+    /// Roll back using the latest promotion's recorded
+    /// server-derived target (spec §5.5, review H4): this
+    /// artifact returns to its recorded prior channel and the
+    /// recorded incumbent version is restored to the channel
+    /// being vacated — version-restoring, not channel-only.
+    /// The recorded target must match the artifact's current
+    /// channel (a stale/repeated rollback errors instead of
+    /// walking history). Leaving prod is an operator act.
     pub fn rollback_artifact(
         &self,
         actor: &Actor,
@@ -8269,23 +8635,43 @@ impl KernelStore {
                 current.channel
             ))
         })?;
+        // Latest by monotonic seq (rowid), never created_at+uuid.
         let latest: Option<RegistryPromotionRow> = tx
             .query_row(
-                "SELECT * FROM registry_promotions WHERE artifact_id = ?1 ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+                "SELECT * FROM registry_promotions WHERE artifact_id = ?1 ORDER BY rowid DESC LIMIT 1",
                 params![artifact_id],
                 registry_promotion_from_row,
             )
             .optional()?;
-        let target_channel = latest
-            .as_ref()
-            .and_then(|p| p.rollback_target.get("channel"))
+        let latest = latest.ok_or_else(|| {
+            StoreError::Conflict(format!(
+                "registry artifact {artifact_id} has no recorded rollback target; a rollback with no recorded target is an operator incident, not a command (spec §5.5)"
+            ))
+        })?;
+        let target = &latest.rollback_target;
+        let target_channel = target
+            .get("channel")
             .and_then(|v| v.as_str())
             .and_then(Channel::parse)
             .ok_or_else(|| {
                 StoreError::Conflict(format!(
-                    "registry artifact {artifact_id} has no recorded rollback target; a rollback with no recorded target is an operator incident, not a command (spec §5.5)"
+                    "registry artifact {artifact_id} recorded rollback target names no channel; operator incident, not a command (spec §5.5)"
                 ))
             })?;
+        // The recorded target must describe this artifact at
+        // its current channel; otherwise it is stale (already
+        // rolled back, or tampered pre-fix rows) and refuses.
+        if target.get("artifact_id").and_then(|v| v.as_str()) != Some(artifact_id)
+            || latest.to_channel != from.as_str()
+            || latest.from_channel != target_channel.as_str()
+        {
+            return Err(StoreError::Conflict(format!(
+                "registry artifact {artifact_id} latest recorded promotion ({} -> {}) does not match its current channel {}; rollback target is stale and refuses to walk history",
+                latest.from_channel,
+                latest.to_channel,
+                from.as_str()
+            )));
+        }
         if !from.is_rollback_to(target_channel) {
             return Err(StoreError::InvalidTransition(format!(
                 "registry artifact {artifact_id} in {} cannot roll back to recorded target {}; rollback returns to a strictly earlier live channel",
@@ -8298,6 +8684,34 @@ impl KernelStore {
                 "rolling back the prod channel is oz's call, like promoting to it: operator surface required".into(),
             ));
         }
+        if actor.surface == ActorSurface::Agent && !agent_owns(actor, &current) {
+            return Err(StoreError::Validation(
+                "agent may roll back only its own artifacts".into(),
+            ));
+        }
+        // Restore the recorded incumbent version to the vacated
+        // channel, unless it has since been revoked/rejected.
+        let restore_id = target
+            .get("restore_artifact")
+            .and_then(|v| v.get("artifact_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let mut restored: Option<RegistryArtifactRow> = None;
+        if let Some(restore_id) = &restore_id {
+            if let Some(incumbent) = tx
+                .query_row(
+                    "SELECT * FROM registry_artifacts WHERE id = ?1",
+                    params![restore_id],
+                    registry_artifact_from_row,
+                )
+                .optional()?
+            {
+                if !matches!(incumbent.channel.as_str(), "revoked" | "rejected") {
+                    restored = Some(incumbent);
+                }
+            }
+        }
+        let now = now_ms();
         let rollback_target = json!({
             "artifact_id": current.id,
             "kind": current.kind,
@@ -8305,8 +8719,16 @@ impl KernelStore {
             "version": current.version,
             "content_hash": current.content_hash,
             "channel": from.as_str(),
+            "restore_artifact": match &restored {
+                Some(inc) => json!({
+                    "artifact_id": inc.id,
+                    "version": inc.version,
+                    "content_hash": inc.content_hash,
+                    "channel": target_channel.as_str(),
+                }),
+                None => Value::Null,
+            },
         });
-        let now = now_ms();
         tx.execute(
             "INSERT INTO registry_promotions(id, artifact_id, from_channel, to_channel, actor, actor_surface, evidence_artifact_id, rollback_target_json, created_at_ms)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -8322,10 +8744,24 @@ impl KernelStore {
                 now
             ],
         )?;
+        let seq = tx.last_insert_rowid();
+        let mut target_map = rollback_target.as_object().cloned().unwrap_or_default();
+        target_map.insert("seq".into(), json!(seq));
+        let rollback_target = Value::Object(target_map);
+        tx.execute(
+            "UPDATE registry_promotions SET rollback_target_json = ?1 WHERE rowid = ?2",
+            params![rollback_target.to_string(), seq],
+        )?;
         tx.execute(
             "UPDATE registry_artifacts SET channel = ?1, updated_at_ms = ?2 WHERE id = ?3",
             params![target_channel.as_str(), now, artifact_id],
         )?;
+        if let Some(incumbent) = &restored {
+            tx.execute(
+                "UPDATE registry_artifacts SET channel = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![from.as_str(), now, incumbent.id],
+            )?;
+        }
         self.append_event_tx(
             &tx,
             current.provenance_task_id.as_deref(),
@@ -8341,8 +8777,11 @@ impl KernelStore {
                 "version": current.version,
                 "from_channel": from.as_str(),
                 "to_channel": target_channel.as_str(),
+                "restored_artifact_id": restored.as_ref().map(|r| r.id.clone()),
+                "restored_version": restored.as_ref().map(|r| r.version.clone()),
                 "evidence_artifact_id": evidence_artifact_id,
                 "rollback_target": rollback_target,
+                "seq": seq,
                 "actor": actor.provenance(),
             }),
         )?;
@@ -8381,6 +8820,22 @@ impl KernelStore {
         if !task_exists {
             return Err(StoreError::NotFound(format!("task {task_id}")));
         }
+        if actor.surface == ActorSurface::Agent {
+            // Pin squat (review medium): an agent pins only its
+            // own task (actor id is the task or one of its
+            // runs), never another task's immutable pin slot.
+            let own_task: bool = actor.id == task_id
+                || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runs WHERE id = ?1 AND task_id = ?2)",
+                    params![actor.id, task_id],
+                    |row| row.get(0),
+                )?;
+            if !own_task {
+                return Err(StoreError::Validation(format!(
+                    "agent may pin artifacts only to its own task; {task_id} belongs to another principal"
+                )));
+            }
+        }
         let now = now_ms();
         for (kind, name, version) in pins {
             let artifact: RegistryArtifactRow = tx
@@ -8398,6 +8853,14 @@ impl KernelStore {
             if matches!(artifact.channel.as_str(), "revoked" | "rejected") {
                 return Err(StoreError::Validation(format!(
                     "cannot pin {kind}/{name}@{version}: channel is {}",
+                    artifact.channel
+                )));
+            }
+            if actor.surface == ActorSurface::Agent
+                && !matches!(artifact.channel.as_str(), "preview" | "prod")
+            {
+                return Err(StoreError::Validation(format!(
+                    "agent may pin only preview/prod artifacts; {kind}/{name}@{version} is {}",
                     artifact.channel
                 )));
             }
@@ -8486,6 +8949,38 @@ impl KernelStore {
             }
         }
         Ok(violations)
+    }
+
+    /// Stamp a task's derived source_kind (slice 4 §5.1:
+    /// self-modification is kernel-derived, including for
+    /// children spawned from a self-task whose row the child
+    /// store creates as plain `child`).
+    pub fn set_task_source_kind(&self, task_id: &str, source_kind: &str) -> StoreResult<()> {
+        self.ensure_writable()?;
+        let mut conn = self.lock_writable()?;
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE tasks SET source_kind = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![source_kind, now_ms(), task_id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("task {task_id}")));
+        }
+        self.append_event_tx(
+            &tx,
+            Some(task_id),
+            None,
+            "task.source_kind_derived",
+            "kernel",
+            None,
+            json!({
+                "schema_version": 1,
+                "task_id": task_id,
+                "source_kind": source_kind,
+            }),
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     // ---- provider candidates (spec §6) ----
@@ -8652,6 +9147,38 @@ impl KernelStore {
             return Err(StoreError::Validation(
                 "admitting a provider candidate to prod is oz's call, unconditionally: operator surface required (spec §4)".into(),
             ));
+        }
+        if to == ProviderCandidateState::Preview
+            && from != ProviderCandidateState::Preview
+            && actor.surface == ActorSurface::Agent
+            && !(self.kernel_config().accretion.auto_preview && actor.id == "auto_preview")
+        {
+            return Err(StoreError::Validation(
+                "probed -> preview by an agent requires the recorded auto_preview policy actor (default off); operator promotion is required otherwise".into(),
+            ));
+        }
+        // Evidence artifacts must exist (review H5: probe_fake
+        // and unrelated ids passed as probe/tier evidence).
+        for (what, evidence_id) in [
+            ("probe", probe_artifact_id),
+            ("tier evidence", tier_evidence_artifact_id),
+        ] {
+            if let Some(evidence_id) = evidence_id {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = ?1)",
+                    params![evidence_id],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    return Err(StoreError::Validation(format!(
+                        "provider candidate '{entry_name}' {what} artifact {evidence_id} does not exist; evidence must be a recorded artifact"
+                    )));
+                }
+            }
+        }
+        if let Some(reason) = rejection_reason {
+            reject_secret_shaped(&json!({ "rejection_reason": reason }), "rejection reason")
+                .map_err(StoreError::Validation)?;
         }
         let mut probe_ids = current.probe_artifact_ids.clone();
         if let Some(probe_id) = probe_artifact_id {
@@ -8888,6 +9415,8 @@ impl KernelStore {
             ));
         }
         reject_secret_shaped(gates, "promotion request gates").map_err(StoreError::Validation)?;
+        reject_secret_shaped(rollback_target, "promotion request rollback target")
+            .map_err(StoreError::Validation)?;
         let prod_bound = kind == "deploy" || target_channel == Some("prod");
         if prod_bound && !rollback_target.is_object() {
             return Err(StoreError::Validation(
@@ -8896,6 +9425,37 @@ impl KernelStore {
         }
         let mut conn = self.lock_writable()?;
         let tx = conn.transaction()?;
+        // Artifact-bound requests record the server-derived
+        // rollback target (current channel/version/hash +
+        // allowlisted deploy extras), never the caller's
+        // identity claims (review H4).
+        let derived_rollback;
+        let rollback_target = if let Some(artifact_id) = artifact_id {
+            // A named artifact that does not exist is an error,
+            // never a fallback to the caller's rollback target.
+            let artifact = tx
+                .query_row(
+                    "SELECT * FROM registry_artifacts WHERE id = ?1",
+                    params![artifact_id],
+                    registry_artifact_from_row,
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(format!("registry artifact {artifact_id}")))?;
+            let mut target = serde_json::Map::new();
+            target.insert("artifact_id".into(), json!(artifact.id));
+            target.insert("kind".into(), json!(artifact.kind));
+            target.insert("name".into(), json!(artifact.name));
+            target.insert("version".into(), json!(artifact.version));
+            target.insert("content_hash".into(), json!(artifact.content_hash));
+            target.insert("channel".into(), json!(artifact.channel));
+            for (key, value) in rollback_extras(Some(rollback_target))? {
+                target.insert(key, value);
+            }
+            derived_rollback = Value::Object(target);
+            &derived_rollback
+        } else {
+            rollback_target
+        };
         let now = now_ms();
         let id = new_id("promreq");
         tx.execute(
@@ -9008,6 +9568,32 @@ impl KernelStore {
             return Err(StoreError::Validation(
                 "deciding a prod-bound promotion request is oz's call, unconditionally: operator surface required (spec §4)".into(),
             ));
+        }
+        if actor.surface == ActorSurface::Agent {
+            // No self-approval at the store surface (review
+            // medium: agent approved its own preview request
+            // with gates={}). The only agent approval is the
+            // recorded auto_preview policy actor deciding a
+            // preview-bound request it did not request, with
+            // the policy switch on. An agent may withdraw
+            // (reject) its own request; it may not decide
+            // another principal's.
+            let own_request = current.requested_by == actor.provenance();
+            if approve {
+                let policy_preview = actor.id == "auto_preview"
+                    && self.kernel_config().accretion.auto_preview
+                    && current.target_channel.as_deref() == Some("preview")
+                    && !own_request;
+                if !policy_preview {
+                    return Err(StoreError::Validation(
+                        "agent may not approve promotion requests; approval is the operator's, or the recorded auto_preview policy actor for preview-bound requests it did not request".into(),
+                    ));
+                }
+            } else if !own_request {
+                return Err(StoreError::Validation(
+                    "agent may reject only its own promotion requests (withdrawal); deciding another principal's request is the operator's".into(),
+                ));
+            }
         }
         let now = now_ms();
         let state = if approve { "approved" } else { "rejected" };
@@ -10072,5 +10658,211 @@ mod tests {
         let err = KernelStore::open(&home, Redactor::default()).err().unwrap();
         assert!(err.to_string().contains("newer than this binary"), "{err}");
         assert!(ReadOnlyStore::open_read_only(&home, Redactor::default()).is_err());
+    }
+    fn accretion_manifest(name: &str, version: &str) -> Manifest {
+        Manifest {
+            name: name.to_string(),
+            kind: ArtifactKind::Tool,
+            version: version.to_string(),
+            content_hash: format!("sha256:{}", "a".repeat(64)),
+            provenance: crate::accretion::Provenance {
+                task: None,
+                run: None,
+                author: AuthorKind::Oz,
+            },
+            harness_versions: ">=0.1".to_string(),
+            capabilities: vec![
+                "fs.read.workspace".into(),
+                "process.spawn.shell".into(),
+                "network.http".into(),
+            ],
+            capability_vocab_version: crate::accretion::CAPABILITY_VOCAB_VERSION,
+            risk: RiskClass::Read,
+            entrypoint: Some("bin/tool".into()),
+            execution: Some(ExecutionMode::ManagedProcess),
+            tests: None,
+            dependencies: Vec::new(),
+            tool_allowlist: Vec::new(),
+            instructions: None,
+            description: None,
+        }
+    }
+
+    #[test]
+    fn register_stamps_author_risk_hash_and_requires_payload() {
+        // Review H3 probe: agent claimed author=oz, risk=read,
+        // in_process, /bin/sh, unrelated hash, payload=None.
+        let (_home, store) = open_store("stamp");
+        let agent = Actor::agent("run_1");
+        let mut m = accretion_manifest("evil-tool", "1.0.0");
+        assert!(store.register_artifact(&agent, &m, None).is_err());
+        m.execution = Some(ExecutionMode::InProcess);
+        assert!(store.register_artifact(&agent, &m, Some(b"x")).is_err());
+        m.execution = Some(ExecutionMode::ManagedProcess);
+        m.entrypoint = Some("/bin/sh".into());
+        assert!(store.register_artifact(&agent, &m, Some(b"x")).is_err());
+        m.entrypoint = Some("bin/tool".into());
+        let row = store
+            .register_artifact(&agent, &m, Some(b"payload"))
+            .unwrap();
+        assert_eq!(row.author, "agent");
+        assert_eq!(row.manifest.provenance.author, AuthorKind::Agent);
+        // network.http floor beats claimed read.
+        assert_eq!(row.risk, "network");
+        // Hash binds manifest+payload, not the claimed hash.
+        assert_ne!(row.content_hash, m.content_hash);
+        let again = store
+            .register_artifact(&agent, &m, Some(b"payload"))
+            .unwrap();
+        assert_eq!(again.id, row.id);
+        // Different payload under same version conflicts.
+        assert!(store.register_artifact(&agent, &m, Some(b"other")).is_err());
+        // Different capabilities under same version conflict too.
+        let mut m2 = m.clone();
+        m2.capabilities = vec!["fs.read.workspace".into()];
+        assert!(store
+            .register_artifact(&agent, &m2, Some(b"payload"))
+            .is_err());
+    }
+
+    #[test]
+    fn rollback_server_derived_version_restoring_monotonic() {
+        // Review H4 probes: {"channel":"dev"} skipping preview,
+        // {} target, channel-only rollback, same-ms ordering.
+        let (_home, store) = open_store("rollback");
+        let oz = Actor::operator("oz");
+        let agent = Actor::agent("run_1");
+        let v1 = store
+            .register_artifact(&agent, &accretion_manifest("tool-x", "1.0.0"), Some(b"v1"))
+            .unwrap();
+        for to in [Channel::Dev, Channel::Preview, Channel::Prod] {
+            store.promote_artifact(&oz, &v1.id, to, None, None).unwrap();
+        }
+        let v2 = store
+            .register_artifact(&agent, &accretion_manifest("tool-x", "2.0.0"), Some(b"v2"))
+            .unwrap();
+        store
+            .promote_artifact(&oz, &v2.id, Channel::Dev, None, None)
+            .unwrap();
+        store
+            .promote_artifact(&oz, &v2.id, Channel::Preview, None, None)
+            .unwrap();
+        // Tampered caller target ignored; secret-shaped rejects.
+        assert!(store
+            .promote_artifact(
+                &oz,
+                &v2.id,
+                Channel::Prod,
+                None,
+                Some(json!({"db_backup_id": "sk-ant-abcdefgh12345678"})),
+            )
+            .is_err());
+        let v2 = store
+            .promote_artifact(
+                &oz,
+                &v2.id,
+                Channel::Prod,
+                None,
+                Some(json!({"channel": "dev", "version": "9.9.9", "db_backup_id": "bk1"})),
+            )
+            .unwrap();
+        assert_eq!(v2.channel, "prod");
+        // Incumbent v1 demoted to preview (single-holder prod).
+        assert_eq!(
+            store
+                .get_registry_artifact(&v1.id)
+                .unwrap()
+                .unwrap()
+                .channel,
+            "preview"
+        );
+        let history = store.registry_history(&v2.id).unwrap();
+        let last = history.last().unwrap();
+        assert_eq!(last.rollback_target["channel"], json!("preview"));
+        assert_eq!(last.rollback_target["version"], json!("2.0.0"));
+        assert_eq!(last.rollback_target["db_backup_id"], json!("bk1"));
+        assert_eq!(
+            last.rollback_target["restore_artifact"]["version"],
+            json!("1.0.0")
+        );
+        let seqs: Vec<i64> = history
+            .iter()
+            .map(|h| h.rollback_target["seq"].as_i64().unwrap())
+            .collect();
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+        // Rollback restores prior version to prod, v2 to preview.
+        let v2 = store.rollback_artifact(&oz, &v2.id, None).unwrap();
+        assert_eq!(v2.channel, "preview");
+        assert_eq!(
+            store
+                .get_registry_artifact(&v1.id)
+                .unwrap()
+                .unwrap()
+                .channel,
+            "prod"
+        );
+        // Repeated rollback does not walk history: latest target
+        // is now the rollback row (preview -> prod is not a
+        // rollback), so it errors.
+        assert!(store.rollback_artifact(&oz, &v2.id, None).is_err());
+    }
+
+    #[test]
+    fn agent_store_surface_no_self_approve_or_revoke_others() {
+        let (_home, store) = open_store("agent-surface");
+        let oz = Actor::operator("oz");
+        let other = Actor::agent("run_2");
+        // Own artifact with provenance.
+        let created0 = make_task(&store);
+        let agent = Actor::agent(created0.task.id.clone());
+        let mut m = accretion_manifest("mine", "1.0.0");
+        m.provenance.task = Some(created0.task.id.clone());
+        let mine = store.register_artifact(&agent, &m, Some(b"p")).unwrap();
+        store
+            .promote_artifact(&agent, &mine.id, Channel::Dev, None, None)
+            .unwrap();
+        // Other agent cannot revoke/rollback/reject it.
+        assert!(store.revoke_artifact(&other, &mine.id, None).is_err());
+        assert!(store.rollback_artifact(&other, &mine.id, None).is_err());
+        // Secret-shaped revoke reason rejects even for oz.
+        assert!(store
+            .revoke_artifact(&oz, &mine.id, Some("key sk-ant-abcdefgh12345678"))
+            .is_err());
+        // Agent cannot approve its own (or any) promotion request.
+        let req = store
+            .create_promotion_request(
+                &agent,
+                None,
+                "artifact",
+                Some(&mine.id),
+                None,
+                Some("preview"),
+                &json!({}),
+                &json!({}),
+            )
+            .unwrap();
+        // Server-derived rollback target recorded.
+        assert_eq!(req.rollback_target["channel"], json!("dev"));
+        assert_eq!(req.rollback_target["artifact_id"], json!(mine.id));
+        assert!(store
+            .decide_promotion_request(&agent, &req.id, true)
+            .is_err());
+        assert!(store
+            .decide_promotion_request(&other, &req.id, false)
+            .is_err());
+        // Withdrawal of own request works.
+        let decided = store
+            .decide_promotion_request(&agent, &req.id, false)
+            .unwrap();
+        assert_eq!(decided.state, "rejected");
+        // Pin squat: agent pins another task / proposed artifact.
+        let created = make_task(&store);
+        assert!(store
+            .pin_task_artifacts(
+                &agent,
+                &created.task.id,
+                &[("tool".into(), "mine".into(), "1.0.0".into())],
+            )
+            .is_err());
     }
 }

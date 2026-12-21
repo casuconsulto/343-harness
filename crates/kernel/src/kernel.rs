@@ -361,11 +361,19 @@ impl KernelBuilder {
         self.registry_factory = Some(factory);
         self
     }
-    pub fn build(self) -> Result<Kernel> {
+    pub fn build(mut self) -> Result<Kernel> {
         // Invalid caps/lease fail startup named, before any
         // lock or DB is touched.
         self.config.validate().map_err(|e| anyhow!(e))?;
-        let home = self.home.unwrap_or_else(resolve_state_home);
+        let home = self.home.clone().unwrap_or_else(resolve_state_home);
+        // Seed the protected registry from resolved runtime
+        // paths (review B3: unconfigured meant unprotected).
+        // Explicit [accretion] live_* config wins; main adds
+        // config/ledger paths it resolves.
+        let current_exe = std::env::current_exe().ok();
+        self.config
+            .accretion
+            .seed_defaults(Some(&home), None, current_exe.as_deref(), None);
         // OwnerStore::open takes the exclusive instance lock
         // before migrating (B3); a second kernel on the same
         // home fails here naming the holder, and boot recovery
@@ -418,6 +426,109 @@ impl KernelBuilder {
     }
 }
 
+/// Canonical remote identity for self-detection (review
+/// medium: `…/casuconsulto/./343-harness`, `//343-harness`,
+/// `343-harness/.git` spellings evaded normalization).
+/// Dot segments fold, duplicate slashes collapse, trailing
+/// `.git`/`/.git` strip, host/path lowercase.
+pub fn canonical_remote_identity(url: &str) -> String {
+    let normalized = accretion::normalize_remote_url(url);
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in normalized.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut identity = parts.join("/");
+    if let Some(stripped) = identity.strip_suffix("/.git") {
+        identity = stripped.to_string();
+    }
+    if let Some(stripped) = identity.strip_suffix(".git") {
+        identity = stripped.to_string();
+    }
+    identity.trim_end_matches('/').to_string()
+}
+
+/// All remote urls of a repo, every remote (not just origin),
+/// resolved through git so `url.<base>.insteadOf` rewriting
+/// applies. Removed-origin / non-origin-remote evasion
+/// (review medium) fails against this.
+fn repo_remote_urls(repo_path: &Path) -> Vec<String> {
+    let mut urls = Vec::new();
+    let remotes = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .arg("remote")
+        .output();
+    if let Ok(output) = remotes {
+        if output.status.success() {
+            for remote in String::from_utf8_lossy(&output.stdout).lines() {
+                let remote = remote.trim();
+                if remote.is_empty() {
+                    continue;
+                }
+                if let Ok(out) = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo_path)
+                    .args(["remote", "get-url", "--all", remote])
+                    .output()
+                {
+                    if out.status.success() {
+                        for url in String::from_utf8_lossy(&out.stdout).lines() {
+                            let url = url.trim();
+                            if !url.is_empty() {
+                                urls.push(url.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if urls.is_empty() {
+        if let Some(url) = accretion::repo_remote_url(repo_path) {
+            urls.push(url);
+        }
+    }
+    urls
+}
+
+/// Self identity: any remote canonicalizing to the registered
+/// harness remote, the registered repo key, or the repo path
+/// canonicalizing to the live checkout path.
+pub(crate) fn repo_is_self(
+    repo_path: Option<&str>,
+    repo_key: Option<&str>,
+    cfg: &crate::model::AccretionConfig,
+) -> bool {
+    if let (Some(key), Some(registered)) = (repo_key, cfg.harness_repo_key.as_deref()) {
+        if !key.is_empty() && key == registered {
+            return true;
+        }
+    }
+    if let (Some(repo), Some(live)) = (repo_path, cfg.live_checkout_path.as_deref()) {
+        if crate::model::canonicalize_path(Path::new(repo))
+            == crate::model::canonicalize_path(Path::new(live))
+        {
+            return true;
+        }
+    }
+    if let (Some(repo), Some(registered)) = (repo_path, cfg.harness_repo_remote.as_deref()) {
+        let want = canonical_remote_identity(registered);
+        if repo_remote_urls(Path::new(repo))
+            .iter()
+            .any(|url| canonical_remote_identity(url) == want)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl Kernel {
     pub fn builder(router: RouterService) -> KernelBuilder {
         KernelBuilder::new(router)
@@ -450,6 +561,20 @@ impl Kernel {
 
     pub fn boot_id(&self) -> &str {
         &self.inner.boot_id
+    }
+
+    /// Seeded protected-path registry (canonical roots) for
+    /// wiring the legacy gate / api surfaces.
+    pub fn protected_paths(&self) -> Vec<PathBuf> {
+        self.inner.config.accretion.protected_path_list()
+    }
+
+    /// Promotion/prod surfaces require a valid operator
+    /// token; loopback alone never suffices (review B1).
+    /// The api layer must refuse these routes tokenless
+    /// whether or not a token is configured.
+    pub fn promotion_surface_requires_token(method: &str, path: &str) -> bool {
+        crate::model::promotion_surface_requires_token(method, path)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -611,23 +736,20 @@ impl Kernel {
         // is accretion::check_brief_reference; carding at
         // creation is the api layer's surface.)
         let accretion_cfg = &self.inner.config.accretion;
-        let remote = req
-            .repo_path
-            .as_deref()
-            .and_then(|repo| accretion::repo_remote_url(Path::new(repo)));
-        let is_self =
-            accretion::is_harness_repo(remote.as_deref(), repo_key.as_deref(), accretion_cfg);
+        let is_self = repo_is_self(req.repo_path.as_deref(), repo_key.as_deref(), accretion_cfg);
         accretion::check_self_task_mode(is_self, req.workspace_mode)
             .map_err(StoreError::Conflict)?;
+        // Derived both ways: self stamps self_modification;
+        // a client-asserted self_modification on a foreign
+        // repo is stripped (review medium), never preserved.
         let mut owned_req;
         let req = if is_self && req.source_kind != "self_modification" {
             owned_req = req.clone();
-            owned_req.source_kind = accretion::derive_source_kind(
-                &req.source_kind,
-                remote.as_deref(),
-                repo_key.as_deref(),
-                accretion_cfg,
-            );
+            owned_req.source_kind = "self_modification".to_string();
+            &owned_req
+        } else if !is_self && req.source_kind == "self_modification" {
+            owned_req = req.clone();
+            owned_req.source_kind = "http".to_string();
             &owned_req
         } else {
             req
@@ -1241,5 +1363,31 @@ impl Kernel {
 
     pub fn _unused(&self) -> Result<()> {
         Err(anyhow!("unused"))
+    }
+}
+
+#[cfg(test)]
+mod self_identity_tests {
+    use super::canonical_remote_identity;
+
+    #[test]
+    fn remote_spellings_canonicalize_to_self() {
+        // Review medium probes.
+        let want = "github.com/casuconsulto/343-harness";
+        for url in [
+            "https://github.com/casuconsulto/343-harness",
+            "git@github.com:casuconsulto/343-harness.git",
+            "https://github.com/casuconsulto/./343-harness",
+            "https://github.com//casuconsulto//343-harness",
+            "https://github.com/casuconsulto/343-harness/.git",
+            "ssh://git@github.com:22/CasuConsulto/343-Harness.git/",
+            "https://github.com/other/../casuconsulto/343-harness",
+        ] {
+            assert_eq!(canonical_remote_identity(url), want, "{url}");
+        }
+        assert_ne!(
+            canonical_remote_identity("https://github.com/someone/343-harness"),
+            want
+        );
     }
 }

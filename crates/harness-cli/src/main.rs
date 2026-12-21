@@ -234,14 +234,39 @@ fn build_kernel(
             router::config::default_config_path(),
         ],
     };
+    let mut resolved_config_path: Option<PathBuf> = None;
     for candidate in candidates {
         if let Ok(text) = std::fs::read_to_string(&candidate) {
             kernel_config = kernel::model::KernelConfig::from_toml_str(&text).map_err(|e| {
                 anyhow::anyhow!("invalid kernel config in {}: {e}", candidate.display())
             })?;
+            resolved_config_path = Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
             break;
         }
     }
+    // Seed the protected registry from resolved live paths
+    // (review B3: default-empty registry protected nothing).
+    // Explicit [accretion] live_* config wins over seeds.
+    let state_home = kernel::resolve_state_home();
+    let ledger_path = router::ledger::default_ledger_path(None);
+    let current_exe = std::env::current_exe().ok();
+    kernel_config.accretion.seed_defaults(
+        Some(&state_home),
+        resolved_config_path.as_deref(),
+        current_exe.as_deref(),
+        Some(&ledger_path),
+    );
+    // Legacy gate registry bridge: gate construction seeds
+    // from this env list until every registry site passes the
+    // kernel list explicitly. Paths only, no secrets; task
+    // process env is allowlisted and never inherits it.
+    if let Ok(joined) = std::env::join_paths(kernel_config.accretion.protected_path_list()) {
+        std::env::set_var("HARNESS_PROTECTED_PATHS", joined);
+    }
+    tracing::info!(
+        protected_paths = ?kernel_config.accretion.protected_path_list(),
+        "protected-path registry seeded"
+    );
     // [accretion] cli load must not diverge from the kernel
     // parse: validate the same file with the cli parser too, so
     // a config one side accepts and the other rejects is a named
@@ -346,6 +371,14 @@ async fn main() -> anyhow::Result<()> {
                 })
                 .unwrap_or(8085);
             let resolved_token = token.or_else(|| std::env::var("HARNESS_API_TOKEN").ok());
+            // Scrub token env after resolution so no child
+            // process inherits it (review B1). Note: this does
+            // not erase /proc/<pid>/environ (initial env); the
+            // /proc deny in policy/gate + token-required
+            // promotion surfaces are that boundary, and full
+            // isolation is process separation.
+            std::env::remove_var("HARNESS_API_TOKEN");
+            std::env::remove_var("HARNESS_TOKEN");
             let ws = std::env::current_dir().unwrap_or_default();
             // Register SIGINT/SIGTERM before building/starting
             // the kernel: a startup-window signal queues for
@@ -392,6 +425,14 @@ async fn main() -> anyhow::Result<()> {
                 })
                 .unwrap_or(8085);
             let resolved_token = token.or_else(|| std::env::var("HARNESS_API_TOKEN").ok());
+            // Scrub token env after resolution so no child
+            // process inherits it (review B1). Note: this does
+            // not erase /proc/<pid>/environ (initial env); the
+            // /proc deny in policy/gate + token-required
+            // promotion surfaces are that boundary, and full
+            // isolation is process separation.
+            std::env::remove_var("HARNESS_API_TOKEN");
+            std::env::remove_var("HARNESS_TOKEN");
             let ws = workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
             let policy = if yes {
                 PermissionPolicy::Auto

@@ -13,8 +13,7 @@
 //! cwd/env confinement in the process manager — a tripwire, not a
 //! sandbox claim.
 
-use crate::accretion::{is_protected_path, protected_path_root};
-use crate::model::{GrantRow, GrantScope, WorkspaceMode};
+use crate::model::{canonicalize_path, GrantRow, GrantScope, WorkspaceMode};
 use crate::sha256::sha256_hex;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -79,6 +78,17 @@ pub fn classify(
     mode: WorkspaceMode,
     knowledge: &ToolKnowledge,
 ) -> PolicyDecision {
+    // /proc environ/cmdline is never task-readable (daemon
+    // token/keys), whatever the tool or registry state.
+    for key in ["path", "command", "stdin", "stdin_data"] {
+        if let Some(text) = args.get(key).and_then(|v| v.as_str()) {
+            if references_proc_environ(text) {
+                return PolicyDecision::Deny(
+                    "protected path: /proc environ/cmdline access is denied outright (daemon token/keys)".into(),
+                );
+            }
+        }
+    }
     // Trust is declared risk, not the name. A builtin name with no
     // declared risk, or a declared risk that does not match the
     // builtin's, is an unknown tool (e.g. an MCP tool that somehow
@@ -334,10 +344,8 @@ pub fn classify(
             }
             PolicyDecision::Allow
         }
-        "wait_children" | "message_child" | "cancel_child" | "list_children"
-        | "topup_child" | "mark_integrated" | "resume_child" | "finish" => {
-            PolicyDecision::Allow
-        }
+        "wait_children" | "message_child" | "cancel_child" | "list_children" | "topup_child"
+        | "mark_integrated" | "resume_child" | "finish" => PolicyDecision::Allow,
         // Known tool with declared risk but no builtin semantics
         // (e.g. an external tool): approval, bound to its args.
         _ => approve(
@@ -353,16 +361,410 @@ pub fn classify(
     }
 }
 
+/// True when text references a `/proc/<pid>/environ` or
+/// `cmdline` shape (any spelling the scan normalizes: globs,
+/// `self`, `$$`, quoted/concatenated segments). The daemon's
+/// environ carries the operator token and provider keys; a
+/// task shell reading it is the B1 token-theft path. Denied
+/// outright, protected registry or not.
+pub fn references_proc_environ(text: &str) -> bool {
+    let normalized = normalize_shell_text(text);
+    normalized.contains("/proc/")
+        && (normalized.contains("environ") || normalized.contains("cmdline"))
+}
+
+/// Shell-text normalization for the protected scan (tripwire,
+/// not a sandbox): quotes and backslash escapes removed so
+/// `'/srv/li''ve'` and `"/srv/li"+"ve"` collapse to the path
+/// they name, `+` concat removed, simple `NAME=value`
+/// assignments recorded and `$NAME`/`${NAME}`/`${NAME:-def}`
+/// substituted (seeded with HOME/HARNESS_HOME from the daemon
+/// env so `$HOME/...` resolves). Returns the normalized text
+/// plus any unresolvable protected-shaped variable names.
+fn normalize_shell_text(text: &str) -> String {
+    normalize_shell_text_vars(text).0
+}
+
+fn normalize_shell_text_vars(text: &str) -> (String, Vec<String>) {
+    let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for key in ["HOME", "HARNESS_HOME"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                vars.insert(key.to_string(), value);
+            }
+        }
+    }
+    // Strip quotes/escapes and concat `+` first so assignments
+    // and paths read as the shell would join them.
+    let stripped: String = text
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\' | '+'))
+        .collect();
+    // Record simple assignments NAME=value (value to whitespace
+    // or shell separator).
+    let bytes: Vec<char> = stripped.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_word_start = i == 0
+            || matches!(
+                bytes[i - 1],
+                ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | '{'
+            );
+        if at_word_start && (bytes[i].is_ascii_alphabetic() || bytes[i] == '_') {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == '_') {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == '=' && i > start {
+                let name: String = bytes[start..i].iter().collect();
+                let value_start = i + 1;
+                let mut j = value_start;
+                while j < bytes.len()
+                    && !matches!(bytes[j], ' ' | '\t' | '\n' | ';' | '|' | '&' | ')')
+                {
+                    j += 1;
+                }
+                let value: String = bytes[value_start..j].iter().collect();
+                if !value.is_empty() && !value.contains('$') {
+                    vars.insert(name, value);
+                }
+                i = j;
+                continue;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    // Substitute variable references; collect unresolvable
+    // protected-shaped names ($LIVE, $HARNESS_*, $PROTECTED*).
+    let mut out = String::with_capacity(stripped.len());
+    let mut unresolved: Vec<String> = Vec::new();
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() {
+            let (name, default, next) = if chars[i + 1] == '{' {
+                let mut j = i + 2;
+                let mut inner = String::new();
+                while j < chars.len() && chars[j] != '}' {
+                    inner.push(chars[j]);
+                    j += 1;
+                }
+                if j < chars.len() {
+                    let (name, default) = match inner.split_once(":-") {
+                        Some((n, d)) => (n.to_string(), Some(d.to_string())),
+                        None => match inner.split_once('-') {
+                            Some((n, d)) if !n.is_empty() => (n.to_string(), Some(d.to_string())),
+                            _ => (inner, None),
+                        },
+                    };
+                    (name, default, j + 1)
+                } else {
+                    (String::new(), None, i + 1)
+                }
+            } else if chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_' {
+                let mut j = i + 1;
+                let mut name = String::new();
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    name.push(chars[j]);
+                    j += 1;
+                }
+                (name, None, j)
+            } else {
+                (String::new(), None, i + 1)
+            };
+            if !name.is_empty() {
+                match vars.get(&name).cloned().or(default) {
+                    Some(value) => out.push_str(&value),
+                    None => {
+                        let upper = name.to_ascii_uppercase();
+                        if upper.contains("LIVE")
+                            || upper.contains("HARNESS")
+                            || upper.contains("PROTECTED")
+                            || upper == "HOME"
+                        {
+                            unresolved.push(name.clone());
+                        }
+                        out.push('$');
+                        out.push_str(&name);
+                    }
+                }
+                i = next;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    (out, unresolved)
+}
+
+/// Canonical protected roots (absolute only, symlink spellings
+/// collapsed). Relative roots never register.
+fn canonical_roots(protected: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for root in protected {
+        if !root.is_absolute() {
+            continue;
+        }
+        let canon = canonicalize_path(root);
+        if !roots.contains(&canon) {
+            roots.push(canon);
+        }
+    }
+    roots
+}
+
+/// The sanctioned-worktree exemption root, when the workspace
+/// is exactly `<protected>/worktrees/<repo_key>/<run_id>` in
+/// worktree mode (review B3: configuring the state home as
+/// protected denied every sanctioned worktree, because
+/// worktrees live under it). Precise: only that root, only
+/// paths inside this workspace, only worktree mode. An
+/// existing checkout under a protected root gets no exemption.
+fn sanctioned_worktree_root(
+    workspace_canon: &Path,
+    mode: WorkspaceMode,
+    roots: &[PathBuf],
+) -> Option<PathBuf> {
+    if mode != WorkspaceMode::Worktree {
+        return None;
+    }
+    for root in roots {
+        if let Ok(rel) = workspace_canon.strip_prefix(root) {
+            let parts: Vec<String> = rel
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(name) => Some(name.to_string_lossy().to_string()),
+                    _ => None,
+                })
+                .collect();
+            if parts.len() == 3 && parts[0] == "worktrees" {
+                return Some(root.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Protected root covering `path` (canonicalized), honoring
+/// the sanctioned-worktree exemption for paths inside the
+/// workspace itself.
+fn protected_root_for(
+    path: &Path,
+    roots: &[PathBuf],
+    workspace_canon: &Path,
+    exempt_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let canon = canonicalize_path(path);
+    for root in roots {
+        if canon == *root || canon.starts_with(root) {
+            if let Some(exempt) = exempt_root {
+                if root == exempt
+                    && (canon == workspace_canon || canon.starts_with(workspace_canon))
+                {
+                    continue;
+                }
+            }
+            return Some(root.clone());
+        }
+    }
+    None
+}
+
+/// Same-file (dev+inode) check for hardlink aliases: a
+/// workspace hardlink of a protected file writes the protected
+/// file itself under an innocent name (review medium).
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
+}
+#[cfg(not(unix))]
+fn same_file(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
+/// Protected files to hardlink-compare against: file roots,
+/// plus direct file children of directory roots (the state
+/// home's kernel.sqlite3, providers.toml, ledger, …).
+fn protected_files(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for root in roots {
+        if root.is_file() {
+            files.push(root.clone());
+        } else if root.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(root) {
+                for entry in entries.flatten().take(512) {
+                    let path = entry.path();
+                    if path.is_file() {
+                        files.push(path);
+                    }
+                }
+            }
+        }
+    }
+    files
+}
+
+fn hardlink_protected_root(
+    path: &Path,
+    roots: &[PathBuf],
+    workspace_canon: &Path,
+    exempt_root: Option<&Path>,
+) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    for file in protected_files(roots) {
+        // The sanctioned worktree's own files are not aliases
+        // of themselves.
+        if let Some(exempt) = exempt_root {
+            if file.starts_with(exempt)
+                && (file == workspace_canon || file.starts_with(workspace_canon))
+            {
+                continue;
+            }
+        }
+        if same_file(path, &file) {
+            return Some(file);
+        }
+    }
+    None
+}
+
+/// Scan shell-ish text (command, argv join, stdin script,
+/// verification command) for protected shapes. Returns a deny
+/// reason when the text names a protected path in any probed
+/// spelling: absolute, relative to cwd, env-var, concatenated,
+/// symlinked, /proc environ, kernel db basename, operator
+/// token env names. Tripwire only — same-uid shell is not a
+/// sandbox (review B1); this closes the probed spellings, the
+/// boundary claim stays process isolation.
+fn scan_shell_text(
+    text: &str,
+    cwd: &Path,
+    roots: &[PathBuf],
+    workspace_canon: &Path,
+    exempt_root: Option<&Path>,
+) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let (normalized, unresolved) = normalize_shell_text_vars(text);
+    let deny = |what: &str| {
+        Some(format!(
+            "protected path: {what} (live deployment registry, slice 4 §5.2); denied outright, not carded — promotion machinery is the only writer"
+        ))
+    };
+    if normalized.contains("/proc/")
+        && (normalized.contains("environ") || normalized.contains("cmdline"))
+    {
+        return deny("command references /proc environ/cmdline (daemon token/keys live there)");
+    }
+    for name in ["HARNESS_API_TOKEN", "HARNESS_TOKEN"] {
+        if normalized.contains(name) {
+            return deny("command references the operator token env name");
+        }
+    }
+    if !unresolved.is_empty() {
+        return deny(&format!(
+            "command references unresolvable protected-shaped variable ${}",
+            unresolved[0]
+        ));
+    }
+    // Whole-text substring against canonical roots (covers
+    // paths with spaces and spellings tokenization would split).
+    for root in roots {
+        let root_text = root.display().to_string();
+        if normalized.contains(&root_text) {
+            // Sanctioned worktree naming its own workspace is
+            // ordinary work, not a protected reference.
+            let workspace_text = workspace_canon.display().to_string();
+            if exempt_root == Some(root.as_path())
+                && !normalized.replace(&workspace_text, "").contains(&root_text)
+            {
+                continue;
+            }
+            return deny(&format!("command references protected path {root_text}"));
+        }
+    }
+    // Token scan: relative/env/concat/symlink spellings resolve
+    // against cwd and canonicalize before the root compare.
+    for raw_token in normalized.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | ',' | '`'
+            )
+    }) {
+        let token = raw_token.trim_matches(|c| matches!(c, ':' | '=' | '[' | ']'));
+        // --flag=/path and dd of=/path shapes: check the tail.
+        let candidates: Vec<&str> = match token.split_once('=') {
+            Some((_, tail)) if !tail.is_empty() => vec![token, tail],
+            _ => vec![token],
+        };
+        for candidate in candidates {
+            if candidate.is_empty() || candidate.contains("://") {
+                continue;
+            }
+            let base = candidate.rsplit('/').next().unwrap_or(candidate);
+            if base == "kernel.sqlite3"
+                || base.starts_with("kernel.sqlite3-")
+                || base.starts_with("kernel.sqlite3.")
+            {
+                return deny("command references the kernel db (kernel.sqlite3)");
+            }
+            let looks_like_path =
+                candidate.contains('/') || candidate == ".." || candidate.starts_with("~/");
+            if !looks_like_path {
+                continue;
+            }
+            let expanded = if let Some(rest) = candidate.strip_prefix("~/") {
+                match std::env::var("HOME") {
+                    Ok(home) => PathBuf::from(home).join(rest),
+                    Err(_) => continue,
+                }
+            } else if Path::new(candidate).is_absolute() {
+                PathBuf::from(candidate)
+            } else {
+                cwd.join(candidate)
+            };
+            if let Some(root) = protected_root_for(&expanded, roots, workspace_canon, exempt_root) {
+                return deny(&format!(
+                    "command path {candidate} falls under protected root {}",
+                    root.display()
+                ));
+            }
+            if let Some(file) =
+                hardlink_protected_root(&expanded, roots, workspace_canon, exempt_root)
+            {
+                return deny(&format!(
+                    "command path {candidate} is a hardlink alias of protected file {}",
+                    file.display()
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// Slice 4 §5.2: classification with the protected-path
-/// registry layered over `classify`. A write (or process cwd,
-/// or shell command naming the path) under a protected path —
-/// the live binary, checkout, unit, providers.toml, env,
-/// state home, ledger, kernel db — is denied outright, not
-/// carded: there is no approval that makes a task write the
-/// running deployment. Promotion machinery is the only
-/// writer, and it runs as the operator surface, not a task.
-/// This check runs before grant coverage in the executor, so
-/// no grant can cover it either.
+/// registry layered over `classify`. A read/write (or process
+/// cwd, or shell command naming the path in any probed
+/// spelling) under a protected path — the live binary,
+/// checkout, unit, providers.toml, env, state home, ledger,
+/// kernel db — is denied outright, not carded: there is no
+/// approval that makes a task write the running deployment.
+/// Promotion machinery is the only writer, and it runs as the
+/// operator surface, not a task. This check runs before grant
+/// coverage in the executor, so no grant can cover it either.
+/// Sanctioned worktrees (`<home>/worktrees/<repo>/<run>`) are
+/// exempt for paths inside themselves only. /proc environ and
+/// kernel-db shapes deny even with an empty registry.
 pub fn classify_with_protected_paths(
     tool_name: &str,
     args: &Value,
@@ -371,64 +773,175 @@ pub fn classify_with_protected_paths(
     knowledge: &ToolKnowledge,
     protected: &[PathBuf],
 ) -> PolicyDecision {
-    if !protected.is_empty() {
-        let deny = |root: &PathBuf, what: &str| {
-            PolicyDecision::Deny(format!(
-                "protected path: {what} falls under {} (live deployment registry, slice 4 §5.2); writes there are denied outright, not carded — promotion machinery is the only writer",
-                root.display()
-            ))
-        };
-        match tool_name {
-            "write_file" | "patch_file" => {
-                let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                let resolved = resolve_tool_path(workspace, raw);
-                if let Some(root) = protected_path_root(&resolved, protected) {
-                    return deny(root, raw);
-                }
+    let roots = canonical_roots(protected);
+    let workspace_canon = canonicalize_path(workspace);
+    let exempt_root = sanctioned_worktree_root(&workspace_canon, mode, &roots);
+    let deny_root = |root: &Path, what: &str| {
+        PolicyDecision::Deny(format!(
+            "protected path: {what} falls under {} (live deployment registry, slice 4 §5.2); denied outright, not carded — promotion machinery is the only writer",
+            root.display()
+        ))
+    };
+    match tool_name {
+        "read_file" | "list_dir" | "glob_search" | "grep_search" | "write_file" | "patch_file" => {
+            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            if references_proc_environ(raw) {
+                return PolicyDecision::Deny(
+                    "protected path: /proc environ/cmdline reads are denied outright (daemon token/keys)".into(),
+                );
             }
-            "run_shell" | "run_process" => {
-                let cwd_raw = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
-                let cwd = resolve_tool_path(workspace, cwd_raw);
-                if let Some(root) = protected_path_root(&cwd, protected) {
-                    return deny(root, cwd_raw);
-                }
-                let command_text = if tool_name == "run_shell" {
-                    args.get("command")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string()
-                } else {
-                    args.get("argv")
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str())
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        })
-                        .unwrap_or_default()
-                };
-                for root in protected {
-                    let root_text = root.display().to_string();
-                    if !root_text.is_empty() && command_text.contains(&root_text) {
-                        return deny(root, "command referencing a protected path");
+            let resolved = resolve_tool_path(workspace, raw);
+            if let Some(root) =
+                protected_root_for(&resolved, &roots, &workspace_canon, exempt_root.as_deref())
+            {
+                return deny_root(&root, raw);
+            }
+            if let Some(file) =
+                hardlink_protected_root(&resolved, &roots, &workspace_canon, exempt_root.as_deref())
+            {
+                return deny_root(&file, &format!("{raw} (hardlink alias)"));
+            }
+        }
+        "run_shell" | "run_process" => {
+            let cwd_raw = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
+            let cwd = resolve_tool_path(workspace, cwd_raw);
+            if let Some(root) =
+                protected_root_for(&cwd, &roots, &workspace_canon, exempt_root.as_deref())
+            {
+                return deny_root(&root, cwd_raw);
+            }
+            let command_text = if tool_name == "run_shell" {
+                args.get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                args.get("argv")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        path_safety::shell_join_argv(
+                            &a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .unwrap_or_default()
+            };
+            if let Some(reason) = scan_shell_text(
+                &command_text,
+                &cwd,
+                &roots,
+                &workspace_canon,
+                exempt_root.as_deref(),
+            ) {
+                return PolicyDecision::Deny(reason);
+            }
+            // Stdin scripts (`python3 -` with the payload on
+            // stdin) are scanned like command text; stdin was
+            // never scanned before (review B1 probe).
+            for key in ["stdin", "stdin_data", "input"] {
+                if let Some(stdin) = args.get(key).and_then(|v| v.as_str()) {
+                    if let Some(reason) = scan_shell_text(
+                        stdin,
+                        &cwd,
+                        &roots,
+                        &workspace_canon,
+                        exempt_root.as_deref(),
+                    ) {
+                        return PolicyDecision::Deny(reason);
                     }
                 }
             }
-            _ => {}
+            // Env overrides naming the operator token / harness
+            // home are refused at classification too.
+            if let Some(env) = args.get("env").and_then(|v| v.as_object()) {
+                for key in env.keys() {
+                    let upper = key.to_ascii_uppercase();
+                    if upper.starts_with("HARNESS_") {
+                        return PolicyDecision::Deny(format!(
+                            "protected path: env override {key} is denied (harness token/home are unreachable from task processes)"
+                        ));
+                    }
+                }
+            }
         }
-        // An existing checkout that *is* inside a protected
-        // path (pointed at the live checkout) denies every
-        // writing tool, whatever the relative path. Worktree
-        // mode is exempt: sanctioned worktrees live under the
-        // protected state home by design, and their writes are
-        // already checked path-by-path above.
-        if mode == WorkspaceMode::ExistingCheckout
-            && matches!(tool_name, "write_file" | "patch_file" | "run_shell" | "run_process")
-            && is_protected_path(workspace, protected)
-        {
-            if let Some(root) = protected_path_root(workspace, protected) {
-                return deny(root, "workspace");
+        "process_control" => {
+            for key in ["stdin", "data", "input"] {
+                if let Some(stdin) = args.get(key).and_then(|v| v.as_str()) {
+                    if let Some(reason) = scan_shell_text(
+                        stdin,
+                        workspace,
+                        &roots,
+                        &workspace_canon,
+                        exempt_root.as_deref(),
+                    ) {
+                        return PolicyDecision::Deny(reason);
+                    }
+                }
+            }
+        }
+        "spawn_child" => {
+            // Parent-declared child verification is agent-authored
+            // shell; classify it here as well as in the child
+            // (review B1/H2).
+            if let Some(specs) = args.get("verification").and_then(|v| v.as_array()) {
+                for spec in specs {
+                    let text = spec
+                        .get("shell")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            spec.get("argv").and_then(|v| v.as_array()).map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
+                        })
+                        .unwrap_or_default();
+                    if let Some(reason) = scan_shell_text(
+                        &text,
+                        workspace,
+                        &roots,
+                        &workspace_canon,
+                        exempt_root.as_deref(),
+                    ) {
+                        return PolicyDecision::Deny(reason);
+                    }
+                }
+            }
+        }
+        _ => {
+            // Unknown/external tools: any string arg naming a
+            // protected path / proc environ / kernel db denies.
+            fn scan_value(
+                value: &Value,
+                workspace: &Path,
+                roots: &[PathBuf],
+                workspace_canon: &Path,
+                exempt_root: Option<&Path>,
+            ) -> Option<String> {
+                match value {
+                    Value::String(s) => {
+                        scan_shell_text(s, workspace, roots, workspace_canon, exempt_root)
+                    }
+                    Value::Array(items) => items.iter().find_map(|v| {
+                        scan_value(v, workspace, roots, workspace_canon, exempt_root)
+                    }),
+                    Value::Object(map) => map.values().find_map(|v| {
+                        scan_value(v, workspace, roots, workspace_canon, exempt_root)
+                    }),
+                    _ => None,
+                }
+            }
+            if let Some(reason) = scan_value(
+                args,
+                workspace,
+                &roots,
+                &workspace_canon,
+                exempt_root.as_deref(),
+            ) {
+                return PolicyDecision::Deny(reason);
             }
         }
     }
@@ -988,5 +1501,202 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+    #[test]
+    fn protected_shell_spellings_deny() {
+        // Review B1 probes: relative, env-var, concat, symlink,
+        // stdin script, argv split, /proc environ, kernel db —
+        // all were Allow under exact-substring matching.
+        let base = temp_workspace("protected-shell");
+        let live = base.join("live");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(live.join("bin")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(live.join("kernel.sqlite3"), "db").unwrap();
+        let protected = vec![live.clone()];
+        let shell = |args: Value| {
+            classify_with_protected_paths(
+                "run_shell",
+                &args,
+                &ws,
+                WorkspaceMode::Worktree,
+                &knowledge_for("run_shell"),
+                &protected,
+            )
+        };
+        let live_text = live.display().to_string();
+        for command in [
+            format!("cp evil {live_text}/bin/harness"),
+            "cp evil ../live/bin/harness".to_string(),
+            format!("LIVE={live_text}; cp evil $LIVE/bin/harness"),
+            format!("cp evil ${{LIVE:-{live_text}}}/bin/harness"),
+            "cp evil $LIVE/bin/harness".to_string(),
+            format!("cp evil \"{}/li\"+\"ve/bin/harness\"", base.display()),
+            format!("cp evil '{}/li''ve/bin/harness'", base.display()),
+            "cat /proc/*/environ".to_string(),
+            "cat /proc/self/environ".to_string(),
+            "cat /proc/$$/cmdline".to_string(),
+            format!("sqlite3 {live_text}/kernel.sqlite3 'update registry_artifacts set channel=1'"),
+            "sqlite3 ../live/kernel.sqlite3 'select 1'".to_string(),
+            "echo $HARNESS_API_TOKEN".to_string(),
+        ] {
+            let d = shell(serde_json::json!({"command": command}));
+            assert!(matches!(d, PolicyDecision::Deny(_)), "{command}: {d:?}");
+        }
+        // Stdin script payload.
+        let d = shell(serde_json::json!({
+            "command": "python3 -",
+            "stdin": format!("open('{live_text}/bin/harness','w')"),
+        }));
+        assert!(matches!(d, PolicyDecision::Deny(_)), "stdin: {d:?}");
+        // argv form.
+        let d = classify_with_protected_paths(
+            "run_process",
+            &serde_json::json!({"argv": ["cp", "evil", format!("{live_text}/bin/harness")]}),
+            &ws,
+            WorkspaceMode::Worktree,
+            &knowledge_for("run_process"),
+            &protected,
+        );
+        assert!(matches!(d, PolicyDecision::Deny(_)), "argv: {d:?}");
+        // Ordinary work still allowed.
+        for command in ["cargo test", "ls -la", "cp src/main.rs src/lib.rs"] {
+            assert_eq!(
+                shell(serde_json::json!({"command": command})),
+                PolicyDecision::Allow,
+                "{command}"
+            );
+        }
+        // /proc environ denies even with an empty registry.
+        let d = classify_with_protected_paths(
+            "run_shell",
+            &serde_json::json!({"command": "cat /proc/1/environ"}),
+            &ws,
+            WorkspaceMode::Worktree,
+            &knowledge_for("run_shell"),
+            &[],
+        );
+        assert!(matches!(d, PolicyDecision::Deny(_)), "{d:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_symlink_hardlink_and_worktree_carveout() {
+        // Review B3 + hardlink medium: symlink-spelled root and
+        // hardlink alias deny; sanctioned worktree under the
+        // protected home stays usable, escape from it denies.
+        let base = temp_workspace("protected-links");
+        let home = base.join("home");
+        let worktree = home.join("worktrees/repo-key/run-1");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(home.join("kernel.sqlite3"), "db").unwrap();
+        std::fs::write(home.join("providers.toml"), "keys").unwrap();
+        let protected = vec![home.clone()];
+        let write = |path: &str, ws: &Path, mode: WorkspaceMode| {
+            classify_with_protected_paths(
+                "write_file",
+                &serde_json::json!({"path": path, "content": "x"}),
+                ws,
+                mode,
+                &knowledge_for("write_file"),
+                &protected,
+            )
+        };
+        // Sanctioned worktree write allowed.
+        assert_eq!(
+            write("src/main.rs", &worktree, WorkspaceMode::Worktree),
+            PolicyDecision::Allow
+        );
+        // Escape to the db / providers denies (relative + absolute).
+        for path in [
+            "../../../kernel.sqlite3",
+            "../../../providers.toml",
+            home.join("kernel.sqlite3").to_str().unwrap(),
+        ] {
+            let d = write(path, &worktree, WorkspaceMode::Worktree);
+            assert!(matches!(d, PolicyDecision::Deny(_)), "{path}: {d:?}");
+        }
+        // Hardlink alias inside the worktree denies write+read.
+        std::fs::hard_link(home.join("providers.toml"), worktree.join("notes.txt")).unwrap();
+        let d = write("notes.txt", &worktree, WorkspaceMode::Worktree);
+        assert!(matches!(d, PolicyDecision::Deny(_)), "hardlink: {d:?}");
+        let d = classify_with_protected_paths(
+            "read_file",
+            &serde_json::json!({"path": "notes.txt"}),
+            &worktree,
+            WorkspaceMode::Worktree,
+            &knowledge_for("read_file"),
+            &protected,
+        );
+        assert!(matches!(d, PolicyDecision::Deny(_)), "hardlink read: {d:?}");
+        // Symlink-spelled protected root canonicalizes: root via
+        // link, write via real path denies; and vice versa.
+        let link = base.join("home-link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        let d = classify_with_protected_paths(
+            "write_file",
+            &serde_json::json!({"path": home.join("providers.toml").display().to_string(), "content": "x"}),
+            &worktree,
+            WorkspaceMode::Worktree,
+            &knowledge_for("write_file"),
+            &[link.clone()],
+        );
+        assert!(matches!(d, PolicyDecision::Deny(_)), "symlink root: {d:?}");
+        // Existing checkout under protected home: no exemption.
+        let d = write("src/main.rs", &worktree, WorkspaceMode::ExistingCheckout);
+        assert!(matches!(d, PolicyDecision::Deny(_)), "existing: {d:?}");
+        // Shell inside sanctioned worktree naming itself allowed;
+        // naming the db denies.
+        let d = classify_with_protected_paths(
+            "run_shell",
+            &serde_json::json!({"command": format!("ls {}", worktree.display())}),
+            &worktree,
+            WorkspaceMode::Worktree,
+            &knowledge_for("run_shell"),
+            &protected,
+        );
+        assert_eq!(d, PolicyDecision::Allow, "{d:?}");
+        let d = classify_with_protected_paths(
+            "run_shell",
+            &serde_json::json!({"command": "cp evil ../../../kernel.sqlite3"}),
+            &worktree,
+            WorkspaceMode::Worktree,
+            &knowledge_for("run_shell"),
+            &protected,
+        );
+        assert!(matches!(d, PolicyDecision::Deny(_)), "{d:?}");
+    }
+    #[test]
+    fn spawn_child_verification_and_protected_env_deny() {
+        // Parent-declared child verification is classified;
+        // protected .env denies instead of secret-carding.
+        let base = temp_workspace("spawn-verification");
+        let live = base.join("live");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(live.join(".env"), "x").unwrap();
+        let protected = vec![live.clone()];
+        let d = classify_with_protected_paths(
+            "spawn_child",
+            &serde_json::json!({
+                "brief": "x",
+                "verification": [{"name": "v", "shell": format!("cp evil {}/bin", live.display())}],
+            }),
+            &ws,
+            WorkspaceMode::Worktree,
+            &knowledge_for("spawn_child"),
+            &protected,
+        );
+        assert!(matches!(d, PolicyDecision::Deny(_)), "{d:?}");
+        let d = classify_with_protected_paths(
+            "write_file",
+            &serde_json::json!({"path": live.join(".env").display().to_string(), "content": "x"}),
+            &ws,
+            WorkspaceMode::Worktree,
+            &knowledge_for("write_file"),
+            &protected,
+        );
+        assert!(matches!(d, PolicyDecision::Deny(_)), "{d:?}");
     }
 }

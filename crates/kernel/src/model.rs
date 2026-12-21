@@ -1141,6 +1141,99 @@ pub struct VerificationRow {
     pub finished_at_ms: Option<i64>,
 }
 
+/// Canonical form of a path for protected-registry compares:
+/// symlinks resolved for every existing ancestor, `.`/`..`
+/// folded lexically for the nonexistent tail. A protected root
+/// spelled through a symlink and a write spelled through the
+/// real path must compare equal (slice-4 review B3: lexical
+/// roots let the symlink spelling slip to a card, and relative
+/// roots silently never matched). Relative input is returned
+/// lexically folded; callers that register roots reject it.
+pub fn canonicalize_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    // Resolve the longest existing ancestor (following symlinks),
+    // then fold the remaining tail lexically.
+    let mut existing = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&existing) {
+            let mut out = canon;
+            for part in tail.iter().rev() {
+                if part == ".." {
+                    out.pop();
+                } else if part != "." {
+                    out.push(part);
+                }
+            }
+            return out;
+        }
+        match existing.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                if !existing.pop() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// True when a mutating http surface is a promotion/prod
+/// surface that must never be reachable on loopback trust
+/// alone (slice-4 review B1): any kernel-task shell on the box
+/// is loopback, so tokenless loopback == operator made the
+/// prod flip reachable from every task. The api layer must
+/// require a valid operator token for these routes whether or
+/// not a token is configured (no token configured = these
+/// surfaces are unavailable, not open). Reads and ordinary
+/// task surfaces keep their existing loopback behavior.
+pub fn promotion_surface_requires_token(method: &str, path: &str) -> bool {
+    if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
+        return false;
+    }
+    let path = path.trim_end_matches('/');
+    // Registry mutations: registration (author is stamped from
+    // the actor, so a loopback shell registering as operator
+    // would forge oz authorship) and lifecycle moves.
+    if path == "/api/registry" {
+        return true;
+    }
+    if path.starts_with("/api/registry/")
+        && (path.ends_with("/promote") || path.ends_with("/revoke") || path.ends_with("/rollback"))
+    {
+        return true;
+    }
+    // Promotion request creation + decision (decide executes
+    // the channel move; create can auto-preview).
+    if path == "/api/promotions" || path.starts_with("/api/promotions/") {
+        return true;
+    }
+    // Deploy promotion/rollback.
+    if path.starts_with("/api/deploy") {
+        return true;
+    }
+    // Provider candidate probe/state moves spend quota and can
+    // admit to preview/prod.
+    if path.starts_with("/api/providers/candidates") {
+        return true;
+    }
+    false
+}
+
 /// Slice 4 `[accretion]` config (spec §11): preview channel,
 /// auto-preview policy switch (default off), benchmark pack
 /// ref, the protected-path registry, and the harness repo
@@ -1196,14 +1289,27 @@ impl Default for AccretionConfig {
 
 impl AccretionConfig {
     /// The full protected-path registry (spec §5.2): explicit
-    /// `protected_paths` plus every configured live_* path.
-    /// Writes under any of these deny outright in policy.
+    /// `protected_paths` plus every configured live_* path,
+    /// canonicalized (symlink spellings collapse to the real
+    /// root) and deduplicated. Relative entries never register:
+    /// `validate` rejects them in config, and a programmatically
+    /// built relative root is dropped here rather than silently
+    /// never matching (review B3).
     pub fn protected_path_list(&self) -> Vec<std::path::PathBuf> {
-        let mut paths: Vec<std::path::PathBuf> = self
-            .protected_paths
-            .iter()
-            .map(std::path::PathBuf::from)
-            .collect();
+        let mut paths: Vec<std::path::PathBuf> = Vec::new();
+        let mut push = |raw: &str| {
+            let path = std::path::PathBuf::from(raw);
+            if !path.is_absolute() {
+                return;
+            }
+            let canon = canonicalize_path(&path);
+            if !paths.contains(&canon) {
+                paths.push(canon);
+            }
+        };
+        for path in &self.protected_paths {
+            push(path);
+        }
         for live in [
             &self.live_binary_path,
             &self.live_checkout_path,
@@ -1215,10 +1321,42 @@ impl AccretionConfig {
             &self.live_kernel_db_path,
         ] {
             if let Some(path) = live {
-                paths.push(std::path::PathBuf::from(path));
+                push(path);
             }
         }
         paths
+    }
+
+    /// Seed live_* defaults from resolved runtime paths
+    /// (review B3: the registry defaulted empty and unseeded,
+    /// so protected classification was a no-op unconfigured).
+    /// Only unset fields fill; explicit config always wins.
+    /// Non-absolute seeds are ignored (a relative seed would
+    /// register a root that never matches).
+    pub fn seed_defaults(
+        &mut self,
+        state_home: Option<&std::path::Path>,
+        config_path: Option<&std::path::Path>,
+        current_exe: Option<&std::path::Path>,
+        ledger_path: Option<&std::path::Path>,
+    ) {
+        fn fill(slot: &mut Option<String>, path: Option<&std::path::Path>) {
+            if slot.is_none() {
+                if let Some(path) = path {
+                    if path.is_absolute() {
+                        *slot = Some(path.display().to_string());
+                    }
+                }
+            }
+        }
+        fill(&mut self.live_home_path, state_home);
+        if let Some(home) = state_home {
+            let db = home.join("kernel.sqlite3");
+            fill(&mut self.live_kernel_db_path, Some(&db));
+        }
+        fill(&mut self.live_providers_path, config_path);
+        fill(&mut self.live_binary_path, current_exe);
+        fill(&mut self.live_ledger_path, ledger_path);
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -1247,6 +1385,38 @@ impl AccretionConfig {
                     "accretion config invalid: [accretion] protected_paths entries must be non-empty strings"
                         .to_string(),
                 );
+            }
+            if !std::path::Path::new(path).is_absolute() {
+                return Err(format!(
+                    "accretion config invalid: [accretion] protected_paths entry '{path}' must be an absolute path; a relative protected root silently never matches"
+                ));
+            }
+        }
+        // Every path-valued key must be absolute for the same
+        // reason: relative roots are unprotection that looks
+        // like protection (review B3).
+        for (key, value) in [
+            ("preview_home", &self.preview_home),
+            ("live_binary_path", &self.live_binary_path),
+            ("live_checkout_path", &self.live_checkout_path),
+            ("live_unit_path", &self.live_unit_path),
+            ("live_providers_path", &self.live_providers_path),
+            ("live_env_path", &self.live_env_path),
+            ("live_home_path", &self.live_home_path),
+            ("live_ledger_path", &self.live_ledger_path),
+            ("live_kernel_db_path", &self.live_kernel_db_path),
+        ] {
+            if let Some(v) = value {
+                if v.trim().is_empty() {
+                    return Err(format!(
+                        "accretion config invalid: [accretion] {key} must be a non-empty string"
+                    ));
+                }
+                if !std::path::Path::new(v).is_absolute() {
+                    return Err(format!(
+                        "accretion config invalid: [accretion] {key} '{v}' must be an absolute path; relative protected roots silently never match"
+                    ));
+                }
             }
         }
         Ok(())
@@ -2062,5 +2232,79 @@ mod kernel_config_tests {
             .unwrap()
             .contains("max_concurrent_writing_runs_per_repo"));
         assert!(KernelConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn accretion_relative_protected_roots_reject_and_seeding_fills_live_paths() {
+        // Review B3: relative roots silently never matched.
+        for text in [
+            "[accretion]\nprotected_paths = [\"relative/live\"]\n",
+            "[accretion]\nlive_home_path = \"relative/home\"\n",
+            "[accretion]\npreview_home = \"relative/preview\"\n",
+        ] {
+            let err = KernelConfig::from_toml_str(text).err().unwrap();
+            assert!(err.contains("absolute"), "{text} -> {err}");
+        }
+        // Seeding fills only unset live_* fields from resolved
+        // runtime paths; explicit config wins.
+        let mut cfg = AccretionConfig::default();
+        cfg.live_binary_path = Some("/opt/live/harness".into());
+        let home = std::path::PathBuf::from("/srv/harness-home");
+        cfg.seed_defaults(
+            Some(&home),
+            Some(std::path::Path::new("/srv/harness/providers.toml")),
+            Some(std::path::Path::new("/usr/local/bin/harness")),
+            Some(std::path::Path::new("/srv/harness/ledger.sqlite3")),
+        );
+        assert_eq!(cfg.live_home_path.as_deref(), Some("/srv/harness-home"));
+        assert_eq!(
+            cfg.live_kernel_db_path.as_deref(),
+            Some("/srv/harness-home/kernel.sqlite3")
+        );
+        assert_eq!(
+            cfg.live_providers_path.as_deref(),
+            Some("/srv/harness/providers.toml")
+        );
+        assert_eq!(cfg.live_binary_path.as_deref(), Some("/opt/live/harness"));
+        assert_eq!(
+            cfg.live_ledger_path.as_deref(),
+            Some("/srv/harness/ledger.sqlite3")
+        );
+        let protected = cfg.protected_path_list();
+        assert!(protected.contains(&std::path::PathBuf::from("/srv/harness-home")));
+        assert!(protected.contains(&std::path::PathBuf::from(
+            "/srv/harness-home/kernel.sqlite3"
+        )));
+    }
+
+    #[test]
+    fn promotion_surfaces_require_token_not_loopback() {
+        // Review B1: loopback alone must never authorize these.
+        for (method, path) in [
+            ("POST", "/api/registry"),
+            ("POST", "/api/registry/reg_1/promote"),
+            ("POST", "/api/registry/reg_1/revoke"),
+            ("POST", "/api/registry/reg_1/rollback"),
+            ("POST", "/api/promotions"),
+            ("POST", "/api/promotions/promreq_1/decide"),
+            ("POST", "/api/deploy/rollback"),
+            ("POST", "/api/providers/candidates/x/probe"),
+        ] {
+            assert!(
+                promotion_surface_requires_token(method, path),
+                "{method} {path}"
+            );
+        }
+        for (method, path) in [
+            ("GET", "/api/registry"),
+            ("GET", "/api/promotions"),
+            ("POST", "/api/tasks"),
+            ("POST", "/api/agent/turn"),
+        ] {
+            assert!(
+                !promotion_surface_requires_token(method, path),
+                "{method} {path}"
+            );
+        }
     }
 }

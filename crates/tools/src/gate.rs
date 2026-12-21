@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,9 @@ pub const ALWAYS_ALLOW_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub struct PermissionGate {
     policy: PermissionPolicy,
     always_allowed_classes: Mutex<HashMap<String, Instant>>,
+    /// Slice 4 protected registry (live deployment roots).
+    /// Denies outright before policy/approve-always.
+    protected_paths: Vec<PathBuf>,
 }
 
 impl PermissionGate {
@@ -82,7 +85,32 @@ impl PermissionGate {
         Self {
             policy,
             always_allowed_classes: Mutex::new(HashMap::new()),
+            protected_paths: gate_protected_roots_from_env(),
         }
+    }
+
+    /// Gate with an explicit protected registry (server wiring:
+    /// pass the kernel's seeded `protected_path_list()`).
+    /// Relative roots never register.
+    pub fn with_protected_paths(policy: PermissionPolicy, protected_paths: Vec<PathBuf>) -> Self {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for path in protected_paths {
+            if path.is_absolute() {
+                let canon = canonical_gate_path(&path);
+                if !roots.contains(&canon) {
+                    roots.push(canon);
+                }
+            }
+        }
+        Self {
+            policy,
+            always_allowed_classes: Mutex::new(HashMap::new()),
+            protected_paths: roots,
+        }
+    }
+
+    pub fn protected_paths(&self) -> &[PathBuf] {
+        &self.protected_paths
     }
 
     pub fn policy(&self) -> PermissionPolicy {
@@ -184,6 +212,11 @@ impl PermissionGate {
         declared_risk: Option<&'static str>,
         is_builtin: bool,
     ) -> GateEvaluation {
+        // Protected registry first, Auto included: no approval
+        // makes an agent turn write the live deployment.
+        if let Some(reason) = self.protected_denial(tool_name, args, workspace_root) {
+            return GateEvaluation::denied(reason);
+        }
         if self.policy == PermissionPolicy::Auto {
             return GateEvaluation::allowed();
         }
@@ -221,12 +254,13 @@ impl PermissionGate {
             // they prompt here and then fail by name at execute
             // time outside a kernel run.
             "spawn_child" | "wait_children" | "message_child" | "cancel_child"
-            | "list_children" | "topup_child" | "mark_integrated" | "resume_child"
-            | "finish" => GateEvaluation::needs_approval(
-                format!("{} (kernel-mediated child tool)", tool_name),
-                None,
-                None,
-            ),
+            | "list_children" | "topup_child" | "mark_integrated" | "resume_child" | "finish" => {
+                GateEvaluation::needs_approval(
+                    format!("{} (kernel-mediated child tool)", tool_name),
+                    None,
+                    None,
+                )
+            }
             "read_file" | "list_dir" | "glob_search" | "grep_search" => {
                 let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
                 let resolved = resolve_tool_path(workspace_root, raw);
@@ -445,6 +479,469 @@ impl PermissionGate {
             return answer == "y" || answer == "yes";
         }
         false
+    }
+}
+
+// ---- slice 4 protected registry (review B1) ----
+//
+// The legacy agent-turn/tui/mcp gate had no accretion
+// protected registry, so a view session with `command`
+// capability reaching /api/agent/turn could write the live
+// deployment. The gate now carries protected roots and denies
+// outright (before Auto/approve-always: there is no approval
+// that makes an agent turn write the running deployment).
+// Roots come from `with_protected_paths` (server wiring) or,
+// until that lands everywhere, the daemon environment seeded
+// by main: HARNESS_PROTECTED_PATHS (path-separator list) and
+// HARNESS_HOME (home + kernel.sqlite3). Shell scanning is a
+// tripwire with the same probed spellings as kernel policy
+// (relative/env/concat/symlink/stdin), not a sandbox claim.
+
+fn canonical_gate_path(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&existing) {
+            let mut out = canon;
+            for part in tail.iter().rev() {
+                if part == ".." {
+                    out.pop();
+                } else if part != "." {
+                    out.push(part);
+                }
+            }
+            return out;
+        }
+        match existing.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                if !existing.pop() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    path.to_path_buf()
+}
+
+fn gate_protected_roots_from_env() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |path: PathBuf| {
+        if path.is_absolute() {
+            let canon = canonical_gate_path(&path);
+            if !roots.contains(&canon) {
+                roots.push(canon);
+            }
+        }
+    };
+    if let Ok(list) = std::env::var("HARNESS_PROTECTED_PATHS") {
+        for part in std::env::split_paths(&list) {
+            push(part);
+        }
+    }
+    if let Ok(home) = std::env::var("HARNESS_HOME") {
+        if !home.trim().is_empty() {
+            let home = PathBuf::from(home);
+            push(home.join("kernel.sqlite3"));
+            push(home);
+        }
+    }
+    roots
+}
+
+fn gate_normalize_shell(text: &str) -> (String, Vec<String>) {
+    let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for key in ["HOME", "HARNESS_HOME"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                vars.insert(key.to_string(), value);
+            }
+        }
+    }
+    let stripped: String = text
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\' | '+'))
+        .collect();
+    let bytes: Vec<char> = stripped.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_word_start = i == 0
+            || matches!(
+                bytes[i - 1],
+                ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | '{'
+            );
+        if at_word_start && (bytes[i].is_ascii_alphabetic() || bytes[i] == '_') {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == '_') {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == '=' && i > start {
+                let name: String = bytes[start..i].iter().collect();
+                let value_start = i + 1;
+                let mut j = value_start;
+                while j < bytes.len()
+                    && !matches!(bytes[j], ' ' | '\t' | '\n' | ';' | '|' | '&' | ')')
+                {
+                    j += 1;
+                }
+                let value: String = bytes[value_start..j].iter().collect();
+                if !value.is_empty() && !value.contains('$') {
+                    vars.insert(name, value);
+                }
+                i = j;
+                continue;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    let mut out = String::with_capacity(stripped.len());
+    let mut unresolved: Vec<String> = Vec::new();
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() {
+            let (name, default, next) = if chars[i + 1] == '{' {
+                let mut j = i + 2;
+                let mut inner = String::new();
+                while j < chars.len() && chars[j] != '}' {
+                    inner.push(chars[j]);
+                    j += 1;
+                }
+                if j < chars.len() {
+                    let (name, default) = match inner.split_once(":-") {
+                        Some((n, d)) => (n.to_string(), Some(d.to_string())),
+                        None => match inner.split_once('-') {
+                            Some((n, d)) if !n.is_empty() => (n.to_string(), Some(d.to_string())),
+                            _ => (inner, None),
+                        },
+                    };
+                    (name, default, j + 1)
+                } else {
+                    (String::new(), None, i + 1)
+                }
+            } else if chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_' {
+                let mut j = i + 1;
+                let mut name = String::new();
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    name.push(chars[j]);
+                    j += 1;
+                }
+                (name, None, j)
+            } else {
+                (String::new(), None, i + 1)
+            };
+            if !name.is_empty() {
+                match vars.get(&name).cloned().or(default) {
+                    Some(value) => out.push_str(&value),
+                    None => {
+                        let upper = name.to_ascii_uppercase();
+                        if upper.contains("LIVE")
+                            || upper.contains("HARNESS")
+                            || upper.contains("PROTECTED")
+                            || upper == "HOME"
+                        {
+                            unresolved.push(name.clone());
+                        }
+                        out.push('$');
+                        out.push_str(&name);
+                    }
+                }
+                i = next;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    (out, unresolved)
+}
+
+#[cfg(unix)]
+fn gate_same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
+}
+#[cfg(not(unix))]
+fn gate_same_file(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
+impl PermissionGate {
+    /// Protected root covering `path`, honoring the sanctioned
+    /// worktree carve-out (`<root>/worktrees/<repo>/<run>`,
+    /// paths inside the workspace only).
+    fn protected_root_for(&self, path: &Path, workspace_root: &Path) -> Option<PathBuf> {
+        let canon = canonical_gate_path(path);
+        let workspace_canon = canonical_gate_path(workspace_root);
+        for root in &self.protected_paths {
+            if canon == *root || canon.starts_with(root) {
+                if let Ok(rel) = workspace_canon.strip_prefix(root) {
+                    let parts: Vec<String> = rel
+                        .components()
+                        .filter_map(|c| match c {
+                            std::path::Component::Normal(name) => {
+                                Some(name.to_string_lossy().to_string())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if parts.len() == 3
+                        && parts[0] == "worktrees"
+                        && (canon == workspace_canon || canon.starts_with(&workspace_canon))
+                    {
+                        continue;
+                    }
+                }
+                return Some(root.clone());
+            }
+        }
+        // Hardlink alias of a protected file.
+        if path.exists() {
+            for root in &self.protected_paths {
+                let mut files: Vec<PathBuf> = Vec::new();
+                if root.is_file() {
+                    files.push(root.clone());
+                } else if root.is_dir() {
+                    if let Ok(entries) = std::fs::read_dir(root) {
+                        for entry in entries.flatten().take(512) {
+                            if entry.path().is_file() {
+                                files.push(entry.path());
+                            }
+                        }
+                    }
+                }
+                for file in files {
+                    if gate_same_file(path, &file) {
+                        return Some(file);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn scan_shell_text(&self, text: &str, cwd: &Path, workspace_root: &Path) -> Option<String> {
+        if text.trim().is_empty() {
+            return None;
+        }
+        let (normalized, unresolved) = gate_normalize_shell(text);
+        let deny = |what: String| {
+            Some(format!(
+                "protected path: {what} (live deployment registry); denied outright, not carded"
+            ))
+        };
+        if normalized.contains("/proc/")
+            && (normalized.contains("environ") || normalized.contains("cmdline"))
+        {
+            return deny("command references /proc environ/cmdline".into());
+        }
+        for name in ["HARNESS_API_TOKEN", "HARNESS_TOKEN"] {
+            if normalized.contains(name) {
+                return deny("command references the operator token env name".into());
+            }
+        }
+        if !unresolved.is_empty() {
+            return deny(format!(
+                "command references unresolvable protected-shaped variable ${}",
+                unresolved[0]
+            ));
+        }
+        for root in &self.protected_paths {
+            let root_text = root.display().to_string();
+            if normalized.contains(&root_text) {
+                let workspace_text = canonical_gate_path(workspace_root).display().to_string();
+                if !normalized.replace(&workspace_text, "").contains(&root_text) {
+                    continue;
+                }
+                return deny(format!("command references protected path {root_text}"));
+            }
+        }
+        for raw_token in normalized.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | ',' | '`'
+                )
+        }) {
+            let token = raw_token.trim_matches(|c| matches!(c, ':' | '=' | '[' | ']'));
+            let candidates: Vec<&str> = match token.split_once('=') {
+                Some((_, tail)) if !tail.is_empty() => vec![token, tail],
+                _ => vec![token],
+            };
+            for candidate in candidates {
+                if candidate.is_empty() || candidate.contains("://") {
+                    continue;
+                }
+                let base = candidate.rsplit('/').next().unwrap_or(candidate);
+                if base == "kernel.sqlite3"
+                    || base.starts_with("kernel.sqlite3-")
+                    || base.starts_with("kernel.sqlite3.")
+                {
+                    return deny("command references the kernel db (kernel.sqlite3)".into());
+                }
+                if !candidate.contains('/') && candidate != ".." {
+                    continue;
+                }
+                let expanded = if let Some(rest) = candidate.strip_prefix("~/") {
+                    match std::env::var("HOME") {
+                        Ok(home) => PathBuf::from(home).join(rest),
+                        Err(_) => continue,
+                    }
+                } else if Path::new(candidate).is_absolute() {
+                    PathBuf::from(candidate)
+                } else {
+                    cwd.join(candidate)
+                };
+                if let Some(root) = self.protected_root_for(&expanded, workspace_root) {
+                    return deny(format!(
+                        "command path {candidate} falls under protected root {}",
+                        root.display()
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Protected-registry check layered before every policy:
+    /// read/write/process/spawn shapes naming a protected path
+    /// deny outright, Auto included.
+    fn protected_denial(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        workspace_root: &Path,
+    ) -> Option<String> {
+        match tool_name {
+            "read_file" | "list_dir" | "glob_search" | "grep_search" | "write_file"
+            | "patch_file" => {
+                let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+                let (normalized, _) = gate_normalize_shell(raw);
+                if normalized.contains("/proc/")
+                    && (normalized.contains("environ") || normalized.contains("cmdline"))
+                {
+                    return Some(
+                        "protected path: /proc environ/cmdline reads are denied outright".into(),
+                    );
+                }
+                let resolved = resolve_tool_path(workspace_root, raw);
+                self.protected_root_for(&resolved, workspace_root).map(|root| {
+                    format!(
+                        "protected path: {raw} falls under {} (live deployment registry); denied outright, not carded",
+                        root.display()
+                    )
+                })
+            }
+            "run_shell" | "run_process" => {
+                let cwd_raw = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
+                let cwd = resolve_tool_path(workspace_root, cwd_raw);
+                if let Some(root) = self.protected_root_for(&cwd, workspace_root) {
+                    return Some(format!(
+                        "protected path: cwd {cwd_raw} falls under {} (live deployment registry); denied outright, not carded",
+                        root.display()
+                    ));
+                }
+                let command_text = if tool_name == "run_shell" {
+                    args.get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    args.get("argv")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            crate::path_safety::shell_join_argv(
+                                &a.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .unwrap_or_default()
+                };
+                if let Some(reason) = self.scan_shell_text(&command_text, &cwd, workspace_root) {
+                    return Some(reason);
+                }
+                for key in ["stdin", "stdin_data", "input"] {
+                    if let Some(stdin) = args.get(key).and_then(|v| v.as_str()) {
+                        if let Some(reason) = self.scan_shell_text(stdin, &cwd, workspace_root) {
+                            return Some(reason);
+                        }
+                    }
+                }
+                if let Some(env) = args.get("env").and_then(|v| v.as_object()) {
+                    for key in env.keys() {
+                        if key.to_ascii_uppercase().starts_with("HARNESS_") {
+                            return Some(format!(
+                                "protected path: env override {key} is denied (harness token/home unreachable from task processes)"
+                            ));
+                        }
+                    }
+                }
+                None
+            }
+            "process_control" => {
+                for key in ["stdin", "data", "input"] {
+                    if let Some(stdin) = args.get(key).and_then(|v| v.as_str()) {
+                        if let Some(reason) =
+                            self.scan_shell_text(stdin, workspace_root, workspace_root)
+                        {
+                            return Some(reason);
+                        }
+                    }
+                }
+                None
+            }
+            "update_steps" | "update_focus" => None,
+            "spawn_child" => {
+                if let Some(specs) = args.get("verification").and_then(|v| v.as_array()) {
+                    for spec in specs {
+                        let text = spec
+                            .get("shell")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                spec.get("argv").and_then(|v| v.as_array()).map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                })
+                            })
+                            .unwrap_or_default();
+                        if let Some(reason) =
+                            self.scan_shell_text(&text, workspace_root, workspace_root)
+                        {
+                            return Some(reason);
+                        }
+                    }
+                }
+                None
+            }
+            _ => {
+                fn scan_value(
+                    gate: &PermissionGate,
+                    value: &Value,
+                    workspace_root: &Path,
+                ) -> Option<String> {
+                    match value {
+                        Value::String(s) => gate.scan_shell_text(s, workspace_root, workspace_root),
+                        Value::Array(items) => items
+                            .iter()
+                            .find_map(|v| scan_value(gate, v, workspace_root)),
+                        Value::Object(map) => map
+                            .values()
+                            .find_map(|v| scan_value(gate, v, workspace_root)),
+                        _ => None,
+                    }
+                }
+                scan_value(self, args, workspace_root)
+            }
+        }
     }
 }
 
@@ -675,5 +1172,114 @@ mod tests {
             Instant::now() - Duration::from_secs(1),
         );
         assert!(!gate.class_allowed("workspace_write"));
+    }
+    #[test]
+    fn protected_registry_denies_before_auto_and_approve_always() {
+        // Review B1: legacy gate had no protected registry; a
+        // command-capable view session reached the live files.
+        let base = temp_workspace("protected-gate");
+        let live = base.join("live");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(live.join("bin")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(live.join("kernel.sqlite3"), "db").unwrap();
+        for policy in [
+            PermissionPolicy::Ask,
+            PermissionPolicy::Auto,
+            PermissionPolicy::Deny,
+        ] {
+            let gate = PermissionGate::with_protected_paths(policy, vec![live.clone()]);
+            let live_text = live.display().to_string();
+            for (tool, args) in [
+                (
+                    "write_file",
+                    json!({"path": format!("{live_text}/providers.toml"), "content": "x"}),
+                ),
+                (
+                    "write_file",
+                    json!({"path": "../live/providers.toml", "content": "x"}),
+                ),
+                (
+                    "read_file",
+                    json!({"path": format!("{live_text}/providers.toml")}),
+                ),
+                (
+                    "run_shell",
+                    json!({"command": format!("cp evil {live_text}/bin/harness")}),
+                ),
+                (
+                    "run_shell",
+                    json!({"command": "cp evil ../live/bin/harness"}),
+                ),
+                (
+                    "run_shell",
+                    json!({"command": format!("LIVE={live_text}; cp evil $LIVE/bin/harness")}),
+                ),
+                ("run_shell", json!({"command": "cat /proc/*/environ"})),
+                (
+                    "run_shell",
+                    json!({"command": "python3 -", "stdin": format!("open('{live_text}/x','w')")}),
+                ),
+                (
+                    "run_shell",
+                    json!({"command": "sqlite3 ../live/kernel.sqlite3 'select 1'"}),
+                ),
+            ] {
+                assert!(
+                    matches!(
+                        gate.evaluate(tool, &args, &ws),
+                        ApprovalRequirement::Denied(_)
+                    ),
+                    "{policy:?} {tool} {args}"
+                );
+            }
+            // Ordinary workspace work is not denied by the registry.
+            assert!(!matches!(
+                gate.evaluate(
+                    "write_file",
+                    &json!({"path": "src/main.rs", "content": "x"}),
+                    &ws
+                ),
+                ApprovalRequirement::Denied(_)
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_gate_worktree_carveout_and_hardlink() {
+        let base = temp_workspace("protected-gate-wt");
+        let home = base.join("home");
+        let worktree = home.join("worktrees/repo/run-1");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(home.join("providers.toml"), "keys").unwrap();
+        let gate = PermissionGate::with_protected_paths(PermissionPolicy::Ask, vec![home.clone()]);
+        // Sanctioned worktree write allowed (not denied).
+        assert!(!matches!(
+            gate.evaluate(
+                "write_file",
+                &json!({"path": "src/main.rs", "content": "x"}),
+                &worktree
+            ),
+            ApprovalRequirement::Denied(_)
+        ));
+        // Escape + hardlink alias denied.
+        assert!(matches!(
+            gate.evaluate(
+                "write_file",
+                &json!({"path": "../../../providers.toml", "content": "x"}),
+                &worktree
+            ),
+            ApprovalRequirement::Denied(_)
+        ));
+        std::fs::hard_link(home.join("providers.toml"), worktree.join("notes.txt")).unwrap();
+        assert!(matches!(
+            gate.evaluate(
+                "write_file",
+                &json!({"path": "notes.txt", "content": "x"}),
+                &worktree
+            ),
+            ApprovalRequirement::Denied(_)
+        ));
     }
 }
