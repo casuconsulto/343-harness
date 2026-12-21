@@ -6,6 +6,7 @@
 use crate::model::*;
 use crate::redact::Redactor;
 use crate::sha256::sha256_hex;
+use crate::views::{ViewBundle, ViewPatchRecord, ViewRecord, ViewSessionRecord, ViewVersionRecord};
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde_json::{json, Value};
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE IF NOT EXISTS tasks(
@@ -236,6 +237,77 @@ CREATE INDEX IF NOT EXISTS idx_tasks_parent_run ON tasks(parent_run_id);
 CREATE INDEX IF NOT EXISTS idx_budget_reservations_root ON budget_reservations(root_task_id, status);
 CREATE INDEX IF NOT EXISTS idx_budget_reservations_parent ON budget_reservations(parent_task_id, status);
 CREATE INDEX IF NOT EXISTS idx_grants_inherited_from ON grants(inherited_from_grant_id);
+"#;
+
+/// Slice 3 schema v3 (representation layer): view registry
+/// tables, applied after v2. Additive only; bundles live
+/// content-addressed in the artifact store (kind
+/// `view_bundle`), sessions store token hashes only. The
+/// literal is byte-identical to slice 3's original
+/// MIGRATION_2, so its checksum still matches a slice-3-only
+/// DB that recorded the view registry as schema v2 (see the
+/// renumber path in `apply_migration_2`).
+const MIGRATION_3: &str = r#"
+CREATE TABLE IF NOT EXISTS views(
+  view_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  author TEXT NOT NULL,
+  contract_version INTEGER NOT NULL,
+  capabilities_json TEXT NOT NULL,
+  binding_json TEXT NOT NULL DEFAULT '{}',
+  entry TEXT NOT NULL,
+  pinned_version INTEGER,
+  latest_version INTEGER NOT NULL,
+  retired INTEGER NOT NULL DEFAULT 0,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS view_versions(
+  view_id TEXT NOT NULL REFERENCES views(view_id),
+  version INTEGER NOT NULL,
+  manifest_json TEXT NOT NULL,
+  components_json TEXT NOT NULL,
+  skin_json TEXT NOT NULL DEFAULT '{}',
+  bundle_hash TEXT NOT NULL,
+  artifact_id TEXT REFERENCES artifacts(id),
+  byte_len INTEGER NOT NULL,
+  author TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  event_seq INTEGER NOT NULL,
+  PRIMARY KEY(view_id, version)
+);
+CREATE TABLE IF NOT EXISTS view_patches(
+  patch_id TEXT PRIMARY KEY,
+  view_id TEXT NOT NULL REFERENCES views(view_id),
+  base_version INTEGER NOT NULL,
+  description TEXT NOT NULL,
+  author TEXT NOT NULL,
+  task_id TEXT REFERENCES tasks(id),
+  status TEXT NOT NULL,
+  applied_version INTEGER,
+  diff_json TEXT NOT NULL DEFAULT '{}',
+  bundle_hash TEXT NOT NULL,
+  artifact_id TEXT REFERENCES artifacts(id),
+  bundle_json TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  applied_at_ms INTEGER,
+  event_seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS view_sessions(
+  session_id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  view_id TEXT NOT NULL REFERENCES views(view_id),
+  version INTEGER NOT NULL,
+  capabilities_json TEXT NOT NULL,
+  operator TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  expires_at_ms INTEGER NOT NULL,
+  revoked_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_view_versions_view ON view_versions(view_id, version);
+CREATE INDEX IF NOT EXISTS idx_view_patches_view ON view_patches(view_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_view_sessions_view ON view_sessions(view_id, expires_at_ms);
 "#;
 
 #[derive(Debug)]
@@ -1469,6 +1541,143 @@ impl OwnerStore {
         self.inner
             .record_child_handoff(child_task_id, child_run_id, handoff_artifact_id, status)
     }
+    // Slice 3 view registry surface (views.rs impls on the
+    // crate-private core; forwarded here so the owner handle
+    // is the only external mutator, same as every other store
+    // method). Read-only forwards are below on ReadOnlyStore.
+    pub fn register_view(
+        &self,
+        bundle: &ViewBundle,
+        actor: &str,
+        pin: bool,
+        confirm_capability_widening: bool,
+        max_bytes: usize,
+    ) -> StoreResult<ViewRecord> {
+        self.inner
+            .register_view(bundle, actor, pin, confirm_capability_widening, max_bytes)
+    }
+    pub fn ensure_builtin_view(
+        &self,
+        bundle: &ViewBundle,
+        max_bytes: usize,
+    ) -> StoreResult<ViewRecord> {
+        self.inner.ensure_builtin_view(bundle, max_bytes)
+    }
+    pub fn get_view(&self, view_id: &str) -> StoreResult<Option<ViewRecord>> {
+        self.inner.get_view(view_id)
+    }
+    pub fn list_views(&self, include_retired: bool) -> StoreResult<Vec<ViewRecord>> {
+        self.inner.list_views(include_retired)
+    }
+    pub fn get_view_version(
+        &self,
+        view_id: &str,
+        version: i64,
+    ) -> StoreResult<Option<ViewVersionRecord>> {
+        self.inner.get_view_version(view_id, version)
+    }
+    pub fn list_view_versions(&self, view_id: &str) -> StoreResult<Vec<ViewVersionRecord>> {
+        self.inner.list_view_versions(view_id)
+    }
+    pub fn get_view_bundle(
+        &self,
+        view_id: &str,
+        version: Option<i64>,
+    ) -> StoreResult<Option<ViewBundle>> {
+        self.inner.get_view_bundle(view_id, version)
+    }
+    pub fn pin_view(
+        &self,
+        view_id: &str,
+        version: i64,
+        actor: &str,
+        confirm_capability_widening: bool,
+    ) -> StoreResult<ViewRecord> {
+        self.inner
+            .pin_view(view_id, version, actor, confirm_capability_widening)
+    }
+    pub fn retire_view(&self, view_id: &str, actor: &str) -> StoreResult<ViewRecord> {
+        self.inner.retire_view(view_id, actor)
+    }
+    pub fn rollback_view(
+        &self,
+        view_id: &str,
+        to_version: i64,
+        actor: &str,
+        confirm_capability_widening: bool,
+    ) -> StoreResult<ViewRecord> {
+        self.inner
+            .rollback_view(view_id, to_version, actor, confirm_capability_widening)
+    }
+    pub fn propose_view_patch(
+        &self,
+        view_id: &str,
+        base_version: i64,
+        description: &str,
+        author: &str,
+        task_id: Option<&str>,
+        bundle: &ViewBundle,
+        max_bytes: usize,
+    ) -> StoreResult<ViewPatchRecord> {
+        self.inner.propose_view_patch(
+            view_id,
+            base_version,
+            description,
+            author,
+            task_id,
+            bundle,
+            max_bytes,
+        )
+    }
+    pub fn get_view_patch(&self, patch_id: &str) -> StoreResult<Option<ViewPatchRecord>> {
+        self.inner.get_view_patch(patch_id)
+    }
+    pub fn list_view_patches(&self, view_id: &str) -> StoreResult<Vec<ViewPatchRecord>> {
+        self.inner.list_view_patches(view_id)
+    }
+    pub fn apply_view_patch(
+        &self,
+        patch_id: &str,
+        actor: &str,
+        auto_skin: bool,
+        confirm_capability_widening: bool,
+        rebase: bool,
+        max_bytes: usize,
+    ) -> StoreResult<ViewPatchRecord> {
+        self.inner.apply_view_patch(
+            patch_id,
+            actor,
+            auto_skin,
+            confirm_capability_widening,
+            rebase,
+            max_bytes,
+        )
+    }
+    pub fn mint_view_session(
+        &self,
+        view_id: &str,
+        version: Option<i64>,
+        capabilities: &[String],
+        ttl_secs: i64,
+        operator: &str,
+    ) -> StoreResult<(String, ViewSessionRecord)> {
+        self.inner
+            .mint_view_session(view_id, version, capabilities, ttl_secs, operator)
+    }
+    pub fn validate_view_session(&self, token: &str) -> StoreResult<Option<ViewSessionRecord>> {
+        self.inner.validate_view_session(token)
+    }
+    pub fn revoke_view_session(&self, session_id: &str) -> StoreResult<bool> {
+        self.inner.revoke_view_session(session_id)
+    }
+    pub fn views_snapshot(
+        &self,
+        all: bool,
+        tree_id: Option<&str>,
+        status: Option<&str>,
+    ) -> StoreResult<Value> {
+        self.inner.views_snapshot(all, tree_id, status)
+    }
 }
 
 /// Query-only store handle (slice 2 §13): the only store type
@@ -1710,6 +1919,51 @@ impl ReadOnlyStore {
     }
     pub fn parent_remainder(&self, parent_task_id: &str) -> StoreResult<Option<Budget>> {
         self.inner.parent_remainder(parent_task_id)
+    }
+
+    // Slice 3 view registry reads (queries only; register /
+    // pin / patch / session mint+revoke stay owner-only).
+    // On a pre-v3 DB opened read-only these error on the
+    // missing view tables rather than returning empty.
+    pub fn get_view(&self, view_id: &str) -> StoreResult<Option<ViewRecord>> {
+        self.inner.get_view(view_id)
+    }
+    pub fn list_views(&self, include_retired: bool) -> StoreResult<Vec<ViewRecord>> {
+        self.inner.list_views(include_retired)
+    }
+    pub fn get_view_version(
+        &self,
+        view_id: &str,
+        version: i64,
+    ) -> StoreResult<Option<ViewVersionRecord>> {
+        self.inner.get_view_version(view_id, version)
+    }
+    pub fn list_view_versions(&self, view_id: &str) -> StoreResult<Vec<ViewVersionRecord>> {
+        self.inner.list_view_versions(view_id)
+    }
+    pub fn get_view_bundle(
+        &self,
+        view_id: &str,
+        version: Option<i64>,
+    ) -> StoreResult<Option<ViewBundle>> {
+        self.inner.get_view_bundle(view_id, version)
+    }
+    pub fn get_view_patch(&self, patch_id: &str) -> StoreResult<Option<ViewPatchRecord>> {
+        self.inner.get_view_patch(patch_id)
+    }
+    pub fn list_view_patches(&self, view_id: &str) -> StoreResult<Vec<ViewPatchRecord>> {
+        self.inner.list_view_patches(view_id)
+    }
+    pub fn validate_view_session(&self, token: &str) -> StoreResult<Option<ViewSessionRecord>> {
+        self.inner.validate_view_session(token)
+    }
+    pub fn views_snapshot(
+        &self,
+        all: bool,
+        tree_id: Option<&str>,
+        status: Option<&str>,
+    ) -> StoreResult<Value> {
+        self.inner.views_snapshot(all, tree_id, status)
     }
 }
 
@@ -1980,8 +2234,9 @@ impl KernelStore {
         Ok(version)
     }
 
-    /// Apply/verify migrations. Returns the DB's recorded schema
-    /// version.
+    /// Apply/verify migrations sequentially: v1 (slice 1),
+    /// v2 (slice 2 tree/budget), v3 (slice 3 view registry).
+    /// Returns the DB's recorded schema version.
     ///
     /// Checksum policy (M15): a recorded checksum that differs
     /// from the current migration literal is not automatically
@@ -2002,12 +2257,7 @@ impl KernelStore {
                checksum TEXT NOT NULL
              );",
         )?;
-        let recorded: Vec<(i64, String)> = {
-            let mut stmt =
-                conn.prepare("SELECT version, checksum FROM schema_migrations ORDER BY version")?;
-            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            rows.collect::<std::result::Result<_, _>>()?
-        };
+        let recorded = Self::recorded_migrations(conn)?;
         if let Some((max_version, _)) = recorded.last() {
             if *max_version > SCHEMA_VERSION {
                 return Err(anyhow!(
@@ -2079,10 +2329,10 @@ impl KernelStore {
             }
         }
         let checksum = sha256_hex(MIGRATION_1.as_bytes());
-        let v1_result: Result<()> = match recorded.iter().find(|(version, _)| *version == 1) {
-            Some((_, existing)) if *existing == checksum => Ok(()),
+        match recorded.iter().find(|(version, _)| *version == 1) {
+            Some((_, existing)) if *existing == checksum => {}
             Some((_, existing)) => {
-                Self::verify_schema_objects(conn).map_err(|detail| {
+                Self::verify_schema_objects_for(conn, MIGRATION_1).map_err(|detail| {
                     anyhow!(
                         "kernel schema migration 1 checksum mismatch and schema does not verify ({detail}); refusing to open corrupt store"
                     )
@@ -2106,7 +2356,6 @@ impl KernelStore {
                 tracing::warn!(
                     "kernel schema migration 1 checksum updated after forward-migration verification"
                 );
-                Ok(())
             }
             None => {
                 // No record: either a fresh DB, or tables exist
@@ -2120,7 +2369,7 @@ impl KernelStore {
                     |row| row.get(0),
                 )?;
                 if has_tasks {
-                    Self::verify_schema_objects(conn).map_err(|detail| {
+                    Self::verify_schema_objects_for(conn, MIGRATION_1).map_err(|detail| {
                         anyhow!(
                             "kernel store has schema objects but no migration record and they do not verify ({detail}); refusing to open"
                         )
@@ -2141,20 +2390,32 @@ impl KernelStore {
                         }),
                     )?;
                     tx.commit()?;
-                    return Self::apply_migration_2(conn, &recorded);
+                } else {
+                    let tx = conn.transaction()?;
+                    tx.execute_batch(MIGRATION_1)?;
+                    tx.execute(
+                        "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(1, ?1, ?2)",
+                        params![now_ms(), checksum],
+                    )?;
+                    tx.commit()?;
                 }
-                let tx = conn.transaction()?;
-                tx.execute_batch(MIGRATION_1)?;
-                tx.execute(
-                    "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(1, ?1, ?2)",
-                    params![now_ms(), checksum],
-                )?;
-                tx.commit()?;
-                Ok(())
             }
-        };
-        v1_result?;
-        Self::apply_migration_2(conn, &recorded)
+        }
+        Self::apply_migration_2(conn, &recorded)?;
+        // Re-read the recorded set: `apply_migration_2` may
+        // have renumbered a slice-3-only DB's view-registry
+        // record from v2 to v3, and v3 verification must see
+        // the post-v2 state, not the stale snapshot.
+        let recorded = Self::recorded_migrations(conn)?;
+        Self::apply_migration_3(conn, &recorded)?;
+        Ok(SCHEMA_VERSION)
+    }
+
+    fn recorded_migrations(conn: &Connection) -> Result<Vec<(i64, String)>> {
+        let mut stmt =
+            conn.prepare("SELECT version, checksum FROM schema_migrations ORDER BY version")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Apply/verify schema v2 (slice 2 §14). Forward-only and
@@ -2166,34 +2427,60 @@ impl KernelStore {
     /// recorded v2 checksum that differs follows the v1
     /// policy: verify objects, then update + event; unverified
     /// shapes refuse to open.
-    fn apply_migration_2(conn: &mut Connection, recorded: &[(i64, String)]) -> Result<i64> {
+    fn apply_migration_2(conn: &mut Connection, recorded: &[(i64, String)]) -> Result<()> {
         let checksum = sha256_hex(MIGRATION_2.as_bytes());
+        // Slice-3-only DB: slice 3 shipped the view registry
+        // as its schema v2, so a DB that only ever ran slice 3
+        // records version 2 with the MIGRATION_3 checksum and
+        // has view tables but no tree/budget objects. That
+        // record is not corruption and not a v2 checksum
+        // mismatch to refuse: verify the view objects, apply
+        // the tree/budget migration as v2 below, and in the
+        // same transaction renumber the views record to v3
+        // (v2 row rewritten to the tree checksum, v3 row
+        // inserted with the views checksum) so the DB ends in
+        // exactly the sequential v1+v2+v3 shape, atomically —
+        // a crash mid-migration leaves the slice-3-only shape
+        // untouched and the next open retries. If the view
+        // objects do not verify, refuse without touching
+        // anything.
+        let views_checksum = sha256_hex(MIGRATION_3.as_bytes());
+        let mut renumber_views_v2 = false;
         if let Some((_, existing)) = recorded.iter().find(|(version, _)| *version == 2) {
             if *existing == checksum {
-                return Ok(SCHEMA_VERSION);
+                return Ok(());
             }
-            Self::verify_v2_objects(conn).map_err(|detail| {
+            if *existing == views_checksum {
+                Self::verify_schema_objects_for(conn, MIGRATION_3).map_err(|detail| {
+                    anyhow!(
+                        "kernel store records the slice-3 view registry as schema v2 but its objects do not verify ({detail}); refusing to open corrupt store"
+                    )
+                })?;
+                renumber_views_v2 = true;
+            } else {
+                Self::verify_v2_objects(conn).map_err(|detail| {
                 anyhow!(
                     "kernel schema migration 2 checksum mismatch and schema does not verify ({detail}); refusing to open corrupt store"
                 )
             })?;
-            let tx = conn.transaction()?;
-            tx.execute(
-                "UPDATE schema_migrations SET checksum = ?1 WHERE version = 2",
-                params![checksum],
-            )?;
-            insert_schema_event_tx(
-                &tx,
-                "schema.checksum_updated",
-                json!({
-                    "version": 2,
-                    "previous_checksum": existing,
-                    "checksum": checksum,
-                    "reason": "forward migration: integrity_check passed and v2 schema objects verified",
-                }),
-            )?;
-            tx.commit()?;
-            return Ok(SCHEMA_VERSION);
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "UPDATE schema_migrations SET checksum = ?1 WHERE version = 2",
+                    params![checksum],
+                )?;
+                insert_schema_event_tx(
+                    &tx,
+                    "schema.checksum_updated",
+                    json!({
+                        "version": 2,
+                        "previous_checksum": existing,
+                        "checksum": checksum,
+                        "reason": "forward migration: integrity_check passed and v2 schema objects verified",
+                    }),
+                )?;
+                tx.commit()?;
+                return Ok(());
+            }
         }
         let from_version = recorded.last().map(|(version, _)| *version).unwrap_or(1);
         let tx = conn.transaction()?;
@@ -2301,10 +2588,34 @@ impl KernelStore {
             )?;
             reservations_backfilled += inserted as i64;
         }
-        tx.execute(
-            "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(2, ?1, ?2)",
-            params![now, checksum],
-        )?;
+        if renumber_views_v2 {
+            tx.execute(
+                "UPDATE schema_migrations SET applied_at_ms = ?1, checksum = ?2 WHERE version = 2",
+                params![now, checksum],
+            )?;
+            // OR IGNORE: a v3 row may already exist alongside
+            // the mis-numbered v2 (partial manual repair);
+            // `apply_migration_3` verifies/adopts it next.
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at_ms, checksum) VALUES(3, ?1, ?2)",
+                params![now, views_checksum],
+            )?;
+            insert_schema_event_tx(
+                &tx,
+                "schema.checksum_updated",
+                json!({
+                    "version": 3,
+                    "previous_checksum": views_checksum,
+                    "checksum": views_checksum,
+                    "reason": "slice-3-only DB: view registry recorded as schema v2 renumbered to v3 while slice-2 tree/budget applied as v2",
+                }),
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(2, ?1, ?2)",
+                params![now, checksum],
+            )?;
+        }
         insert_schema_event_tx(
             &tx,
             "schema.migrated",
@@ -2313,10 +2624,11 @@ impl KernelStore {
                 "to_version": 2,
                 "existing_tasks_became_roots": existing_tasks.len(),
                 "budget_reservations_backfilled": reservations_backfilled,
+                "renumbered_views_v2_to_v3": renumber_views_v2,
             }),
         )?;
         tx.commit()?;
-        Ok(SCHEMA_VERSION)
+        Ok(())
     }
 
     fn verify_v2_objects(conn: &Connection) -> std::result::Result<(), String> {
@@ -2368,10 +2680,91 @@ impl KernelStore {
         Ok(())
     }
 
-    /// Verify the live schema contains everything migration 1
-    /// declares (superset allowed: forward-migrated DBs may carry
-    /// extra columns/objects) and sqlite integrity holds.
-    fn verify_schema_objects(conn: &Connection) -> std::result::Result<(), String> {
+    /// Migration 3 (slice 3 view registry), applied after v2, same checksum
+    /// discipline as migration 1: recorded+matching is done,
+    /// recorded+differing is accepted only if every expected
+    /// object verifies (checksum updated, event recorded),
+    /// absent applies the additive literal in one transaction
+    /// with its migration row. An absent record with partial
+    /// view tables present (interrupted apply under another
+    /// binary) must verify before adoption, never silently
+    /// adopt a wrong shape via IF NOT EXISTS.
+    fn apply_migration_3(conn: &mut Connection, recorded: &[(i64, String)]) -> Result<()> {
+        let checksum = sha256_hex(MIGRATION_3.as_bytes());
+        match recorded.iter().find(|(version, _)| *version == 3) {
+            Some((_, existing)) if *existing == checksum => Ok(()),
+            Some((_, existing)) => {
+                Self::verify_schema_objects_for(conn, MIGRATION_3).map_err(|detail| {
+                    anyhow!(
+                        "kernel schema migration 3 checksum mismatch and schema does not verify ({detail}); refusing to open corrupt store"
+                    )
+                })?;
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "UPDATE schema_migrations SET checksum = ?1 WHERE version = 3",
+                    params![checksum],
+                )?;
+                insert_schema_event_tx(
+                    &tx,
+                    "schema.checksum_updated",
+                    json!({
+                        "version": 3,
+                        "previous_checksum": existing,
+                        "checksum": checksum,
+                        "reason": "forward migration: integrity_check passed and schema objects verified",
+                    }),
+                )?;
+                tx.commit()?;
+                tracing::warn!(
+                    "kernel schema migration 3 checksum updated after forward-migration verification"
+                );
+                Ok(())
+            }
+            None => {
+                let has_views: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='views')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if has_views {
+                    Self::verify_schema_objects_for(conn, MIGRATION_3).map_err(|detail| {
+                        anyhow!(
+                            "kernel store has view registry objects but no migration 3 record and they do not verify ({detail}); refusing to open"
+                        )
+                    })?;
+                }
+                let tx = conn.transaction()?;
+                tx.execute_batch(MIGRATION_3)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(3, ?1, ?2)",
+                    params![now_ms(), checksum],
+                )?;
+                if has_views {
+                    insert_schema_event_tx(
+                        &tx,
+                        "schema.checksum_updated",
+                        json!({
+                            "version": 3,
+                            "previous_checksum": Value::Null,
+                            "checksum": checksum,
+                            "reason": "adopted existing verified view registry schema with no migration record",
+                        }),
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Verify the live schema contains everything the given
+    /// migration declares (superset allowed: forward-migrated
+    /// DBs may carry extra columns/objects) and sqlite
+    /// integrity holds.
+    fn verify_schema_objects_for(
+        conn: &Connection,
+        migration: &str,
+    ) -> std::result::Result<(), String> {
         let integrity: String = conn
             .query_row("PRAGMA integrity_check", [], |row| row.get(0))
             .map_err(|e| e.to_string())?;
@@ -2383,7 +2776,7 @@ impl KernelStore {
         // check can never drift from the migration.
         let expected = Connection::open_in_memory().map_err(|e| e.to_string())?;
         expected
-            .execute_batch(MIGRATION_1)
+            .execute_batch(migration)
             .map_err(|e| e.to_string())?;
         let expected_objects: Vec<(String, String)> = {
             let mut stmt = expected
@@ -3073,6 +3466,8 @@ impl KernelStore {
                 "source_ref": req.source_ref.as_deref().map(|v| self.redactor.redact(v)),
                 "repo_path": req.repo_path.as_deref().map(|v| self.redactor.redact(v)),
                 "workspace_mode": req.workspace_mode.as_str(),
+                "budget": req.budget,
+                "routing": req.merged_routing(),
                 "base_ref": req.base_ref,
                 "base_commit": base_commit,
                 "verification": req.verification.iter().map(|v| json!({"name": v.name, "required": v.required})).collect::<Vec<_>>(),
@@ -3300,6 +3695,8 @@ impl KernelStore {
             "previous_status": run.status,
             "new_status": new_status,
             "reason": reason,
+            "started_at_ms": started,
+            "finished_at_ms": finished,
         });
         if let (Some(obj), Some(extra_obj)) = (payload.as_object_mut(), extra.as_object()) {
             for (k, v) in extra_obj {
@@ -3767,6 +4164,8 @@ impl KernelStore {
             "previous_status": run.status,
             "new_status": new_status,
             "reason": reason,
+            "started_at_ms": run.started_at_ms,
+            "finished_at_ms": finished,
         });
         if let (Some(obj), Some(extra_obj)) = (payload.as_object_mut(), extra.as_object()) {
             for (k, v) in extra_obj {
@@ -4222,7 +4621,7 @@ impl KernelStore {
                     "run.claimed",
                     "kernel",
                     Some(worker_id),
-                    json!({"boot_id": boot_id, "lease_expires_at_ms": now + lease_ms}),
+                    json!({"boot_id": boot_id, "lease_expires_at_ms": now + lease_ms, "new_status": "preparing", "started_at_ms": now}),
                 )?;
                 let claimed = get_run_tx(&tx, &run.id)?.expect("claimed");
                 tx.commit()?;
@@ -4713,7 +5112,15 @@ impl KernelStore {
             "run.resumed",
             "human",
             None,
-            json!({"resumed_from_run_id": from.id, "attempt_index": next_attempt, "fresh_worktree": fresh_worktree, "force": force}),
+            json!({
+                    "resumed_from_run_id": from.id,
+                    "attempt_index": next_attempt,
+                    "fresh_worktree": fresh_worktree,
+                    "force": force,
+                    "provider_alias": serde_json::from_str::<Value>(&from.routing_json).ok().and_then(|r| r.get("provider").cloned()).unwrap_or(Value::Null),
+                    "model_alias": serde_json::from_str::<Value>(&from.routing_json).ok().and_then(|r| r.get("model").cloned()).unwrap_or(Value::Null),
+                    "budget": serde_json::from_str::<Value>(&from.budget_json).unwrap_or_else(|_| json!({})),
+                }),
         )?;
         self.append_event_tx(
             tx,
@@ -4936,7 +5343,15 @@ impl KernelStore {
             "tool.approval_requested",
             "kernel",
             None,
-            json!({"approval_id": id, "kind": kind, "summary": summary, "tool_call_id": tool_call_id}),
+            json!({
+                "approval_id": id,
+                "kind": kind,
+                "summary": summary,
+                "tool_call_id": tool_call_id,
+                "risk": detail.get("risk_class").and_then(|v| v.as_str()).unwrap_or(kind),
+                "requested_scope": requested_scope,
+                "expires_at_ms": expires_at_ms,
+            }),
         )?;
         tx.commit()?;
         drop(conn);
@@ -5367,6 +5782,7 @@ impl KernelStore {
                                 "grant_id": grant_id,
                                 "approval_id": approval_id,
                                 "grant_for": grant_for,
+                                "source": "approval",
                                 "scope": scope,
                                 "expires_at_ms": grant_expires_at_ms,
                             }),
@@ -7886,10 +8302,10 @@ mod tests {
     }
 
     #[test]
-    fn migration_v1_to_v2_backfills_roots_and_reservations() {
+    fn migration_v1_to_v3_backfills_roots_and_reservations() {
         let home = make_v1_home("migrate-v2");
         let store = KernelStore::open(&home, Redactor::default()).unwrap();
-        assert_eq!(store.schema_version(), 2);
+        assert_eq!(store.schema_version(), 3);
         let task = store.get_task("task_v1").unwrap().unwrap();
         assert_eq!(task.root_task_id, "task_v1");
         assert_eq!(task.depth, 0);
@@ -7932,7 +8348,7 @@ mod tests {
         store.release_instance_lock();
         // Reopen is a no-op migration-wise.
         let reopened = KernelStore::open(&home, Redactor::default()).unwrap();
-        assert_eq!(reopened.schema_version(), 2);
+        assert_eq!(reopened.schema_version(), 3);
         assert_eq!(reopened.tree_tasks("task_v1").unwrap().len(), 2);
         reopened.release_instance_lock();
     }

@@ -1338,6 +1338,276 @@ pub async fn run_kernel_command(cmd: KernelCommands) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Slice 3 representation layer (`harness views …`): registry
+/// and patch-loop commands against the daemon, same auth and
+/// idempotency discipline as task/runs/approval. Views are
+/// clients; the cli is the operator surface for the registry.
+#[derive(Subcommand, Debug)]
+pub enum ViewsCommands {
+    /// List registered views (chat is the only shipped built-in)
+    List {
+        #[arg(long)]
+        include_retired: bool,
+    },
+    /// Show one view: pin, version + patch history
+    Show { view_id: String },
+    /// Describe a change: spawns a view-author kernel task with
+    /// a stand-alone brief (current bundle, manifest, contract,
+    /// vocabulary). With --bundle/--generation, propose that
+    /// patch directly instead (validate + preview, no task).
+    Patch {
+        view_id: String,
+        /// The change, in words
+        description: String,
+        /// binding | structure | skin
+        #[arg(long, default_value = "structure")]
+        layer: String,
+        /// Propose this bundle json file ({manifest, components,
+        /// skin, files}) instead of spawning a view-author task
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        /// Propose generation-lines from this file instead
+        #[arg(long)]
+        generation: Option<PathBuf>,
+        /// Authoring task id recorded as agent:<task_id>
+        #[arg(long)]
+        author_task_id: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Apply a proposed patch (pin move to its version)
+    Apply {
+        view_id: String,
+        patch_id: String,
+        /// Confirm capability widening beyond the pinned version
+        #[arg(long)]
+        confirm_capability_widening: bool,
+    },
+    /// Roll back the pin (previous version, or --to-version)
+    Rollback {
+        view_id: String,
+        #[arg(long)]
+        to_version: Option<i64>,
+    },
+    /// Pin an explicit version
+    Pin {
+        view_id: String,
+        version: i64,
+        #[arg(long)]
+        confirm_capability_widening: bool,
+    },
+    /// Retire a view (soft: bundles/history remain)
+    Retire { view_id: String },
+    /// Export a static read-only html (bundle + snapshot,
+    /// commands disabled) to a file or stdout
+    Export {
+        view_id: String,
+        #[arg(long)]
+        version: Option<i64>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+/// Patch request shape (pure): describe spawns the view-author
+/// task; bundle/generation propose directly. Exactly one mode.
+pub(crate) fn views_patch_request(
+    view_id: &str,
+    description: &str,
+    layer: &str,
+    bundle: Option<Value>,
+    generation_lines: Option<String>,
+    author_task_id: Option<&str>,
+) -> anyhow::Result<(String, Value)> {
+    if !matches!(layer, "binding" | "structure" | "skin") {
+        anyhow::bail!("unknown layer '{layer}' (binding|structure|skin)");
+    }
+    if bundle.is_some() && generation_lines.is_some() {
+        anyhow::bail!("pass --bundle or --generation, not both");
+    }
+    if bundle.is_none() && generation_lines.is_none() {
+        return Ok((
+            format!("/api/views/{}/patch/describe", seg(view_id)),
+            json!({ "description": description, "layer": layer }),
+        ));
+    }
+    let mut body = json!({
+        "description": description,
+        "layer": layer,
+        "author_task_id": author_task_id,
+    });
+    if let Some(bundle) = bundle {
+        body["bundle"] = bundle;
+    }
+    if let Some(lines) = generation_lines {
+        body["generation_lines"] = json!(lines);
+    }
+    Ok((format!("/api/views/{}/patch/propose", seg(view_id)), body))
+}
+
+async fn daemon_request_text(path: &str) -> anyhow::Result<String> {
+    let url = format!("{}{}", daemon_url(), path);
+    let client = reqwest::Client::new();
+    let mut req = client.get(&url);
+    if let Some(token) = daemon_token() {
+        req = req.bearer_auth(token);
+    }
+    let response = req.send().await.map_err(|e| {
+        anyhow::anyhow!(
+            "cannot reach harness daemon at {} ({e}); start it with `harness serve`",
+            daemon_url()
+        )
+    })?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail: String = text.chars().take(1000).collect();
+        anyhow::bail!("daemon returned {}: {}", status, detail);
+    }
+    Ok(text)
+}
+
+pub async fn run_views_command(cmd: ViewsCommands) -> anyhow::Result<()> {
+    match cmd {
+        ViewsCommands::List { include_retired } => {
+            let path = if include_retired {
+                "/api/views?include_retired=true"
+            } else {
+                "/api/views"
+            };
+            print_json(&daemon_request("GET", path, None).await?);
+        }
+        ViewsCommands::Show { view_id } => {
+            print_json(
+                &daemon_request("GET", &format!("/api/views/{}", seg(&view_id)), None).await?,
+            );
+        }
+        ViewsCommands::Patch {
+            view_id,
+            description,
+            layer,
+            bundle,
+            generation,
+            author_task_id,
+            idempotency_key,
+        } => {
+            let bundle = match bundle {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path).map_err(|e| {
+                        anyhow::anyhow!("cannot read bundle {}: {e}", path.display())
+                    })?;
+                    Some(serde_json::from_str::<Value>(&text).map_err(|e| {
+                        anyhow::anyhow!("bundle {} is not valid json: {e}", path.display())
+                    })?)
+                }
+                None => None,
+            };
+            let generation_lines = match generation {
+                Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| {
+                    anyhow::anyhow!("cannot read generation file {}: {e}", path.display())
+                })?),
+                None => None,
+            };
+            let (path, body) = views_patch_request(
+                &view_id,
+                &description,
+                &layer,
+                bundle,
+                generation_lines,
+                author_task_id.as_deref(),
+            )?;
+            let key = new_idempotency_key(idempotency_key);
+            let value = daemon_request_keyed("POST", &path, Some(body), Some(&key)).await?;
+            print_keyed(value, &key);
+        }
+        ViewsCommands::Apply {
+            view_id,
+            patch_id,
+            confirm_capability_widening,
+        } => {
+            print_json(
+                &daemon_request(
+                    "POST",
+                    &format!(
+                        "/api/views/{}/patches/{}/apply",
+                        seg(&view_id),
+                        seg(&patch_id)
+                    ),
+                    Some(json!({
+                        "confirm_capability_widening": confirm_capability_widening
+                    })),
+                )
+                .await?,
+            );
+        }
+        ViewsCommands::Rollback {
+            view_id,
+            to_version,
+        } => {
+            print_json(
+                &daemon_request(
+                    "POST",
+                    &format!("/api/views/{}/rollback", seg(&view_id)),
+                    Some(json!({ "to_version": to_version })),
+                )
+                .await?,
+            );
+        }
+        ViewsCommands::Pin {
+            view_id,
+            version,
+            confirm_capability_widening,
+        } => {
+            print_json(
+                &daemon_request(
+                    "POST",
+                    &format!("/api/views/{}/pin", seg(&view_id)),
+                    Some(json!({
+                        "version": version,
+                        "confirm_capability_widening": confirm_capability_widening
+                    })),
+                )
+                .await?,
+            );
+        }
+        ViewsCommands::Retire { view_id } => {
+            print_json(
+                &daemon_request(
+                    "POST",
+                    &format!("/api/views/{}/retire", seg(&view_id)),
+                    Some(json!({})),
+                )
+                .await?,
+            );
+        }
+        ViewsCommands::Export {
+            view_id,
+            version,
+            out,
+        } => {
+            let path = match version {
+                Some(v) => format!("/api/views/{}/export?version={v}", seg(&view_id)),
+                None => format!("/api/views/{}/export", seg(&view_id)),
+            };
+            let html = daemon_request_text(&path).await?;
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, &html)?;
+                    print_json(&json!({
+                        "ok": true,
+                        "view_id": view_id,
+                        "version": version,
+                        "path": path.display().to_string(),
+                        "bytes": html.len(),
+                    }));
+                }
+                None => print!("{html}"),
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1413,6 +1683,39 @@ mod tests {
         assert!(new_idempotency_key(Some("  ".into())).starts_with("cli_"));
         // Capped like the server (200 chars + truncation mark).
         assert!(new_idempotency_key(Some("x".repeat(500))).chars().count() == 200);
+    }
+
+    #[test]
+    fn views_patch_request_shapes() {
+        // Describe: spawns the view-author task.
+        let (path, body) =
+            views_patch_request("office", "two floors", "structure", None, None, None).unwrap();
+        assert_eq!(path, "/api/views/office/patch/describe");
+        assert_eq!(body["description"], "two floors");
+        // Generation lines propose directly, author recorded.
+        let (path, body) = views_patch_request(
+            "office",
+            "two floors",
+            "skin",
+            None,
+            Some("root = Panel()".to_string()),
+            Some("task_1"),
+        )
+        .unwrap();
+        assert_eq!(path, "/api/views/office/patch/propose");
+        assert_eq!(body["generation_lines"], "root = Panel()");
+        assert_eq!(body["author_task_id"], "task_1");
+        // Both shapes / bad layer are named errors.
+        assert!(views_patch_request(
+            "office",
+            "x",
+            "structure",
+            Some(json!({})),
+            Some("root = Panel()".to_string()),
+            None
+        )
+        .is_err());
+        assert!(views_patch_request("office", "x", "code", None, None, None).is_err());
     }
 
     #[test]

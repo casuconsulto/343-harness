@@ -309,6 +309,11 @@ pub struct ListQuery {
     pub limit: Option<i64>,
     #[serde(default)]
     pub after_seq: Option<i64>,
+    /// Events only: inclusive upper seq bound (replay range
+    /// `after_seq < seq <= until_seq`). On `/api/events` the
+    /// whole range is returned, batching past the page limit.
+    #[serde(default)]
+    pub until_seq: Option<i64>,
     /// Accepted in the shape only so it can be rejected explicitly
     /// where unsupported instead of silently ignored (lows).
     #[serde(default)]
@@ -785,10 +790,15 @@ pub async fn handle_create_task(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
-    let req = match parse_http_create_task(&state, &body) {
+    let mut req = match parse_http_create_task(&state, &body) {
         Ok(req) => req,
         Err(resp) => return resp,
     };
+    // Slice 3: a command-capable view session creating a task
+    // records view provenance; operator http is unchanged. The
+    // principal header is middleware-stamped (client copies are
+    // stripped), never client-asserted.
+    req.source_kind = crate::views_api::provenance_or(&headers, "http");
     let key = idempotency_key(&headers);
     match state.kernel.create_task(&req, key.as_deref()) {
         Ok(created) => (
@@ -1575,11 +1585,58 @@ pub async fn handle_events(
     if let Err(resp) = check_auth(&headers, &state.api_token) {
         return resp;
     }
+    // Tree filter (slice 2 §12.3): resolved (and named-404'd)
+    // before either shape below, so an unknown root_task_id
+    // never reads as a silently empty list or replay range.
     let root = match resolve_root_filter(&state, &q) {
         Ok(root) => root,
         Err(resp) => return resp,
     };
     let store = state.kernel.owner_store();
+    // Replay range (slice 3): `?after_seq=N&until_seq=M`
+    // returns every event in (N, M], batching past the page
+    // limit — the shell's fold-to-seq depends on the range
+    // being whole, never silently truncated at one page. The
+    // root filter composes: a rooted range replays only that
+    // tree's events in (N, M]. Without until_seq this is the
+    // plain paged list it always was.
+    if let Some(until_seq) = q.until_seq {
+        let mut cursor = q.after_seq.unwrap_or(0);
+        let mut events = Vec::new();
+        while cursor < until_seq {
+            let batch = match &root {
+                Some(root_task_id) => store.events_after_root(cursor, root_task_id, 1000),
+                None => store.events_after(cursor, None, 1000),
+            };
+            match batch {
+                Ok(batch) => {
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let mut advanced = false;
+                    for event in batch {
+                        if event.seq > until_seq {
+                            break;
+                        }
+                        cursor = event.seq;
+                        events.push(event);
+                        advanced = true;
+                    }
+                    if !advanced {
+                        break;
+                    }
+                }
+                Err(e) => return store_error_response(&state, e),
+            }
+        }
+        return Json(json!({
+            "events": events.iter().map(|e| event_json(&state, e)).collect::<Vec<_>>(),
+            "latest_seq": events.last().map(|e| e.seq),
+            "until_seq": until_seq,
+            "root_task_id": root,
+        }))
+        .into_response();
+    }
     let result = match &root {
         Some(root_task_id) => {
             store.events_after_root(q.after_seq.unwrap_or(0), root_task_id, limit(&q))
@@ -2003,7 +2060,7 @@ pub async fn handle_decide_approval(
     match state.kernel.decide_approval_with_key_seq(
         &approval_id,
         approve,
-        "http",
+        &crate::views_api::provenance_or(&headers, "http"),
         req.note.as_deref(),
         req.grant_scope,
         scope,
@@ -2165,10 +2222,12 @@ pub async fn handle_waive_required_process(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| redact(&state, s));
-    match state
-        .kernel
-        .waive_required_process(&task_id, &process_id, "http", reason.as_deref())
-    {
+    match state.kernel.waive_required_process(
+        &task_id,
+        &process_id,
+        &crate::views_api::provenance_or(&headers, "http"),
+        reason.as_deref(),
+    ) {
         Ok(waive) => Json(json!({
             "ok": true,
             "waive": row_json(&state, serde_json::to_value(&waive).unwrap_or(json!({}))),
@@ -2649,7 +2708,7 @@ pub async fn handle_agent_turn_compat(
     let create = CreateTaskRequest {
         title: Some(format!("web turn {}", req.session_id)),
         prompt: req.prompt.clone(),
-        source_kind: "web".to_string(),
+        source_kind: crate::views_api::provenance_or(&headers, "web"),
         source_ref: Some(req.session_id.clone()),
         repo_path: Some(workspace.display().to_string()),
         workspace_mode: WorkspaceMode::ExistingCheckout,
@@ -3237,7 +3296,7 @@ pub async fn handle_agent_approve_compat(
     match state.kernel.decide_approval_with_key_seq(
         &approval_id,
         approve,
-        "web",
+        &crate::views_api::provenance_or(&headers, "web"),
         None,
         None,
         scope,
@@ -3385,6 +3444,7 @@ mod tests {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             command_lock: Arc::new(Mutex::new(())),
             stream_shutdown: crate::server::StreamShutdown::new(),
+            views_config: crate::views_api::ViewsConfig::default(),
         }
     }
 
@@ -3540,6 +3600,7 @@ mod tests {
                 task_id: None,
                 limit: None,
                 after_seq: None,
+                until_seq: None,
                 cursor: None,
                 token: Some("test-token".to_string()),
                 ..Default::default()
@@ -3555,6 +3616,7 @@ mod tests {
                 task_id: None,
                 limit: None,
                 after_seq: None,
+                until_seq: None,
                 cursor: None,
                 token: Some("wrong".to_string()),
                 ..Default::default()
@@ -3581,6 +3643,7 @@ mod tests {
                 task_id: None,
                 limit: None,
                 after_seq: None,
+                until_seq: None,
                 cursor: None,
                 token: None,
                 ..Default::default()
@@ -4705,6 +4768,7 @@ mod tests {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             command_lock: Arc::new(Mutex::new(())),
             stream_shutdown: crate::server::StreamShutdown::new(),
+            views_config: crate::views_api::ViewsConfig::default(),
         }
     }
 
