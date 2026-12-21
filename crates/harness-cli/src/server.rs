@@ -17,6 +17,7 @@ use axum::{
 };
 use chrono::Utc;
 use router::adapters::ToolDefinition;
+use router::capability::{EmbedRequest, EmbedRole, RerankRequest};
 use router::ledger::UsagePeriod;
 use router::pool::PoolRouter;
 use serde::Deserialize;
@@ -1112,6 +1113,136 @@ async fn handle_chat_completions(
     }
 }
 
+
+#[derive(Debug, Deserialize)]
+struct EmbeddingsRequest {
+    input: Value, // string | [string]
+    #[serde(default)]
+    model: Option<String>,
+    /// Harness extension: force pool entry (exact or group prefix).
+    #[serde(default)]
+    provider: Option<String>,
+    /// Harness extension: "document" (default) | "query".
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    dimensions: Option<usize>,
+    #[serde(default)]
+    user: Option<String>,
+}
+
+async fn handle_embeddings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EmbeddingsRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    let (client_name, user_name) = resolve_caller_identity(&headers, req.user.as_deref());
+    let texts: Vec<String> = match &req.input {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(arr) => arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
+        _ => Vec::new(),
+    };
+    if texts.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({
+            "error": {"message": "input must be a string or array of strings", "type": "invalid_request"}
+        }))).into_response();
+    }
+    let embed_req = EmbedRequest {
+        texts,
+        role: EmbedRole::parse(req.role.as_deref()),
+        dimensions: req.dimensions,
+        model: req.model.clone(),
+    };
+    let result = {
+        let mut r = state.router.lock().await;
+        r.embed(&embed_req, req.provider.as_deref(), &client_name, &user_name).await
+    };
+    match result {
+        Ok(routed) => {
+            let data: Vec<Value> = routed.response.vectors.iter().enumerate().map(|(i, v)| json!({
+                "object": "embedding", "index": i, "embedding": v,
+            })).collect();
+            let tokens = routed.response.input_tokens.unwrap_or(0);
+            let body = json!({
+                "object": "list",
+                "data": data,
+                "model": routed.response.model,
+                "dimensions": routed.response.dimensions,
+                "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+            });
+            let mut resp = Json(body).into_response();
+            attach_harness_headers(&mut resp, &routed.provider_entry, &routed.response.model, &routed.key_alias);
+            resp
+        }
+        Err(e) => {
+            warn!("[serve] embed failed: {}", e);
+            (StatusCode::BAD_GATEWAY, Json(json!({
+                "error": {"message": e.to_string(), "type": "upstream_error"}
+            }))).into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RerankHttpRequest {
+    query: String,
+    documents: Vec<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    top_n: Option<usize>,
+    #[serde(default)]
+    user: Option<String>,
+}
+
+async fn handle_rerank(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RerankHttpRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    let (client_name, user_name) = resolve_caller_identity(&headers, req.user.as_deref());
+    if req.documents.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({
+            "error": {"message": "documents must be non-empty", "type": "invalid_request"}
+        }))).into_response();
+    }
+    let rerank_req = RerankRequest {
+        query: req.query.clone(),
+        documents: req.documents.clone(),
+        top_n: req.top_n,
+        model: req.model.clone(),
+    };
+    let result = {
+        let mut r = state.router.lock().await;
+        r.rerank(&rerank_req, req.provider.as_deref(), &client_name, &user_name).await
+    };
+    match result {
+        Ok(routed) => {
+            let body = json!({
+                "results": routed.response.results,
+                "model": routed.response.model,
+            });
+            let mut resp = Json(body).into_response();
+            attach_harness_headers(&mut resp, &routed.provider_entry, &routed.response.model, &routed.key_alias);
+            resp
+        }
+        Err(e) => {
+            warn!("[serve] rerank failed: {}", e);
+            (StatusCode::BAD_GATEWAY, Json(json!({
+                "error": {"message": e.to_string(), "type": "upstream_error"}
+            }))).into_response()
+        }
+    }
+}
+
 fn attach_harness_headers(resp: &mut Response, provider: &str, model: &str, key_alias: &str) {
     if let Ok(v) = HeaderValue::from_str(provider) {
         resp.headers_mut().insert("x-harness-provider", v);
@@ -1177,6 +1308,8 @@ pub async fn run_server(
         .route("/health", get(handle_health))
         .route("/v1/models", get(handle_models))
         .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/v1/embeddings", post(handle_embeddings))
+        .route("/v1/rerank", post(handle_rerank))
         .route("/usage", get(handle_usage))
         .route("/quota", get(handle_quota))
         .route("/quota/action", post(handle_quota_action))
@@ -1196,6 +1329,8 @@ pub async fn run_server(
     println!("343-harness listening on http://{}", addr);
     println!("  GET  /                     (Embedded Web UI)");
     println!("  POST /v1/chat/completions  (OpenAI-compatible, model optional)");
+    println!("  POST /v1/embeddings        (embed capability, role extension)");
+    println!("  POST /v1/rerank            (rerank capability)");
     println!("  GET  /v1/models            (live negotiated models + pricing)");
     println!("  GET  /usage                (SQLite daily/monthly usage)");
     println!("  GET  /quota                (provider rotation & quota status)");

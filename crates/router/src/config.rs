@@ -206,9 +206,32 @@ pub struct PoolEntry {
     pub explicit_model: bool,
     #[serde(default = "default_priority")]
     pub priority: u32,
+    /// Capability opt-ins beyond chat: "embed", "rerank" (oz
+    /// 2026-12-21). Empty = chat only (back-compat). A capability
+    /// absent here is never routed to this entry — that is the
+    /// nvidia embed activation gate: model pinned, flag off until
+    /// the endpoint is verified answering.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Embed model pin for this entry. Empty = adapter default.
+    #[serde(default)]
+    pub embed_model: String,
+    /// Rerank model pin for this entry. Empty = adapter default.
+    #[serde(default)]
+    pub rerank_model: String,
 }
 
 impl PoolEntry {
+    /// Capability gate: chat always; embed/rerank only when opted
+    /// in via `capabilities` in providers.toml.
+    pub fn supports_capability(&self, cap: &str) -> bool {
+        cap == "chat"
+            || self
+                .capabilities
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(cap))
+    }
+
     /// Is `model` on this entry known tool-call capable?
     pub fn model_supports_tools(&self, model: &str) -> bool {
         if !self.supports_tools {
@@ -447,6 +470,9 @@ pub fn generate_sample_config() -> RouterConfig {
                 explicit_timeout_secs: None,
                 explicit_model: false,
                 priority: 5,
+                capabilities: Vec::new(),
+                embed_model: String::new(),
+                rerank_model: String::new(),
             },
             PoolEntry {
                 name: "gemini".to_string(),
@@ -470,6 +496,9 @@ pub fn generate_sample_config() -> RouterConfig {
                 explicit_timeout_secs: None,
                 explicit_model: false,
                 priority: 10,
+                capabilities: Vec::new(),
+                embed_model: String::new(),
+                rerank_model: String::new(),
             },
             PoolEntry {
                 name: "openrouter".to_string(),
@@ -493,6 +522,9 @@ pub fn generate_sample_config() -> RouterConfig {
                 explicit_timeout_secs: None,
                 explicit_model: false,
                 priority: 20,
+                capabilities: Vec::new(),
+                embed_model: String::new(),
+                rerank_model: String::new(),
             },
             PoolEntry {
                 name: "groq".to_string(),
@@ -516,6 +548,9 @@ pub fn generate_sample_config() -> RouterConfig {
                 explicit_timeout_secs: None,
                 explicit_model: false,
                 priority: 30,
+                capabilities: Vec::new(),
+                embed_model: String::new(),
+                rerank_model: String::new(),
             },
         ],
     }

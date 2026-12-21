@@ -1,4 +1,5 @@
 pub mod capabilities;
+pub mod capability;
 pub mod ledger;
 pub mod negotiator;
 pub mod adapters;
@@ -19,4 +20,5 @@ pub use config::{
 pub use error::{ErrorAction, ProviderError};
 pub use health::{load_router_state, save_router_state, EntryHealth, RouterState};
 pub use ollama::{IntentClassification, OllamaRouter, TaskComplexity};
-pub use pool::PoolRouter;
+pub use pool::{PoolRouter, RoutedEmbed, RoutedRerank};
+pub use capability::{EmbedRequest, EmbedResponse, EmbedRole, RerankRequest, RerankResponse};
