@@ -1889,10 +1889,12 @@ state maps to snapshot/event fields, unknown renders as unknown, no color-only s
 (shape+label alongside), phone-width without horizontal scroll, keyboard reachable.\n\n\
 {vocabulary}\n\n\
 Current bundle (manifest + files) at v{version}:\n{bundle_json}\n\n\
-Produce the patched bundle as generation lines (preferred) or a full bundle JSON \
-{{manifest, files}}. Your workspace is read-only and you need no tools: do not run \
+Produce ONLY generation lines, exactly one component per line in id = Type(prop=value) \
+syntax, e.g. root = Panel(label=\"chat\", children=[floor]) and on the next line \
+floor = OfficeFloor(label=\"office\"). Every line must contain an equals sign; manifest-style \
+lines (view/surface/layout/input ...) are invalid and will be rejected. Your workspace is read-only and you need no tools: do not run \
 shell commands, do not write files, do not spawn children. Call the finish tool \
-exactly once with its summary containing ONLY the generation lines (or bundle JSON) \
+exactly once with its summary containing ONLY the generation lines \
 and nothing else — that summary is the harvest the operator proposes through \
 POST /api/views/{view_id}/patch/propose; a prose summary of what you would build \
 is a failed patch. You do not apply it yourself.",
