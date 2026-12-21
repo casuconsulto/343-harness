@@ -343,6 +343,11 @@ pub(crate) fn classify(method: &Method, path: &str) -> RouteAccess {
         (true, _, "/api/events/stream") => cap(Read),
         (true, _, "/api/approvals") => cap(Read),
         (true, _, "/api/grants") => cap(Read),
+        // Slice 4 accretion reads: registry/candidates/promotions
+        // are Read; every mutation below is OperatorOnly.
+        (true, _, "/api/registry") => cap(Read),
+        (true, _, "/api/providers/candidates") => cap(Read),
+        (true, _, "/api/promotions") => cap(Read),
         // Existing kernel commands (§5.4 command).
         (_, true, "/api/tasks") => cap(Command),
         (_, true, "/api/agent/turn") => cap(Command),
@@ -407,6 +412,20 @@ pub(crate) fn classify(method: &Method, path: &str) -> RouteAccess {
                 ["api", "processes", _] if get => cap(Read),
                 ["api", "processes", _, "input"] if post => cap(Command),
                 ["api", "processes", _, "kill"] if post => cap(Command),
+                // Slice 4 accretion: registry detail read;
+                // promote/revoke/rollback/probe/decide/deploy
+                // are operator-only, never view-satisfiable.
+                ["api", "registry", _, _] if get => cap(Read),
+                ["api", "registry", _, "promote"] => RouteAccess::OperatorOnly,
+                ["api", "registry", _, "revoke"] => RouteAccess::OperatorOnly,
+                ["api", "registry", _, "rollback"] => RouteAccess::OperatorOnly,
+                ["api", "providers", "candidates"] if post => RouteAccess::OperatorOnly,
+                ["api", "providers", "candidates", _, "probe"] => {
+                    RouteAccess::OperatorOnly
+                }
+                ["api", "promotions"] if post => RouteAccess::OperatorOnly,
+                ["api", "promotions", _, "decide"] => RouteAccess::OperatorOnly,
+                ["api", "deploy", "rollback"] => RouteAccess::OperatorOnly,
                 _ => RouteAccess::OperatorOnly,
             }
         }

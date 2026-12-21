@@ -14,6 +14,9 @@ use tools::registry::ToolRegistry;
 use ui::{print_banner, print_ledger_summary, print_pool_status};
 use uuid::Uuid;
 
+mod accretion;
+mod accretion_api;
+mod cli_accretion;
 mod cli_kernel;
 mod engine;
 mod kernel_api;
@@ -142,6 +145,26 @@ enum Commands {
         #[command(subcommand)]
         command: cli_kernel::ViewsCommands,
     },
+    /// Accretion registry: tools/skills/views/adapters/packs
+    Registry {
+        #[command(subcommand)]
+        command: cli_accretion::RegistryCommands,
+    },
+    /// Provider accretion candidates (disabled until promoted)
+    Provider {
+        #[command(subcommand)]
+        command: cli_accretion::ProviderCommands,
+    },
+    /// Promotion requests + gates (prod decide is oz-only)
+    Promote {
+        #[command(subcommand)]
+        command: cli_accretion::PromoteCommands,
+    },
+    /// Prod deploy rollback to the recorded target
+    Deploy {
+        #[command(subcommand)]
+        command: cli_accretion::DeployCommands,
+    },
 }
 
 fn known_secrets_from(
@@ -219,6 +242,11 @@ fn build_kernel(
             break;
         }
     }
+    // [accretion] cli load must not diverge from the kernel
+    // parse: validate the same file with the cli parser too, so
+    // a config one side accepts and the other rejects is a named
+    // startup error here, not a surprise at preview time.
+    let _accretion_config = accretion::load_accretion_config(config_path)?;
     Ok(kernel::Kernel::builder(router.clone())
         .config(kernel_config)
         .known_secrets(known_secrets)
@@ -447,6 +475,18 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Views { command } => {
             cli_kernel::run_views_command(command).await?;
+        }
+        Commands::Registry { command } => {
+            cli_accretion::run_registry_command(command).await?;
+        }
+        Commands::Provider { command } => {
+            cli_accretion::run_provider_command(command).await?;
+        }
+        Commands::Promote { command } => {
+            cli_accretion::run_promote_command(command).await?;
+        }
+        Commands::Deploy { command } => {
+            cli_accretion::run_deploy_command(command).await?;
         }
         Commands::Tui {
             session_id,

@@ -692,3 +692,35 @@ stopping http server, then awaited kernel shutdown` →
 `http server stopped (SIGTERM); running awaited kernel
 shutdown` → `kernel shutdown complete; exiting`, rc=0,
 typically under a second with a browser attached.
+
+## accretion defaults (slice 4, cli/api lane — oz can overturn)
+
+appended 2026-12-20 with the slice-4 lane C build; full
+surface in `docs/accretion.md`.
+
+- **prod decide is oz-only at every layer**: gate policy,
+  api operator-only classification, and the kernel store's
+  actor-surface check all refuse agent/view/policy, hotfix
+  included. no config exception exists.
+- **`auto_preview` defaults off**: dev → preview waits for oz
+  per request until oz enables the recorded policy switch;
+  when on, policy decisions record basis
+  `recorded_policy:auto_preview`.
+- **gates read the log**: test count parsed from
+  `test result:` lines, ≥ baseline or justified removals;
+  weakened tests and policy-surface diffs are flagged by
+  name, policy diffs need a separate request + oz review,
+  new deps need source + license.
+- **preview is a shadow or it does not spawn**: own home/
+  port/token/ledger copy; prod home/db/port/token refused by
+  name before spawn; verification steps recorded, SIGTERM
+  stop bounded.
+- **deploy execution is operator-only guarded** (oz surface +
+  recorded rollback target + confirmation naming the
+  artifact); checklist evidence is recorded, tests never
+  execute a prod deploy. deploy records are file-backed
+  (`accretion-deploys.json`) until a kernel deploys table
+  lands.
+- **`[accretion]` loads cannot diverge**: cli and kernel
+  parse the same closed key set with the same defaults and
+  named errors; cli validates at serve/ui startup.

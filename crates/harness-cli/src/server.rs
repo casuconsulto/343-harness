@@ -1,3 +1,4 @@
+use crate::accretion_api;
 use crate::kernel_api;
 use crate::views_api;
 use agy_session::discovery::list_agy_sessions;
@@ -1624,6 +1625,49 @@ pub async fn run_server(
         .route(
             "/api/views/{view_id}/export",
             get(views_api::handle_view_export),
+        )
+        // Slice 4 accretion: registry / candidates / promotions
+        // (spec §11). Reads are Read capability for view
+        // sessions; promote/revoke/probe/decide/deploy are
+        // OperatorOnly (views_api::classify).
+        .route("/api/registry", get(accretion_api::handle_list_registry))
+        .route(
+            "/api/registry/{kind}/{name}",
+            get(accretion_api::handle_get_registry_artifact),
+        )
+        .route(
+            "/api/registry/{id}/promote",
+            post(accretion_api::handle_promote_registry),
+        )
+        .route(
+            "/api/registry/{id}/revoke",
+            post(accretion_api::handle_revoke_registry),
+        )
+        .route(
+            "/api/registry/{id}/rollback",
+            post(accretion_api::handle_rollback_registry),
+        )
+        .route(
+            "/api/providers/candidates",
+            get(accretion_api::handle_list_candidates)
+                .post(accretion_api::handle_add_candidate),
+        )
+        .route(
+            "/api/providers/candidates/{name}/probe",
+            post(accretion_api::handle_probe_candidate),
+        )
+        .route(
+            "/api/promotions",
+            get(accretion_api::handle_list_promotions)
+                .post(accretion_api::handle_create_promotion),
+        )
+        .route(
+            "/api/promotions/{id}/decide",
+            post(accretion_api::handle_decide_promotion),
+        )
+        .route(
+            "/api/deploy/rollback",
+            post(accretion_api::handle_deploy_rollback),
         )
         // View-session capability gate on every route (existing
         // kernel routes included); operator/anonymous pass

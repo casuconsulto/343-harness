@@ -575,7 +575,7 @@ pub(crate) fn decide_body(
 /// Percent-encode one path/query segment (ids and statuses are
 /// normally tame; this keeps a stray slash/space from changing the
 /// request shape).
-fn seg(raw: &str) -> String {
+pub(crate) fn seg(raw: &str) -> String {
     let mut out = String::new();
     for byte in raw.bytes() {
         match byte {
@@ -588,11 +588,11 @@ fn seg(raw: &str) -> String {
     out
 }
 
-async fn daemon_request(method: &str, path: &str, body: Option<Value>) -> anyhow::Result<Value> {
+pub(crate) async fn daemon_request(method: &str, path: &str, body: Option<Value>) -> anyhow::Result<Value> {
     daemon_request_keyed(method, path, body, None).await
 }
 
-async fn daemon_request_keyed(
+pub(crate) async fn daemon_request_keyed(
     method: &str,
     path: &str,
     body: Option<Value>,
@@ -629,7 +629,7 @@ async fn daemon_request_keyed(
     Ok(value)
 }
 
-fn print_json(value: &Value) {
+pub(crate) fn print_json(value: &Value) {
     println!(
         "{}",
         serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
@@ -638,7 +638,7 @@ fn print_json(value: &Value) {
 
 /// Print a mutation response with the idempotency key that was
 /// sent, so the exact command can be replayed safely.
-fn print_keyed(mut value: Value, key: &str) {
+pub(crate) fn print_keyed(mut value: Value, key: &str) {
     if let Some(obj) = value.as_object_mut() {
         obj.entry("idempotency_key".to_string())
             .or_insert_with(|| json!(key));
@@ -651,7 +651,7 @@ fn print_keyed(mut value: Value, key: &str) {
 /// inspect, and creating them would make "read-only" a lie (lows).
 /// Opens through the store's read-only api; the existence guard
 /// keeps the error honest when there is no state yet.
-fn direct_store() -> anyhow::Result<kernel::ReadOnlyStore> {
+pub(crate) fn direct_store() -> anyhow::Result<kernel::ReadOnlyStore> {
     let home = kernel::store::resolve_state_home();
     let db = home.join("kernel.sqlite3");
     if !db.is_file() {

@@ -1,0 +1,179 @@
+# self-building accretion (slice 4, cli/api surface)
+
+spec: `slice-4-self-building-and-roadmap-spec-2026-12-20.md`
+§§5.3–5.6, 10, 11, 13. this doc covers lane C: promotion
+gates, the preview shadow manager, the §11 api/cli, and the
+`[accretion]` config load. registry/candidate/promotion state
+lives in the kernel store tables (kernel lane); probe/benchmark
+evidence machinery lives in the router lane
+(`router::accretion`).
+
+## invariants, mechanized
+
+- **prod promotion is oz's, unconditionally** — hotfix
+  included. agent/view/policy actors are refused by name
+  (`prod_promotion_oz_only`) in the gate policy
+  (`accretion::authorize_promotion`), at the api surface
+  (operator-only routes, view sessions classified
+  `OperatorOnly`), and again in the kernel store by actor
+  surface. there is no config switch for this.
+- **dev → preview may be policy-approved**: `[accretion]
+  auto_preview` (default **off**). when on, a gates-passing
+  dev→preview promotion request is decided immediately with
+  basis `recorded_policy:auto_preview`; when off it waits for
+  oz per request. views never promote anything.
+- **rollback target before execution**: every promotion
+  records its rollback target (prior version/channel, plus
+  binary hash / db backup when supplied) before the channel
+  moves. a promotion without one refuses; a rollback with no
+  recorded target is an operator incident, not a command.
+- **the harness cannot approve its own homework**: gate 4
+  requires an independent reviewer (reviewer ≠ author) with an
+  approval verdict artifact.
+
+## promotion gates (§5.3)
+
+`accretion::evaluate_gates` reads evidence supplied with the
+request and trusts none of it implicitly:
+
+1. **build** — ok + sha256 binary hash recorded.
+2. **tests** — full-suite count **parsed from the run log**
+   (`test result:` lines summed), never the exit code alone;
+   failing tests inside a green log fail the gate. count must
+   be ≥ baseline unless removed tests carry named
+   justification covering the shortfall.
+3. **lint/format** — fmt + clippy evidence; new warnings are
+   named in the report (`flagged`, not hidden, not failing).
+4. **diff review** — independent reviewer + approval verdict;
+   weakened tests (assertions removed without replacement,
+   `#[ignore]` added, `#[should_panic]` removed, test fns
+   removed, `assert!(true)` replacements) are flagged per
+   file and fail without per-test justification.
+5. **migration** — schema/config/event-shape paths
+   (store.rs, config.rs, migrations, schema, events) require
+   the migration named with downgrade behavior + the backup
+   rollback restores.
+6. **provider quirk** — adapter/negotiator/roundtrip paths
+   require quirk contract evidence passing.
+7. **policy + supply chain (§§5.6, 10)** — policy-surface
+   diffs (`policy.rs`, grant, redaction, approval, protected,
+   promotion/accretion, deploy paths) require a **separate
+   request** (`separate_policy_request`) **and recorded oz
+   review**. new dependencies detected in the diff
+   (Cargo.lock `[[package]]`, Cargo.toml dep lines) must be
+   named with source + license; undeclared ones fail by name.
+
+a promotion request is created **only when every gate
+passes**; failing gates return 422 with the full named report
+and create nothing.
+
+## preview shadow (§5.4)
+
+`accretion::spawn_preview` / `verify_preview`: the candidate
+binary runs as a shadow with its own `HARNESS_HOME`, loopback
+port, token, and ledger **copy**. spec validation refuses, by
+name, before spawn: preview home overlapping prod home (either
+direction), preview db = prod db, preview port = prod port,
+preview token = prod token or empty. verification steps are
+recorded on the handle: ledger copy, spawn, health, models,
+stateless completion, one kernel task against a scratch repo
+(`skipped_named` when none configured — never silently
+absent), sse attach, SIGTERM bounded stop (kill only past the
+bound, recorded as failed). failures are named, not retried
+creatively.
+
+## deploy checklist + rollback (§§5.4–5.5)
+
+prod approval of a deploy-kind request records the checklist
+as evidence steps (rollback target recorded, preflight
+config names-only, before-state, timestamped backups,
+hash-matched swap, single first start, health/models/usage/
+quota, real task demo when kernel behavior changed, journal
+secret scan) in `accretion-deploys.json` in the state home.
+**execution is operator-only and guarded**: oz surface,
+recorded rollback target, and a confirmation naming the
+artifact are all required before a deploy record exists; the
+binary swap itself is the operator's deploy machinery, never
+an agent surface and never exercised by tests.
+`harness deploy rollback` returns the recorded target + the
+operator commands (restore prior binary/backups, move kernel
+home aside named never deleted, restore db backup before the
+prior binary when a migration rode along) and marks the
+deploy rolled back. registry rollback
+(`harness registry rollback` / `harness promote rollback`)
+goes through the kernel store's recorded promotion history.
+
+hook for the kernel lane: a `deploys` table with the
+`DeployRecord` shape replaces the file backend; nothing else
+changes.
+
+## api (§11)
+
+- `GET /api/registry` (`?kind=&channel=`), `GET
+  /api/registry/{kind}/{name}` — Read capability.
+- `POST /api/registry/{id}/promote|revoke|rollback` —
+  OperatorOnly.
+- `GET /api/providers/candidates` — Read. `POST
+  /api/providers/candidates` (add, disabled/absent from
+  rotation), `POST /api/providers/candidates/{name}/probe`
+  (router probe suite; report recorded as a kernel artifact,
+  state candidate→probing→probed, failure returns to
+  candidate with evidence) — OperatorOnly.
+- `GET /api/promotions` — Read. `POST /api/promotions`
+  (create; gates first; view sessions refused), `POST
+  /api/promotions/{id}/decide` — OperatorOnly.
+- `POST /api/deploy/rollback` — OperatorOnly.
+
+mutating calls take `Idempotency-Key`; **replay is checked
+before state guards**, so a retry returns the original record
+(`replayed: true`) instead of 409ing on the moved channel.
+privileged fields (`actor`, `decided_by`, `state`, `tier`,
+secret values, …) and unknown fields are rejected by name.
+candidate definitions carry env-var names only; literal key
+fields are privileged-rejected, key values in env-name fields
+fail definition validation. tier is never set by probe:
+benchmark evidence or recorded oz override only (§6.3).
+
+view-session classification (`views_api::classify`): registry/
+candidate/promotion reads = `Read`; promote/revoke/rollback/
+probe/decide/deploy = `OperatorOnly`, unsatisfiable by any
+view capability set.
+
+## cli (§11)
+
+```
+harness registry list|show|promote|revoke|rollback [--direct]
+harness provider candidate add|probe|list [--direct]
+harness promote request|list|decide|rollback [--direct]
+harness deploy rollback
+```
+
+mutations go through the daemon with idempotency keys
+(generated + printed when omitted); `--direct` is read-only
+store inspection of the registry tables. `promote request`
+takes gates evidence (and optionally a manifest) as JSON
+files.
+
+## [accretion] config
+
+closed key set, same shape/defaults/named errors as the
+kernel lane's parse (cli validates at serve/ui startup so the
+two loads cannot diverge silently):
+
+```toml
+[accretion]
+preview_port = 18085          # 1..=65535; unset = free port
+preview_home = "/path/prev"   # default "<prod home>-preview"
+auto_preview = false          # policy switch, default off
+benchmark_pack = "pack/bench@1.0.0"
+# kernel-lane keys, accepted + validated identically:
+protected_paths = ["/srv/live"]
+harness_repo_remote = "…"
+harness_repo_key = "…"
+live_binary_path = "…"        # + live_checkout/unit/providers/
+                              #   env/home/ledger/kernel_db paths
+```
+
+unknown/duplicate keys and wrong-typed values are named
+startup errors. `benchmark_pack` must be a registry ref;
+secret-shaped values are refused.
