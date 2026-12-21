@@ -2616,7 +2616,7 @@ pub(crate) fn builtin_chat_bundle() -> ViewBundle {
         })
         .unwrap_or_default();
     // Components from the shipped structure lines
-    // (thread/providers/compose under one root), in kernel
+    // (thread/compose under one root; no pinned providers surface), in kernel
     // vocabulary types. The structure block itself also rides
     // in the inlined html, where chat.js parses it at runtime
     // and a structure patch can replace it in place.
@@ -2652,7 +2652,7 @@ pub(crate) fn builtin_chat_bundle() -> ViewBundle {
                 "panel",
                 "base conversational interface",
                 &[],
-                &["thread", "providers", "compose"],
+                &["thread", "compose"],
             ),
             component(
                 "thread",
@@ -2661,7 +2661,6 @@ pub(crate) fn builtin_chat_bundle() -> ViewBundle {
                 &["tasks", "runs", "approvals"],
                 &[],
             ),
-            component("providers", "provider-strip", "providers", &["runs"], &[]),
             component("compose", "message-box", "compose", &["runs"], &[]),
         ],
         skin: json!({}),
@@ -3475,7 +3474,7 @@ mod tests {
             .collect();
         assert_eq!(
             types,
-            vec!["panel", "chat-thread", "provider-strip", "message-box"]
+            vec!["panel", "chat-thread", "message-box"]
         );
         // Single self-contained index.html with the shipped
         // chat markers and inlined shared code; no asset refs
@@ -3495,6 +3494,8 @@ mod tests {
             assert!(html.contains(marker), "builtin bundle missing {marker}");
         }
         for forbidden in [
+            "chat-bar",
+            "surface providers",
             "src=\"/views/",
             "href=\"/views/",
             "http://",

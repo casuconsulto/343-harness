@@ -43,7 +43,6 @@
   var approvalUi = {};   // approval_id -> {choice, stage} — survives patches
   var notices = [];
   var selectedCubicle = {}; // surface id -> run_id/task_id
-  var promoting = null;     // surface id awaiting a view slug
   var gotState = false;
 
   var $ = function (id) { return document.getElementById(id); };
@@ -627,37 +626,7 @@
         viewState.expanded = instance.id; sendViewState(); render();
       }));
     }
-    var pinned = viewState.pinned.indexOf(instance.id) !== -1;
-    head.appendChild(btn(pinned ? 'unpin' : 'pin to rail', function () {
-      if (pinned) {
-        viewState.pinned = viewState.pinned.filter(function (id) {
-          return id !== instance.id;
-        });
-      } else viewState.pinned.push(instance.id);
-      sendViewState(); render();
-    }));
-    if (!inert()) {
-      head.appendChild(btn('promote to view…', function () {
-        promoting = instance.id; render();
-      }));
-    }
     section.appendChild(head);
-    if (promoting === instance.id) {
-      var row = el('div', 'command-row');
-      var slug = document.createElement('input');
-      slug.value = instance.component.replace(/[^a-z0-9-]/g, '-') + '-view';
-      slug.setAttribute('aria-label', 'new view id');
-      slug.setAttribute('data-focus-key', 'promote:' + instance.id);
-      row.appendChild(slug);
-      row.appendChild(btn('promote', function () {
-        sendIntent({ kind: 'surface.promote', surface_id: instance.id,
-          view_id: slug.value, component: instance.component,
-          title: instance.title || instance.component });
-        promoting = null; render();
-      }));
-      row.appendChild(btn('cancel', function () { promoting = null; render(); }));
-      section.appendChild(row);
-    }
     section.appendChild(renderComponent(instance));
     return section;
   }
@@ -726,6 +695,46 @@
   function buildInputLayer() {
     var footer = $('input-layer');
     footer.innerHTML = '';
+    input.modeTouched = false;
+    input.panelOpen = false;
+
+    input.attachments = [];
+    input.attachmentRow = el('div', 'attachments');
+    footer.appendChild(input.attachmentRow);
+    input.secretWarn = el('div', 'secret-warn');
+    input.secretWarn.hidden = true;
+    footer.appendChild(input.secretWarn);
+
+    /* default surface: one input + send + one discreet expandable.
+     * everything else (modes, target, command, dictate, attach,
+     * @file, routing) lives in the panel. */
+    var compose = el('div', 'compose-row');
+    input.text = document.createElement('textarea');
+    input.text.rows = 2;
+    input.text.placeholder = 'describe a task or a view…';
+    input.text.setAttribute('aria-label', 'compose');
+    input.text.addEventListener('input', updateRouting);
+    input.text.addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') submitInput();
+    });
+    compose.appendChild(input.text);
+    input.send = btn('send', submitInput);
+    compose.appendChild(input.send);
+    input.panelToggle = btn('⋯', function () {
+      input.panelOpen = !input.panelOpen;
+      input.panel.hidden = !input.panelOpen;
+      input.panelToggle.setAttribute('aria-expanded',
+        String(input.panelOpen));
+    }, { 'aria-label': 'more input options', 'aria-expanded': 'false' });
+    compose.appendChild(input.panelToggle);
+    footer.appendChild(compose);
+
+    input.panel = el('div', 'input-panel');
+    input.panel.hidden = true;
+    footer.appendChild(input.panel);
+
+    input.seqStatus = el('div', 'muted', '');
+    input.panel.appendChild(input.seqStatus);
 
     var modeRow = el('div', 'mode-row');
     modeRow.setAttribute('role', 'radiogroup');
@@ -736,8 +745,10 @@
       var label = el('label');
       var radio = document.createElement('input');
       radio.type = 'radio'; radio.name = 'input-mode'; radio.value = pair[0];
-      if (pair[0] === 'message') radio.checked = true;
-      radio.addEventListener('change', updateRouting);
+      if (pair[0] === 'task') radio.checked = true;
+      radio.addEventListener('change', function () {
+        input.modeTouched = true; updateRouting();
+      });
       label.appendChild(radio);
       label.appendChild(document.createTextNode(' ' + pair[1]));
       modeRow.appendChild(label);
@@ -748,7 +759,7 @@
     input.targetRun.setAttribute('aria-label', 'target run');
     runLabel.appendChild(input.targetRun);
     modeRow.appendChild(runLabel);
-    footer.appendChild(modeRow);
+    input.panel.appendChild(modeRow);
 
     input.commandRow = el('div', 'command-row');
     input.commandRow.hidden = true;
@@ -768,28 +779,9 @@
     input.commandRow.appendChild(el('span', null, 'command:'));
     input.commandRow.appendChild(input.command);
     input.commandRow.appendChild(input.commandTarget);
-    footer.appendChild(input.commandRow);
+    input.panel.appendChild(input.commandRow);
 
-    input.attachments = [];
-    input.attachmentRow = el('div', 'attachments');
-    footer.appendChild(input.attachmentRow);
-    input.secretWarn = el('div', 'secret-warn');
-    input.secretWarn.hidden = true;
-    footer.appendChild(input.secretWarn);
-
-    var compose = el('div', 'compose-row');
-    input.text = document.createElement('textarea');
-    input.text.rows = 3;
-    input.text.placeholder =
-      'message, task, or view description… prefixes: /task /patch /cancel <run>';
-    input.text.setAttribute('aria-label', 'compose');
-    input.text.addEventListener('input', updateRouting);
-    input.text.addEventListener('keydown', function (e) {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') submitInput();
-    });
-    compose.appendChild(input.text);
-
-    var tools = el('div');
+    var tools = el('div', 'command-row');
     input.voiceBtn = btn('🎙 dictate', startDictation);
     var Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!Speech) {
@@ -811,8 +803,7 @@
     });
     fileLabel.appendChild(input.file);
     tools.appendChild(fileLabel);
-    compose.appendChild(tools);
-    footer.appendChild(compose);
+    input.panel.appendChild(tools);
 
     var mentionRow = el('div', 'command-row');
     input.mention = document.createElement('input');
@@ -825,17 +816,13 @@
       addAttachment({ name: path, path: path, kind: 'mention' });
       input.mention.value = '';
     }));
-    footer.appendChild(mentionRow);
+    input.panel.appendChild(mentionRow);
 
     input.routing = el('div', 'routing', '');
     input.routing.setAttribute('role', 'status');
-    footer.appendChild(input.routing);
-
-    var sendRow = el('div', 'command-row');
-    input.send = btn('send', submitInput);
-    sendRow.appendChild(input.send);
-    sendRow.appendChild(el('span', 'muted', 'ctrl+enter sends'));
-    footer.appendChild(sendRow);
+    input.panel.appendChild(input.routing);
+    input.panel.appendChild(el('div', 'muted',
+      'ctrl+enter sends · prefixes: /task /patch /cancel <run>'));
     updateRouting();
   }
 
@@ -920,6 +907,14 @@
           cancel: 'run.cancel', resume: 'run.resume' }[prefix[1]],
         text: text.slice(prefix[0].length) };
     }
+    if (!input.modeTouched) {
+      /* genesis default: plain text starts a task; once a run is
+       * live, plain text messages it. explicit mode/prefix wins. */
+      var live = input.targetRun && input.targetRun.value;
+      return live
+        ? { via: 'live run', text: text, kind: 'message.send' }
+        : { via: 'new task', text: text, kind: 'task.create' };
+    }
     var mode = currentMode();
     return { via: 'mode: ' + mode, text: text,
       kind: { message: 'message.send', task: 'task.create',
@@ -929,9 +924,13 @@
   function updateRouting() {
     if (!input.routing) return;
     var r = routing();
-    input.commandRow.hidden = currentMode() !== 'command';
+    input.commandRow.hidden = !(input.modeTouched && currentMode() === 'command');
     var target = r.kind === 'message.send'
       ? ' → run ' + (input.targetRun.value || '(none selected)') : '';
+    if (input.text) {
+      input.text.placeholder = r.kind === 'message.send'
+        ? 'message the live run…' : 'describe a task or a view…';
+    }
     input.routing.textContent = inert()
       ? '◐ ' + inertReason() + ' — input disabled'
       : 'will send: ' + r.kind + target + ' (' + r.via + ')';
@@ -1034,9 +1033,11 @@
       document.body.scrollHeight - 80;
     var scrollY = window.scrollY;
 
-    $('chat-seq').textContent = 'seq ' + state.seq +
-      (flags.static ? ' · static' : flags.preview ? ' · preview'
-        : flags.readOnly ? ' · replay' : ' · live');
+    if (input.seqStatus) {
+      input.seqStatus.textContent = 'chat · seq ' + state.seq +
+        (flags.static ? ' · static' : flags.preview ? ' · preview'
+          : flags.readOnly ? ' · replay' : ' · live');
+    }
     $('readonly-banner').classList.toggle('show', flags.readOnly && !flags.static);
     if (flags.readOnly) {
       $('readonly-banner').textContent =
@@ -1100,28 +1101,6 @@
     });
   }
   setInterval(updateExpiryLabels, 1000);
-
-  /* ---- add-surface picker: generated surfaces inline (§6.8) ---- */
-  function buildSurfacePicker() {
-    var select = $('add-surface');
-    Object.keys(Vocab.COMPONENTS).sort().forEach(function (name) {
-      if (name === 'chat-thread' || name === 'message-box') return;
-      var opt = el('option', null, name);
-      opt.value = name;
-      select.appendChild(opt);
-    });
-    select.addEventListener('change', function () {
-      if (!select.value) return;
-      var id = 'local-' + select.value + '-' +
-        ((viewState.localSurfaces || []).length + 1);
-      viewState.localSurfaces = viewState.localSurfaces || [];
-      viewState.localSurfaces.push({ id: id, component: select.value,
-        title: select.value, props: {} });
-      select.value = '';
-      sendViewState();
-      render();
-    });
-  }
 
   /* ---- patch application (§6.2): structure/skin in place ---- */
   function applyPatch(msg) {
@@ -1234,7 +1213,6 @@
 
   /* ---- boot: static export, shell, or standalone ---- */
   buildInputLayer();
-  buildSurfacePicker();
   if (window.__HARNESS_STATIC__) {
     var frozen = window.__HARNESS_STATIC__;
     flags.static = true;

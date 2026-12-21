@@ -2898,6 +2898,12 @@ impl KernelStore {
         max_bytes: usize,
     ) -> StoreResult<ViewRecord> {
         self.ensure_writable()?;
+        // Pin policy: an operator-patched pin survives a binary
+        // upgrade; a pin still on a builtin-authored version moves
+        // to the new builtin, or shipped ui fixes would register
+        // silently behind the old pin and never reach the operator
+        // (the "is it cached?" failure). Cache-busting is the pin.
+        let mut move_pin = false;
         {
             let conn = self.lock();
             if let Some(existing) = conn
@@ -2920,9 +2926,19 @@ impl KernelStore {
                 {
                     return Ok(existing);
                 }
+                if let Some(pinned) = existing.pinned_version {
+                    let pinned_author: Option<String> = conn
+                        .query_row(
+                            "SELECT author FROM view_versions WHERE view_id = ?1 AND version = ?2",
+                            params![existing.view_id, pinned],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    move_pin = pinned_author.as_deref() == Some("builtin");
+                }
             }
         }
-        self.register_view_inner(bundle, "builtin", false, true, false, max_bytes)
+        self.register_view_inner(bundle, "builtin", move_pin, true, false, max_bytes)
     }
 
     fn register_view_inner(
@@ -4352,6 +4368,26 @@ mod tests {
             Some(2),
             "upgrade must not steal the pin"
         );
+    }
+
+    #[test]
+    fn builtin_upgrade_moves_builtin_pin() {
+        let (_home, store) = open_store("builtin-pin-move");
+        let mut builtin = chat_bundle(&["read", "command", "approve"]);
+        builtin.manifest.author = "builtin".to_string();
+        let first = store
+            .ensure_builtin_view(&builtin, DEFAULT_MAX_BUNDLE_BYTES)
+            .unwrap();
+        assert_eq!(first.pinned_version, Some(1));
+        // Shipped ui fix in a new binary: pin still on the old
+        // builtin version, so it moves — reload gets the new bundle.
+        let mut newer = builtin.clone();
+        newer.skin = json!({"density": "minimal"});
+        let upgraded = store
+            .ensure_builtin_view(&newer, DEFAULT_MAX_BUNDLE_BYTES)
+            .unwrap();
+        assert_eq!(upgraded.latest_version, 2);
+        assert_eq!(upgraded.pinned_version, Some(2));
     }
 
     #[test]
