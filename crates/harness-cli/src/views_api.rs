@@ -2282,11 +2282,12 @@ pub(crate) async fn handle_view_rollback(
             }
         }
     };
-    match state
-        .kernel
-        .owner_store()
-        .rollback_view(&view_id, to_version, &principal.provenance(), confirm)
-    {
+    match state.kernel.owner_store().rollback_view(
+        &view_id,
+        to_version,
+        &principal.provenance(),
+        confirm,
+    ) {
         Ok(record) => {
             let mut resp =
                 Json(redacted_json(&state, json!({ "view": to_json(&record) }))).into_response();
@@ -3020,7 +3021,12 @@ mod tests {
             .unwrap();
         assert!(chat_v2 > 1);
         ensure_builtin_chat(&state).unwrap();
-        let record = state.kernel.owner_store().get_view("chat").unwrap().unwrap();
+        let record = state
+            .kernel
+            .owner_store()
+            .get_view("chat")
+            .unwrap()
+            .unwrap();
         assert_eq!(
             record.pinned_version,
             Some(chat_v2),
@@ -3345,7 +3351,12 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{value}");
         let task_id = value["task_id"].as_str().unwrap().to_string();
-        let task = state.kernel.owner_store().get_task(&task_id).unwrap().unwrap();
+        let task = state
+            .kernel
+            .owner_store()
+            .get_task(&task_id)
+            .unwrap()
+            .unwrap();
         assert!(
             task.prompt.contains("add a budget panel"),
             "brief carries description"
@@ -3421,7 +3432,12 @@ mod tests {
         };
         let state = test_state_with(None, cfg);
         ensure_builtin_chat(&state).unwrap();
-        assert!(state.kernel.owner_store().list_views(true).unwrap().is_empty());
+        assert!(state
+            .kernel
+            .owner_store()
+            .list_views(true)
+            .unwrap()
+            .is_empty());
         let (status, _, value) = body_json(
             handle_list_views(
                 State(state.clone()),

@@ -1239,7 +1239,7 @@ pub fn promotion_surface_requires_token(method: &str, path: &str) -> bool {
 /// ref, the protected-path registry, and the harness repo
 /// identity. Closed key set, same discipline as `[kernel]`:
 /// unknown keys are named startup errors.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccretionConfig {
     pub preview_port: Option<u16>,
     pub preview_home: Option<String>,
@@ -1263,28 +1263,6 @@ pub struct AccretionConfig {
     pub live_home_path: Option<String>,
     pub live_ledger_path: Option<String>,
     pub live_kernel_db_path: Option<String>,
-}
-
-impl Default for AccretionConfig {
-    fn default() -> Self {
-        Self {
-            preview_port: None,
-            preview_home: None,
-            auto_preview: false,
-            benchmark_pack: None,
-            protected_paths: Vec::new(),
-            harness_repo_remote: None,
-            harness_repo_key: None,
-            live_binary_path: None,
-            live_checkout_path: None,
-            live_unit_path: None,
-            live_providers_path: None,
-            live_env_path: None,
-            live_home_path: None,
-            live_ledger_path: None,
-            live_kernel_db_path: None,
-        }
-    }
 }
 
 impl AccretionConfig {
@@ -1319,10 +1297,11 @@ impl AccretionConfig {
             &self.live_home_path,
             &self.live_ledger_path,
             &self.live_kernel_db_path,
-        ] {
-            if let Some(path) = live {
-                push(path);
-            }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            push(live);
         }
         paths
     }
@@ -1700,8 +1679,10 @@ impl KernelConfig {
         let value: toml::Value = text
             .parse()
             .map_err(|e| format!("kernel config invalid: toml parse failed: {e}"))?;
-        let mut cfg = Self::default();
-        cfg.accretion = AccretionConfig::from_toml_value(&value)?;
+        let mut cfg = Self {
+            accretion: AccretionConfig::from_toml_value(&value)?,
+            ..Self::default()
+        };
         let Some(kernel_value) = value.get("kernel") else {
             cfg.validate()?;
             return Ok(cfg);
@@ -2247,8 +2228,10 @@ mod kernel_config_tests {
         }
         // Seeding fills only unset live_* fields from resolved
         // runtime paths; explicit config wins.
-        let mut cfg = AccretionConfig::default();
-        cfg.live_binary_path = Some("/opt/live/harness".into());
+        let mut cfg = AccretionConfig {
+            live_binary_path: Some("/opt/live/harness".into()),
+            ..AccretionConfig::default()
+        };
         let home = std::path::PathBuf::from("/srv/harness-home");
         cfg.seed_defaults(
             Some(&home),

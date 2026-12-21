@@ -387,17 +387,12 @@ fn partial_v4_wrong_shape_refuses_without_adoption() {
     assert_eq!(versions(&home), vec![1, 2, 3]);
 }
 
-/// Known residual from the slice-4 review (mediums, migration
-/// coverage): partial-v4 verification only triggers when
-/// `registry_artifacts` exists. A partial shape where that one
-/// table is absent but another v4 table is wrong-shaped is
-/// adopted via `CREATE TABLE IF NOT EXISTS` without verifying
-/// the wrong-shaped table. Desired: verify every v4 object
-/// whenever any v4 object (or a missing v4 row over a v3 DB
-/// with v4 debris) is present. Un-ignore when the store lane
-/// widens the trigger; run with `-- --ignored` to check.
+/// Partial-v4 verification triggers on ANY v4 object, not
+/// just `registry_artifacts`: a partial shape missing that
+/// table but carrying a wrong-shaped sibling refuses instead
+/// of being adopted unverified via `CREATE TABLE IF NOT
+/// EXISTS` (finishing-lane fix, pinned live).
 #[test]
-#[ignore = "slice4 review residual: partial-v4 verify trigger is registry_artifacts-only"]
 fn partial_v4_wrong_shape_without_registry_artifacts_refuses() {
     let home = fresh_closed("partial-v4-no-registry-table");
     sql(

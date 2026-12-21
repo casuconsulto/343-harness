@@ -20,6 +20,12 @@
 //! the state home (accretion::DeployState) until a kernel
 //! deploys table exists.
 
+// Err is axum `Response` (>=128 bytes) returned by value, the
+// same handler-error shape as kernel_api/views_api; boxing it
+// here alone would diverge from the rest of the api layer for
+// no runtime gain on these cold operator paths.
+#![allow(clippy::result_large_err)]
+
 use crate::accretion::{
     deploy_rollback, evaluate_gates, execute_deploy_promotion, load_accretion_config, sha256_file,
     spawn_preview, verify_preview, Actor, ActorKind, Channel as CliChannel, GateInput,
@@ -108,9 +114,7 @@ fn require_operator(
     headers: &HeaderMap,
     action: &str,
 ) -> Result<Actor, Response> {
-    if let Err(resp) = check_auth(headers, &state.api_token) {
-        return Err(resp);
-    }
+    check_auth(headers, &state.api_token)?;
     let actor = actor_from_principal(&principal_from_headers(state, headers));
     if actor.oz_surface() {
         Ok(actor)
@@ -172,9 +176,7 @@ fn live_pool_envs(state: &AppState) -> Vec<(String, Vec<String>)> {
 }
 
 fn require_read(state: &AppState, headers: &HeaderMap) -> Result<Actor, Response> {
-    if let Err(resp) = check_auth(headers, &state.api_token) {
-        return Err(resp);
-    }
+    check_auth(headers, &state.api_token)?;
     Ok(actor_from_principal(&principal_from_headers(
         state, headers,
     )))
@@ -688,13 +690,7 @@ pub async fn handle_promote_registry(
             "channel": a.channel,
         })
     });
-    match store.promote_artifact(
-        &kernel_actor(&actor),
-        &id,
-        to,
-        None,
-        rollback_target,
-    ) {
+    match store.promote_artifact(&kernel_actor(&actor), &id, to, None, rollback_target) {
         Ok(artifact) => record_result(
             &state,
             &headers,
@@ -1501,7 +1497,7 @@ fn decode_payload_b64(text: &str) -> Result<Vec<u8>, String> {
         }
     }
     let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if clean.is_empty() || clean.len() % 4 != 0 {
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
         return Err("payload_b64 must be non-empty base64".to_string());
     }
     let mut out = Vec::with_capacity(clean.len() / 4 * 3);
@@ -2289,10 +2285,14 @@ pub async fn handle_create_promotion(
 
 /// Apply a decision after ALL prevalidation (confirm, kind
 /// binding, evidence, preview verification) has passed in the
-/// caller. Exactly one target moves, matching kind; deploy
-/// record is created before the channel move so a failed move
-/// leaves an awaiting record, never a moved-but-unrecorded
-/// artifact. Request is marked decided last.
+/// caller. The channel move and the request's decided state
+/// commit in ONE store transaction
+/// (`decide_and_apply_promotion_request`): no moved-but-
+/// pending window. Residual outside that transaction, by
+/// nature: the deploy-kind file record is created first (a
+/// failed transaction leaves an awaiting deploy record, the
+/// request pending, the artifact unmoved — retryable), and
+/// preview verification runs before, as evidence.
 fn apply_decision(
     state: &AppState,
     actor: &Actor,
@@ -2342,60 +2342,9 @@ fn apply_decision(
             );
             deploy_json = serde_json::to_value(&deploy).unwrap_or(json!({}));
         }
-        match request.kind.as_str() {
-            "deploy" | "artifact" => {
-                let artifact_id = request.artifact_id.as_deref().unwrap();
-                let to = kernel::Channel::parse(to_raw).ok_or_else(|| {
-                    api_error(
-                        state,
-                        StatusCode::CONFLICT,
-                        "invalid_channel",
-                        format!("stored target channel '{to_raw}' is invalid"),
-                        json!({}),
-                    )
-                })?;
-                store
-                    .promote_artifact(
-                        &kernel_actor(actor),
-                        artifact_id,
-                        to,
-                        None,
-                        Some(request.rollback_target.clone()),
-                    )
-                    .map_err(|e| store_error(state, e))?;
-            }
-            "provider" => {
-                let candidate_name = request.provider_entry_name.as_deref().unwrap();
-                let to_state = match to_raw {
-                    "preview" => kernel::ProviderCandidateState::Preview,
-                    "prod" => kernel::ProviderCandidateState::Prod,
-                    _ => {
-                        return Err(api_error(
-                            state,
-                            StatusCode::CONFLICT,
-                            "invalid_channel",
-                            format!("provider target channel '{to_raw}' is invalid"),
-                            json!({}),
-                        ))
-                    }
-                };
-                store
-                    .update_provider_candidate(
-                        &kernel_actor(actor),
-                        candidate_name,
-                        Some(to_state),
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .map_err(|e| store_error(state, e))?;
-            }
-            _ => unreachable!("binding validated"),
-        }
     }
     let decided = store
-        .decide_promotion_request(&kernel_actor(actor), &request.id, approve)
+        .decide_and_apply_promotion_request(&kernel_actor(actor), &request.id, approve)
         .map_err(|e| store_error(state, e))?;
     Ok(json!({
         "promotion": decided,
@@ -2455,7 +2404,6 @@ async fn run_preview_verification(
             .and_then(|v| v.parse().ok()),
         prod_token: state.api_token.clone(),
         ledger_source: Some(router::ledger::default_ledger_path(None)),
-        config_path: None,
         extra_args: Vec::new(),
     };
     let mut handle = spawn_preview(&spec).map_err(|e| named_error(state, e))?;

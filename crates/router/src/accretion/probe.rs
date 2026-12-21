@@ -1085,7 +1085,7 @@ pub async fn run_probe_suite(
                         "chunks": outcome.chunks,
                         "saw_done": outcome.saw_done,
                         "assembled_chars": outcome.assembled_chars,
-                        "mid_stream_error": outcome.mid_stream_error.as_deref().map(|e| detail(e)),
+                        "mid_stream_error": outcome.mid_stream_error.as_deref().map(detail),
                     }),
                 });
             }

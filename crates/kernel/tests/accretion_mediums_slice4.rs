@@ -1,10 +1,10 @@
 //! Slice 4 review mediums, kernel side (lane C, tests only):
 //! secret validator, skill narrowing, pin squat.
 //!
-//! Positives pin behavior that already holds. Each known gap
-//! is an ignored desired-behavior test for the fixing lane to
-//! un-ignore as it lands; `cargo test -- --ignored` shows
-//! which gaps are still open. Nothing here edits kernel code.
+//! All review mediums pinned live: the finishing lane fixed
+//! the gaps (every *_env spelling validated, skill narrowing,
+//! pin squat, proposed-channel pins refused) and un-ignored
+//! every test. Zero ignored remain.
 
 use kernel::accretion::*;
 use kernel::model::*;
@@ -98,7 +98,6 @@ fn candidate_definition_env_names_validated_for_key_env() {
 /// is not an env name rides through as a definition field.
 /// Desired: one shared validator, every `*_env` field checked.
 #[test]
-#[ignore = "medium: api_key_env(s) not env-name validated at kernel layer"]
 fn candidate_definition_validates_api_key_env_spellings() {
     for definition in [
         json!({
@@ -130,7 +129,6 @@ fn candidate_definition_validates_api_key_env_spellings() {
 /// are actually runnable for the task and cannot claim
 /// widening capabilities; spawn_child is never skill-grantable.
 #[test]
-#[ignore = "medium: skill narrowing bypass via proposed tool + widening capabilities"]
 fn skill_cannot_allowlist_spawn_child_or_proposed_tool() {
     let store = open("skill-bypass");
     let evil = manifest(ArtifactKind::Tool, "evil-tool", "1.0.0", b"t");
@@ -171,7 +169,6 @@ fn registered_skill(store: &OwnerStore) {
 /// operator/task-creation act, not an agent act on arbitrary
 /// tasks.
 #[test]
-#[ignore = "medium: agent can pin artifacts to another task (pin squat)"]
 fn agent_cannot_pin_to_another_task() {
     let store = open("pin-squat");
     registered_skill(&store);
@@ -200,7 +197,6 @@ fn agent_cannot_pin_to_another_task() {
 /// for the task; proposed is not. Desired: pin refuses
 /// non-runnable channels (proposed at minimum), whoever asks.
 #[test]
-#[ignore = "medium: proposed-channel artifacts are pinnable"]
 fn proposed_artifact_cannot_be_pinned() {
     let store = open("pin-proposed");
     registered_skill(&store);

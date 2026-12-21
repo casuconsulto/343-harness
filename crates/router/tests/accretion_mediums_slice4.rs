@@ -1,10 +1,10 @@
 //! Slice 4 review mediums, router side (lane C, tests only):
 //! secret validator and quirk-fixture replay.
 //!
-//! Positives pin behavior that already holds. Each known gap
-//! is an ignored desired-behavior test for the fixing lane to
-//! un-ignore as it lands; `cargo test -- --ignored` shows
-//! which gaps are still open. Nothing here edits router code.
+//! All review mediums pinned live: the finishing lane fixed
+//! the gaps (vacuous quirk replay, opaque-drop id matching,
+//! secret-in-base_url path/encoded-key/fragment) and
+//! un-ignored every test. Zero ignored remain.
 
 use agy_session::models::ToolCall;
 use router::accretion::candidate::{looks_like_secret_value, parse_candidate_definition_json};
@@ -73,7 +73,6 @@ fn base_url_rejects_query_secret() {
 /// and zero parsed calls — an empty fixture proves nothing.
 /// Desired: empty exchange/expected fails replay by name.
 #[test]
-#[ignore = "medium: thought-signature replay passes vacuously on empty fixture"]
 fn thought_signature_replay_rejects_empty_fixture() {
     let outcome = replay_thought_signature_fixture(&fixture(
         QuirkKind::OpaqueToolField,
@@ -91,7 +90,6 @@ fn thought_signature_replay_rejects_empty_fixture() {
 /// expected flags; an empty expected passes any input.
 /// Desired: missing expectations fail replay by name.
 #[test]
-#[ignore = "medium: schema replay passes vacuously with empty expected"]
 fn schema_replay_rejects_empty_expected() {
     let outcome = replay_schema_sanitization_fixture(&fixture(
         QuirkKind::SchemaSanitization,
@@ -110,7 +108,6 @@ fn schema_replay_rejects_empty_expected() {
 /// drop of the issued call. Desired: match by id; a missing
 /// id is a drop even if the name survives.
 #[test]
-#[ignore = "medium: opaque-drop detection matches by name, masking drops"]
 fn opaque_drop_detection_matches_by_id_not_name() {
     let issued = vec![ToolCall {
         id: "call-1".to_string(),
@@ -137,7 +134,6 @@ fn opaque_drop_detection_matches_by_id_not_name() {
 /// key) passes base_url validation. Desired: parse/decode the
 /// url and reject secret-shaped segments and encoded keys.
 #[test]
-#[ignore = "medium: secret in base_url path segment / encoded query key / fragment passes"]
 fn base_url_rejects_path_segment_secret_encoded_key_and_fragment() {
     let token = "Ab3dEf6hIj9kLm2nOp5qRs8tUv0wXy4zA7bC";
     assert!(

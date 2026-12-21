@@ -467,9 +467,13 @@ impl Channel {
             Channel::Revoked => "revoked",
         }
     }
+    // Pinned policy predicate (authorize_promotion); the api
+    // and store enforce the same rule at their surfaces.
+    #[allow(dead_code)]
     pub fn is_terminal(&self) -> bool {
         matches!(self, Channel::Rejected | Channel::Revoked)
     }
+    #[allow(dead_code)]
     fn rank(&self) -> Option<u8> {
         match self {
             Channel::Proposed => Some(0),
@@ -520,6 +524,7 @@ impl Actor {
 /// `from → to`. Returns the recorded decision basis on success;
 /// a named refusal otherwise. `hotfix` is accepted and ignored
 /// for prod: the invariant has no hotfix exception (§4).
+#[allow(dead_code)] // policy predicate pinned by tests; enforced at api+store surfaces
 pub fn authorize_promotion(
     from: Channel,
     to: Channel,
@@ -828,6 +833,14 @@ pub fn is_policy_surface_path(path: &str) -> bool {
     let p = path.replace('\\', "/").to_ascii_lowercase();
     let base = p.rsplit('/').next().unwrap_or(&p);
     base == "policy.rs"
+        // Execution/config surfaces where policy actually runs
+        // (review H8): executor/store/server/views/config/build
+        // scripts and CI workflows are policy surface too.
+        || matches!(
+            base,
+            "executor.rs" | "store.rs" | "server.rs" | "views_api.rs" | "config.rs" | "build.rs"
+        )
+        || p.contains(".github/workflows/")
         || base.starts_with("redact")
         || base.starts_with("approval")
         || base.starts_with("protected")
@@ -871,21 +884,30 @@ pub fn detect_weakened_tests(diff: &str) -> Vec<WeakenedTestFlag> {
         removed_test_fns: Vec<String>,
         added_test_fns: u64,
         added_assert_true: u64,
+        added_tautology_asserts: u64,
+        added_cfg_gate: u64,
+        added_early_return: u64,
     }
     let mut files: BTreeMap<String, FileDiff> = BTreeMap::new();
     let mut current = String::new();
+    let mut pending_old = String::new();
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("+++ ") {
             let path = rest.trim().trim_start_matches("b/").to_string();
-            if path != "/dev/null" {
-                current = path;
-            }
+            // Deleted file: `+++ /dev/null` attributes the
+            // removals to the `--- a/<path>` side, never to the
+            // previous file in the diff (review H8).
+            current = if path == "/dev/null" {
+                pending_old.clone()
+            } else {
+                path
+            };
             continue;
         }
         if let Some(rest) = line.strip_prefix("--- ") {
             let path = rest.trim().trim_start_matches("a/").to_string();
-            if current.is_empty() && path != "/dev/null" {
-                current = path;
+            if path != "/dev/null" {
+                pending_old = path;
             }
             continue;
         }
@@ -920,6 +942,27 @@ pub fn detect_weakened_tests(diff: &str) -> Vec<WeakenedTestFlag> {
             }
             if t.contains("assert!(true") || t.contains("assert!( true") {
                 entry.added_assert_true += 1;
+            }
+            if is_tautology_assertion(t) {
+                entry.added_tautology_asserts += 1;
+            }
+            // cfg-gating a test/module off entirely.
+            if t.contains("cfg(any())") || t.contains("cfg(false)") {
+                entry.added_cfg_gate += 1;
+            }
+            // Early return inside a test file skips the asserts
+            // below it. Broad on purpose: a justified helper
+            // return carries a justification, an evasive one
+            // cannot hide behind assertion counting.
+            let test_path = current.contains("/tests/")
+                || current
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|b| b.contains("test"));
+            if test_path
+                && (t == "return;" || t.starts_with("return;") || t.starts_with("return Ok(())"))
+            {
+                entry.added_early_return += 1;
             }
             if test_fn_name(t).is_some() {
                 entry.added_test_fns += 1;
@@ -971,6 +1014,39 @@ pub fn detect_weakened_tests(diff: &str) -> Vec<WeakenedTestFlag> {
                 justified: false,
             });
         }
+        if f.added_tautology_asserts > 0 {
+            flags.push(WeakenedTestFlag {
+                path: path.clone(),
+                kind: "tautology_assertion".to_string(),
+                detail: format!(
+                    "{} tautology/dummy assertion(s) added (assert_eq!(x, x) / literal==literal shapes prove nothing and cannot offset removals)",
+                    f.added_tautology_asserts
+                ),
+                justified: false,
+            });
+        }
+        if f.added_cfg_gate > 0 {
+            flags.push(WeakenedTestFlag {
+                path: path.clone(),
+                kind: "cfg_gated_tests".to_string(),
+                detail: format!(
+                    "{} cfg(any())/cfg(false) gate(s) added; gated-off tests do not run",
+                    f.added_cfg_gate
+                ),
+                justified: false,
+            });
+        }
+        if f.added_early_return > 0 {
+            flags.push(WeakenedTestFlag {
+                path: path.clone(),
+                kind: "early_return_in_test".to_string(),
+                detail: format!(
+                    "{} early return(s) added in a test file; assertions below a return never run",
+                    f.added_early_return
+                ),
+                justified: false,
+            });
+        }
         if f.added_assert_true > 0 && !f.removed_asserts.is_empty() {
             flags.push(WeakenedTestFlag {
                 path: path.clone(),
@@ -981,6 +1057,60 @@ pub fn detect_weakened_tests(diff: &str) -> Vec<WeakenedTestFlag> {
         }
     }
     flags
+}
+
+/// `assert_eq!(x, x)` / `assert_eq!(1, 1)` / `assert!(1 == 1)`
+/// shapes: an assertion that cannot fail, added to offset a
+/// real removal one-for-one (review H8). Sides are compared
+/// whitespace-normalized; literal==literal is dummy even when
+/// the literals differ in spelling (`1` vs `1.0` still proves
+/// nothing about the code under test).
+fn is_tautology_assertion(t: &str) -> bool {
+    fn literal(s: &str) -> bool {
+        let s = s.trim().trim_end_matches(';').trim();
+        s.parse::<f64>().is_ok()
+            || matches!(s, "true" | "false")
+            || (s.len() >= 2 && s.starts_with('"') && s.ends_with('"'))
+            || (s.len() >= 3 && s.starts_with('\'') && s.ends_with('\''))
+    }
+    fn norm(s: &str) -> String {
+        s.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+    for macro_name in ["assert_eq!", "assert_ne!"] {
+        if let Some(rest) = t.strip_prefix(macro_name) {
+            let inner = rest
+                .trim()
+                .trim_start_matches('(')
+                .trim_end_matches([')', ';']);
+            // Split at the first top-level comma.
+            let mut depth = 0i32;
+            for (i, c) in inner.char_indices() {
+                match c {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth -= 1,
+                    ',' if depth == 0 => {
+                        let (a, b) = (&inner[..i], &inner[i + 1..]);
+                        // A trailing message argument makes b
+                        // `rhs, "msg"`; compare only its first
+                        // top-level segment.
+                        let b = b.split(',').next().unwrap_or(b);
+                        return norm(a) == norm(b) || (literal(a) && literal(b));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(rest) = t.strip_prefix("assert!") {
+        let inner = rest
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches([')', ';']);
+        if let Some((a, b)) = inner.split_once("==") {
+            return norm(a) == norm(b) || (literal(a) && literal(b));
+        }
+    }
+    false
 }
 
 fn is_assertion(t: &str) -> bool {
@@ -1013,41 +1143,111 @@ fn test_fn_name(t: &str) -> Option<String> {
 /// Returns sorted unique names.
 pub fn detect_new_dependencies(diff: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
+    let push = |names: &mut Vec<String>, name: &str| {
+        let name = name.trim().trim_matches(['"', '\'']);
+        if !name.is_empty() && !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    };
     let mut current = String::new();
-    let mut in_lock_package = false;
+    let mut pending_old = String::new();
+    // Lockfile: package block the cursor is inside, whether the
+    // block itself was added, and its name once seen (context
+    // or added). A `+source =` line inside an existing block is
+    // a supply-chain source change for that package (H8).
+    let mut lock_pkg_added = false;
+    let mut lock_pkg_name: Option<String> = None;
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("+++ ") {
-            current = rest.trim().trim_start_matches("b/").to_string();
-            in_lock_package = false;
+            let path = rest.trim().trim_start_matches("b/").to_string();
+            current = if path == "/dev/null" {
+                pending_old.clone()
+            } else {
+                path
+            };
+            lock_pkg_added = false;
+            lock_pkg_name = None;
             continue;
         }
-        let Some(added) = line.strip_prefix('+') else {
-            continue;
-        };
-        if line.starts_with("+++") {
-            continue;
-        }
-        let t = added.trim();
-        if current.ends_with("Cargo.lock") {
-            if t == "[[package]]" {
-                in_lock_package = true;
-                continue;
+        if let Some(rest) = line.strip_prefix("--- ") {
+            let path = rest.trim().trim_start_matches("a/").to_string();
+            if path != "/dev/null" {
+                pending_old = path;
             }
-            if in_lock_package {
-                if let Some(rest) = t.strip_prefix("name = ") {
+            continue;
+        }
+        let added = line.strip_prefix('+').filter(|_| !line.starts_with("+++"));
+        // Context lines (leading space, or bare in trimmed
+        // fixtures) still tell us which lock package we are in.
+        let context = if added.is_none() && !line.starts_with('-') {
+            Some(line.strip_prefix(' ').unwrap_or(line))
+        } else {
+            None
+        };
+        if current.ends_with("Cargo.lock") {
+            if let Some(t) = context.map(str::trim) {
+                if t == "[[package]]" {
+                    lock_pkg_added = false;
+                    lock_pkg_name = None;
+                } else if let Some(rest) = t.strip_prefix("name = ") {
+                    lock_pkg_name = Some(rest.trim().trim_matches('"').to_string());
+                }
+            }
+            if let Some(t) = added.map(str::trim) {
+                if t == "[[package]]" {
+                    lock_pkg_added = true;
+                    lock_pkg_name = None;
+                } else if let Some(rest) = t.strip_prefix("name = ") {
                     let name = rest.trim().trim_matches('"').to_string();
-                    if !name.is_empty() && !names.contains(&name) {
-                        names.push(name);
+                    if lock_pkg_added {
+                        push(&mut names, &name);
                     }
-                    in_lock_package = false;
+                    lock_pkg_name = Some(name);
+                } else if t.starts_with("source = ") {
+                    // Added/changed source: new package (name
+                    // already pushed) or existing package whose
+                    // source moved (registry -> git etc).
+                    if let Some(name) = lock_pkg_name.clone() {
+                        push(&mut names, &name);
+                    }
                 }
             }
         } else if current.ends_with("Cargo.toml") {
-            // `foo = "1.0"` / `foo = { version = ... }` shapes,
-            // excluding table keys that are not dependencies.
+            let Some(t) = added.map(str::trim) else {
+                continue;
+            };
+            // Table form: `[dependencies.foo]`,
+            // `[dev-dependencies.foo]`,
+            // `[workspace.dependencies.foo]`,
+            // `[target.'cfg(..)'.dependencies.foo]`.
+            if t.starts_with('[') && t.ends_with(']') && !t.starts_with("[[") {
+                let inner = t.trim_matches(['[', ']']);
+                let segments: Vec<&str> = inner.split('.').collect();
+                if segments.iter().any(|seg| {
+                    matches!(
+                        seg.trim().trim_matches(['"', '\'']),
+                        "dependencies" | "dev-dependencies" | "build-dependencies"
+                    )
+                }) {
+                    if let Some(last) = segments.last() {
+                        push(&mut names, last);
+                    }
+                }
+                continue;
+            }
+            // `foo = "1.0"` / `foo = { version = ... }` /
+            // workspace-inherited `foo.workspace = true` /
+            // `foo = { workspace = true }` shapes, excluding
+            // table keys that are not dependencies.
             if let Some((key, value)) = t.split_once('=') {
                 let key = key.trim();
                 let value = value.trim();
+                if let Some(name) = key.strip_suffix(".workspace") {
+                    if value == "true" {
+                        push(&mut names, name);
+                    }
+                    continue;
+                }
                 let dep_shape = (value.starts_with('"')
                     && value
                         .chars()
@@ -1056,7 +1256,9 @@ pub fn detect_new_dependencies(diff: &str) -> Vec<String> {
                         .unwrap_or(false))
                     || value.contains("version")
                     || value.contains("path =")
-                    || value.contains("git =");
+                    || value.contains("git =")
+                    || value.contains("workspace = true")
+                    || value.contains("workspace=true");
                 let not_dep = matches!(
                     key,
                     "name" | "version" | "edition" | "path" | "members" | "resolver"
@@ -1067,9 +1269,8 @@ pub fn detect_new_dependencies(diff: &str) -> Vec<String> {
                     && key
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                    && !names.contains(&key.to_string())
                 {
-                    names.push(key.to_string());
+                    push(&mut names, key);
                 }
             }
         }
@@ -1257,10 +1458,15 @@ pub fn evaluate_gates(input: &GateInput) -> GateReport {
     let mut weakened = detect_weakened_tests(diff);
     for flag in weakened.iter_mut() {
         flag.justified = input.test_change_justifications.iter().any(|j| {
+            // An empty/blank justification path justifies
+            // nothing (it suffix-matches every flag), and
+            // suffix matches must land on a path boundary.
+            let jp = j.path.trim().trim_start_matches("./");
             !j.justification.trim().is_empty()
-                && (j.path == flag.path
-                    || flag.path.ends_with(&j.path)
-                    || j.path.ends_with(&flag.path))
+                && !jp.is_empty()
+                && (jp == flag.path
+                    || flag.path.ends_with(&format!("/{jp}"))
+                    || jp.ends_with(&format!("/{}", flag.path)))
         });
     }
     let policy_files: Vec<String> = input
@@ -1827,7 +2033,6 @@ pub struct PreviewSpec {
     /// Ledger db to copy into the preview home (never opened in
     /// place; the copy is preview's own).
     pub ledger_source: Option<PathBuf>,
-    pub config_path: Option<PathBuf>,
     /// Extra argv after `serve --port … --token …` (fake binaries
     /// in tests; candidate builds need none).
     pub extra_args: Vec<String>,
@@ -2581,7 +2786,7 @@ mod tests {
         let test_log = "running 10 tests\ntest result: ok. 10 passed; 0 failed; 0 ignored\n\
                  running 5 tests\ntest result: ok. 5 passed; 0 failed; 0 ignored\n"
             .to_string();
-        let diff = "--- a/crates/kernel/src/executor.rs\n+++ b/crates/kernel/src/executor.rs\n@@ -1 +1 @@\n-old\n+new\n".to_string();
+        let diff = "--- a/crates/kernel/src/lib.rs\n+++ b/crates/kernel/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n".to_string();
         GateInput {
             author: "agent:task_1".to_string(),
             build: Some(BuildEvidence {
@@ -2605,7 +2810,7 @@ mod tests {
                 artifact_id: Some("art_review".to_string()),
                 findings: Vec::new(),
             }),
-            changed_files: vec!["crates/kernel/src/executor.rs".to_string()],
+            changed_files: vec!["crates/kernel/src/lib.rs".to_string()],
             ..Default::default()
         }
     }
@@ -2817,6 +3022,10 @@ mod tests {
             downgrade_behavior: "older binary refuses (default 7)".to_string(),
             backup_id: "backup-2026-12-20".to_string(),
         });
+        // store.rs is policy surface too (H8 expansion):
+        // separate request + oz review ride along.
+        input.separate_policy_request = true;
+        input.oz_review = Some("operator:oz:approve".to_string());
         assert!(evaluate_gates(&input).passed);
 
         let mut input = passing_input();
@@ -2890,7 +3099,6 @@ mod tests {
             prod_port: Some(8085),
             prod_token: Some("prod-token".to_string()),
             ledger_source: None,
-            config_path: None,
             extra_args: Vec::new(),
         };
         assert!(validate_preview_spec(&base).is_ok());
@@ -2943,7 +3151,6 @@ mod tests {
             prod_port: None,
             prod_token: None,
             ledger_source: None,
-            config_path: None,
             extra_args: Vec::new(),
         };
         assert!(
@@ -3156,7 +3363,6 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
             prod_port: Some(8085),
             prod_token: Some("prod-token".to_string()),
             ledger_source: Some(ledger_source),
-            config_path: None,
             extra_args: Vec::new(),
         };
         let mut handle = spawn_preview(&spec).unwrap();

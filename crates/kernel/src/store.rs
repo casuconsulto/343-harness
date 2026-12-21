@@ -1974,6 +1974,15 @@ impl OwnerStore {
     ) -> StoreResult<PromotionRequestRow> {
         self.inner.decide_promotion_request(actor, id, approve)
     }
+    pub fn decide_and_apply_promotion_request(
+        &self,
+        actor: &Actor,
+        id: &str,
+        approve: bool,
+    ) -> StoreResult<PromotionRequestRow> {
+        self.inner
+            .decide_and_apply_promotion_request(actor, id, approve)
+    }
 }
 
 /// Query-only store handle (slice 2 §13): the only store type
@@ -3166,8 +3175,19 @@ impl KernelStore {
                 Ok(())
             }
             None => {
+                // Any v4 object triggers verification, not
+                // just registry_artifacts: a partial shape
+                // missing that one table but carrying a
+                // wrong-shaped sibling must refuse, never be
+                // adopted unverified via IF NOT EXISTS.
                 let has_registry: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_artifacts')",
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN \
+                     ('registry_artifacts','registry_promotions','provider_candidates',\
+                      'quirk_fixtures','promotion_requests','task_artifact_pins',\
+                      'idx_registry_artifacts_kind_name','idx_registry_artifacts_channel',\
+                      'idx_registry_promotions_artifact','idx_provider_candidates_state',\
+                      'idx_quirk_fixtures_provider','idx_promotion_requests_state',\
+                      'idx_task_artifact_pins_artifact'))",
                     [],
                     |row| row.get(0),
                 )?;
@@ -8389,10 +8409,35 @@ impl KernelStore {
         rollback_target: Option<Value>,
     ) -> StoreResult<RegistryArtifactRow> {
         self.ensure_writable()?;
-        let extras = rollback_extras(rollback_target.as_ref())?;
-        let auto_preview = self.kernel_config().accretion.auto_preview;
         let mut conn = self.lock_writable()?;
         let tx = conn.transaction()?;
+        let row = self.promote_artifact_tx(
+            &tx,
+            actor,
+            artifact_id,
+            to,
+            evidence_artifact_id,
+            rollback_target,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// Channel move inside a caller-owned transaction, so a
+    /// promotion decision can move the artifact and mark its
+    /// request decided atomically (one commit, no
+    /// moved-but-pending window).
+    fn promote_artifact_tx(
+        &self,
+        tx: &Transaction,
+        actor: &Actor,
+        artifact_id: &str,
+        to: Channel,
+        evidence_artifact_id: Option<&str>,
+        rollback_target: Option<Value>,
+    ) -> StoreResult<RegistryArtifactRow> {
+        let extras = rollback_extras(rollback_target.as_ref())?;
+        let auto_preview = self.kernel_config().accretion.auto_preview;
         let current: RegistryArtifactRow = tx
             .query_row(
                 "SELECT * FROM registry_artifacts WHERE id = ?1",
@@ -8535,7 +8580,7 @@ impl KernelStore {
             "registry.promoted"
         };
         self.append_event_tx(
-            &tx,
+            tx,
             current.provenance_task_id.as_deref(),
             current.provenance_run_id.as_deref(),
             event_kind,
@@ -8560,7 +8605,6 @@ impl KernelStore {
             params![artifact_id],
             registry_artifact_from_row,
         )?;
-        tx.commit()?;
         Ok(row)
     }
 
@@ -8850,9 +8894,16 @@ impl KernelStore {
                         "registry artifact {kind}/{name}@{version} to pin"
                     ))
                 })?;
-            if matches!(artifact.channel.as_str(), "revoked" | "rejected") {
+            // Proposed is not runnable and not pinnable,
+            // whoever asks (review medium): a pin resolves to
+            // dev/preview/prod only. Agent pins stay
+            // preview/prod-only below.
+            if matches!(
+                artifact.channel.as_str(),
+                "proposed" | "revoked" | "rejected"
+            ) {
                 return Err(StoreError::Validation(format!(
-                    "cannot pin {kind}/{name}@{version}: channel is {}",
+                    "cannot pin {kind}/{name}@{version}: channel is {}; pins resolve to dev/preview/prod only",
                     artifact.channel
                 )));
             }
@@ -9102,6 +9153,36 @@ impl KernelStore {
         rejection_reason: Option<&str>,
     ) -> StoreResult<ProviderCandidateRow> {
         self.ensure_writable()?;
+        let mut conn = self.lock_writable()?;
+        let tx = conn.transaction()?;
+        let row = self.update_provider_candidate_tx(
+            &tx,
+            actor,
+            entry_name,
+            to_state,
+            probe_artifact_id,
+            tier,
+            tier_evidence_artifact_id,
+            rejection_reason,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// Candidate state move inside a caller-owned transaction
+    /// (see `promote_artifact_tx`).
+    #[allow(clippy::too_many_arguments)]
+    fn update_provider_candidate_tx(
+        &self,
+        tx: &Transaction,
+        actor: &Actor,
+        entry_name: &str,
+        to_state: Option<ProviderCandidateState>,
+        probe_artifact_id: Option<&str>,
+        tier: Option<&str>,
+        tier_evidence_artifact_id: Option<&str>,
+        rejection_reason: Option<&str>,
+    ) -> StoreResult<ProviderCandidateRow> {
         if actor.surface == ActorSurface::View {
             return Err(StoreError::Validation(
                 "view surface may not mutate provider candidates".into(),
@@ -9119,8 +9200,6 @@ impl KernelStore {
                 ));
             }
         }
-        let mut conn = self.lock_writable()?;
-        let tx = conn.transaction()?;
         let current: ProviderCandidateRow = tx
             .query_row(
                 "SELECT * FROM provider_candidates WHERE entry_name = ?1",
@@ -9206,7 +9285,7 @@ impl KernelStore {
         )?;
         if to == ProviderCandidateState::Probed && from != ProviderCandidateState::Probed {
             self.append_event_tx(
-                &tx,
+                tx,
                 None,
                 None,
                 "provider.candidate_probed",
@@ -9223,7 +9302,7 @@ impl KernelStore {
         if let Some(tier) = tier {
             if current.tier.as_deref() != Some(tier) {
                 self.append_event_tx(
-                    &tx,
+                    tx,
                     None,
                     None,
                     "provider.tier_changed",
@@ -9243,7 +9322,7 @@ impl KernelStore {
         }
         if to != from && !matches!(to, ProviderCandidateState::Probed) {
             self.append_event_tx(
-                &tx,
+                tx,
                 None,
                 None,
                 "provider.candidate_state_changed",
@@ -9264,7 +9343,6 @@ impl KernelStore {
             params![entry_name],
             provider_candidate_from_row,
         )?;
-        tx.commit()?;
         Ok(row)
     }
 
@@ -9541,13 +9619,110 @@ impl KernelStore {
         approve: bool,
     ) -> StoreResult<PromotionRequestRow> {
         self.ensure_writable()?;
+        let mut conn = self.lock_writable()?;
+        let tx = conn.transaction()?;
+        let current = Self::load_pending_promotion_tx(&tx, actor, id)?;
+        self.authorize_promotion_decision(actor, &current, approve)?;
+        let row = self.mark_promotion_decided_tx(&tx, actor, &current, approve)?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// Decide a promotion request AND apply its channel move
+    /// in one transaction: artifact/provider move, promotion
+    /// history, events, and the request's decided state commit
+    /// together or not at all. There is no moved-but-pending
+    /// (or decided-but-unmoved) window for a crash/retry to
+    /// land in. The deploy-kind file record and preview
+    /// verification stay outside the DB transaction by nature
+    /// (filesystem/process); the api creates the deploy record
+    /// first, so a failed transaction leaves an awaiting
+    /// deploy record with the request still pending and the
+    /// artifact unmoved — retryable, never half-applied.
+    pub fn decide_and_apply_promotion_request(
+        &self,
+        actor: &Actor,
+        id: &str,
+        approve: bool,
+    ) -> StoreResult<PromotionRequestRow> {
+        self.ensure_writable()?;
+        let mut conn = self.lock_writable()?;
+        let tx = conn.transaction()?;
+        let current = Self::load_pending_promotion_tx(&tx, actor, id)?;
+        self.authorize_promotion_decision(actor, &current, approve)?;
+        if approve {
+            let to_raw = current.target_channel.as_deref().unwrap_or("");
+            match current.kind.as_str() {
+                "deploy" | "artifact" => {
+                    let artifact_id = current.artifact_id.as_deref().ok_or_else(|| {
+                        StoreError::Validation(format!(
+                            "promotion request {id} kind '{}' names no artifact",
+                            current.kind
+                        ))
+                    })?;
+                    let to = Channel::parse(to_raw).ok_or_else(|| {
+                        StoreError::InvalidTransition(format!(
+                            "stored target channel '{to_raw}' is invalid"
+                        ))
+                    })?;
+                    self.promote_artifact_tx(
+                        &tx,
+                        actor,
+                        artifact_id,
+                        to,
+                        None,
+                        Some(current.rollback_target.clone()),
+                    )?;
+                }
+                "provider" => {
+                    let candidate_name =
+                        current.provider_entry_name.as_deref().ok_or_else(|| {
+                            StoreError::Validation(format!(
+                                "promotion request {id} kind 'provider' names no candidate"
+                            ))
+                        })?;
+                    let to_state = match to_raw {
+                        "preview" => ProviderCandidateState::Preview,
+                        "prod" => ProviderCandidateState::Prod,
+                        _ => {
+                            return Err(StoreError::InvalidTransition(format!(
+                                "provider target channel '{to_raw}' is invalid"
+                            )))
+                        }
+                    };
+                    self.update_provider_candidate_tx(
+                        &tx,
+                        actor,
+                        candidate_name,
+                        Some(to_state),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?;
+                }
+                other => {
+                    return Err(StoreError::Validation(format!(
+                        "promotion request {id} kind '{other}' is not decidable"
+                    )))
+                }
+            }
+        }
+        let row = self.mark_promotion_decided_tx(&tx, actor, &current, approve)?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    fn load_pending_promotion_tx(
+        tx: &Transaction,
+        actor: &Actor,
+        id: &str,
+    ) -> StoreResult<PromotionRequestRow> {
         if actor.surface == ActorSurface::View {
             return Err(StoreError::Validation(
                 "view surface may not decide promotion requests".into(),
             ));
         }
-        let mut conn = self.lock_writable()?;
-        let tx = conn.transaction()?;
         let current: PromotionRequestRow = tx
             .query_row(
                 "SELECT * FROM promotion_requests WHERE id = ?1",
@@ -9562,6 +9737,15 @@ impl KernelStore {
                 current.state
             )));
         }
+        Ok(current)
+    }
+
+    fn authorize_promotion_decision(
+        &self,
+        actor: &Actor,
+        current: &PromotionRequestRow,
+        approve: bool,
+    ) -> StoreResult<()> {
         let prod_bound =
             current.kind == "deploy" || current.target_channel.as_deref() == Some("prod");
         if prod_bound && actor.surface != ActorSurface::Operator {
@@ -9595,14 +9779,25 @@ impl KernelStore {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn mark_promotion_decided_tx(
+        &self,
+        tx: &Transaction,
+        actor: &Actor,
+        current: &PromotionRequestRow,
+        approve: bool,
+    ) -> StoreResult<PromotionRequestRow> {
+        let id = current.id.as_str();
         let now = now_ms();
         let state = if approve { "approved" } else { "rejected" };
         tx.execute(
-            "UPDATE promotion_requests SET state = ?1, decided_by = ?2, decided_at_ms = ?3, updated_at_ms = ?3 WHERE id = ?4",
+            "UPDATE promotion_requests SET state = ?1, decided_by = ?2, decided_at_ms = ?3, updated_at_ms = ?3 WHERE id = ?4 AND state = 'pending'",
             params![state, actor.provenance(), now, id],
         )?;
         self.append_event_tx(
-            &tx,
+            tx,
             current.task_id.as_deref(),
             None,
             "promotion.decided",
@@ -9622,7 +9817,6 @@ impl KernelStore {
             params![id],
             promotion_request_from_row,
         )?;
-        tx.commit()?;
         Ok(row)
     }
 }

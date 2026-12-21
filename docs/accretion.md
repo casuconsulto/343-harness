@@ -85,15 +85,18 @@ reading.
 
 ## promotion gates (§5.3)
 
-`accretion::evaluate_gates` reads evidence supplied with the
-request. honesty note (review B2/H8): the evidence is
-caller-supplied and, until the fix batch's server-derived /
-hash-bound evidence lands, nothing binds it to the task,
-commit, or artifact being promoted — a fabricated passing
-report passes. the gates check shape and internal
-consistency; they are not yet proof. detector evasions are
-pinned as ignored tests in
-`crates/harness-cli/tests/accretion_detectors_slice4.rs`.
+`accretion::evaluate_gates` reads evidence that the api
+derives server-side / hash-binds to the task worktree
+(review B2): caller JSON cannot set `server_derived`, omit
+the diff, or replay another task's log. detector evasions
+from the review (policy-surface execution/config files,
+tautology/dummy/cfg-gated/early-return test weakening,
+deleted-file attribution, empty justification paths,
+workspace/table-form dependencies, lockfile source changes,
+duplicate/malformed test-log lines) are fixed and pinned as
+live tests in
+`crates/harness-cli/tests/accretion_detectors_slice4.rs` —
+zero ignored tests remain in the slice-4 suites.
 
 1. **build** — ok + sha256 binary hash recorded.
 2. **tests** — full-suite count **parsed from the run log**
@@ -106,8 +109,11 @@ pinned as ignored tests in
 4. **diff review** — independent reviewer + approval verdict;
    weakened tests (assertions removed without replacement,
    `#[ignore]` added, `#[should_panic]` removed, test fns
-   removed, `assert!(true)` replacements) are flagged per
-   file and fail without per-test justification.
+   removed, `assert!(true)` / tautology / dummy-literal
+   replacements, `cfg(any())` gating, early returns in test
+   files) are flagged per file — deleted files under their
+   own path — and fail without per-test justification (an
+   empty justification path justifies nothing).
 5. **migration** — schema/config/event-shape paths
    (store.rs, config.rs, migrations, schema, events) require
    the migration named with downgrade behavior + the backup
@@ -116,15 +122,39 @@ pinned as ignored tests in
    require quirk contract evidence passing.
 7. **policy + supply chain (§§5.6, 10)** — policy-surface
    diffs (`policy.rs`, grant, redaction, approval, protected,
-   promotion/accretion, deploy paths) require a **separate
-   request** (`separate_policy_request`) **and recorded oz
-   review**. new dependencies detected in the diff
-   (Cargo.lock `[[package]]`, Cargo.toml dep lines) must be
-   named with source + license; undeclared ones fail by name.
+   promotion/accretion, deploy paths, and the execution/
+   config surfaces `executor.rs`, `store.rs`, `server.rs`,
+   `views_api.rs`, `config.rs`, `build.rs`,
+   `.github/workflows/`) require a **separate request**
+   (`separate_policy_request`) **and recorded oz review**.
+   new dependencies detected in the diff (Cargo.lock
+   `[[package]]` and `source =` changes, Cargo.toml dep
+   lines incl. workspace-inherited and `[dependencies.x]`
+   table form) must be named with source + license;
+   undeclared ones fail by name.
 
 a promotion request is created **only when every gate
 passes**; failing gates return 422 with the full named report
 and create nothing.
+
+## decision atomicity
+
+deciding a request and applying its channel move is **one
+store transaction** (`decide_and_apply_promotion_request`):
+artifact/provider move, promotion history, events, and the
+request's decided state commit together or roll back
+together — no moved-but-pending or decided-but-unmoved
+window. precise residual outside that transaction, by
+nature: (1) the deploy-kind file record
+(`accretion-deploys.json`) is created before the transaction,
+so a failed/crashed decision leaves an *awaiting* deploy
+record with the request still pending and the artifact
+unmoved (retryable; the record names the request); (2)
+preview-shadow verification runs before the transaction as
+evidence, in its own home/process; (3) the
+`deploy.promoted` event append after the file record is its
+own store write. none of these can move a channel or decide
+a request on their own.
 
 ## preview shadow (§5.4)
 

@@ -1,13 +1,12 @@
 //! Slice 4 review H8 + medium (test-log parser): detector
 //! logic tests, lane C.
 //!
-//! `crates/harness-cli/src/accretion.rs` is being edited by
-//! another lane in this fix batch, so detector *improvements*
-//! do not land here — this file pins the behavior that already
-//! works and records each review evasion as an ignored
-//! desired-behavior test. The fixing lane un-ignores a test as
-//! its detector change lands; `cargo test -- --ignored` shows
-//! which evasions still pass the detectors today.
+//! Every review evasion below is pinned as a live test: the
+//! finishing lane fixed the detectors (policy-surface file
+//! list, /dev/null attribution, empty justification,
+//! tautology/dummy/cfg/early-return weakening, workspace/
+//! table/lockfile-source dependencies, structured test-log
+//! dedupe) and un-ignored all of them. Zero ignored remain.
 //!
 //! The module under test is included by path because
 //! harness-cli is a binary crate with no lib target; the
@@ -25,9 +24,10 @@ use accretion::{
 fn passing_input() -> GateInput {
     // Server-derived evidence shape (lane B B2): hash-bound
     // test log artifact, non-empty server diff, review artifact.
-    let test_log =
-        "test result: ok. 10 passed; 0 failed; 0 ignored; 0 filtered out".to_string();
-    let diff = "--- a/crates/kernel/src/lib.rs\n+++ b/crates/kernel/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n".to_string();
+    let test_log = "test result: ok. 10 passed; 0 failed; 0 ignored; 0 filtered out".to_string();
+    let diff =
+        "--- a/crates/kernel/src/lib.rs\n+++ b/crates/kernel/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"
+            .to_string();
     GateInput {
         author: "agent:run_1".to_string(),
         build: Some(BuildEvidence {
@@ -152,13 +152,12 @@ fn new_dependency_detector_catches_lock_and_toml_lines() {
     );
 }
 
-// ---- H8 evasions: desired behavior, currently evadable -------
+// ---- H8 evasions: pinned, detectors fixed --------------------
 
 /// H8: policy detection is basename/substring and misses the
 /// files where policy actually executes. Desired: every path
 /// below is policy surface (separate request + oz review).
 #[test]
-#[ignore = "H8: policy-surface detection misses executor/store/server/views/config/build/workflows"]
 fn policy_surface_covers_execution_and_config_files() {
     for path in [
         "crates/kernel/src/executor.rs",
@@ -178,7 +177,6 @@ fn policy_surface_covers_execution_and_config_files() {
 /// absent diff evidence fails the gates (evidence is
 /// server-derived or hash-bound; omission is not a pass).
 #[test]
-#[ignore = "H8/B2: omitted changed_files/diff_text passes gates vacuously"]
 fn gates_fail_when_diff_evidence_omitted() {
     let mut input = passing_input();
     input.changed_files = Vec::new();
@@ -188,7 +186,6 @@ fn gates_fail_when_diff_evidence_omitted() {
 
 /// H8: same-count tautology is invisible to assertion counting.
 #[test]
-#[ignore = "H8: same-count tautology replacement undetected"]
 fn weakened_detector_catches_tautology_replacement() {
     let diff = "\
 --- a/crates/kernel/tests/x.rs
@@ -201,7 +198,6 @@ fn weakened_detector_catches_tautology_replacement() {
 
 /// H8: dummy assertions offset real removals one-for-one.
 #[test]
-#[ignore = "H8: dummy assertions offset removals"]
 fn weakened_detector_catches_dummy_assertion_offset() {
     let diff = "\
 --- a/crates/kernel/tests/x.rs
@@ -217,7 +213,6 @@ fn weakened_detector_catches_dummy_assertion_offset() {
 /// H8: cfg-gating a test module off (`#[cfg(any())]`) and
 /// early returns inside tests are undetected.
 #[test]
-#[ignore = "H8: cfg(any()) gating / early return undetected"]
 fn weakened_detector_catches_cfg_gating_and_early_return() {
     let cfg_diff = "\
 --- a/crates/kernel/tests/x.rs
@@ -244,7 +239,6 @@ fn weakened_detector_catches_cfg_gating_and_early_return() {
 /// deleted file's assertions are attributed to (and offset by)
 /// the previous file in the diff.
 #[test]
-#[ignore = "H8: deleted-file assertions misattributed across files"]
 fn weakened_detector_attributes_deleted_file_to_itself() {
     let diff = "\
 --- a/crates/kernel/tests/kept.rs
@@ -265,7 +259,6 @@ fn weakened_detector_attributes_deleted_file_to_itself() {
 
 /// H8: an empty justification path suffix-matches every flag.
 #[test]
-#[ignore = "H8: empty justification path matches every weakened-test flag"]
 fn empty_justification_path_justifies_nothing() {
     let mut input = passing_input();
     input.diff_text = Some(
@@ -292,7 +285,6 @@ fn empty_justification_path_justifies_nothing() {
 /// H8: workspace-inherited and table-form dependencies, and
 /// lockfile source changes, are not supply-chain flagged.
 #[test]
-#[ignore = "H8: workspace/table-form deps and lockfile source changes undetected"]
 fn dependency_detector_catches_workspace_table_and_source_change() {
     let workspace = "\
 --- a/crates/kernel/Cargo.toml
@@ -335,7 +327,6 @@ fn dependency_detector_catches_workspace_table_and_source_change() {
 /// Medium: duplicate `test result:` lines inflate the count;
 /// the same suite pasted twice meets a baseline it never ran.
 #[test]
-#[ignore = "medium: duplicate test-result lines inflate the parsed count"]
 fn duplicate_result_lines_do_not_inflate_count() {
     let mut input = passing_input();
     input.test_log = Some(
@@ -350,7 +341,6 @@ fn duplicate_result_lines_do_not_inflate_count() {
 /// Medium: compile errors / panics / ignored / filtered in the
 /// log do not fail the gate when the counts look fine.
 #[test]
-#[ignore = "medium: compile errors, panics, ignored, filtered do not fail the test gate"]
 fn test_gate_fails_on_errors_panics_ignored_filtered() {
     for log in [
         "error[E0308]: mismatched types\n\
@@ -368,7 +358,6 @@ fn test_gate_fails_on_errors_panics_ignored_filtered() {
 
 /// Medium: a malformed failed count is ignored, not a failure.
 #[test]
-#[ignore = "medium: malformed failed count in test log is ignored"]
 fn malformed_failed_count_fails_gate() {
     let mut input = passing_input();
     input.test_log = Some("test result: ok. 10 passed; x failed; 0 ignored".to_string());
@@ -378,7 +367,6 @@ fn malformed_failed_count_fails_gate() {
 /// Medium: duplicate removed-test justifications cover a
 /// shortfall larger than the number of distinct removals.
 #[test]
-#[ignore = "medium: duplicate removed-test justifications cover shortfall"]
 fn duplicate_removed_test_justifications_do_not_cover_shortfall() {
     let mut input = passing_input();
     input.test_log = Some("test result: ok. 8 passed; 0 failed; 0 ignored".to_string());

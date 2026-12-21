@@ -352,6 +352,11 @@ fn per_task_pins_exact_and_revoked_pin_check() {
     m.execution = None;
     m.entrypoint = None;
     let skill = store.register_artifact(&agent(), &m, Some(b"s")).unwrap();
+    // Proposed artifacts are not pinnable; dev is the first
+    // pinnable channel.
+    store
+        .promote_artifact(&oz(), &skill.id, Channel::Dev, None, None)
+        .unwrap();
     let req = CreateTaskRequest::new("do work");
     let created = store.create_task(&req, None, None, None).unwrap();
     let pins = store
@@ -366,7 +371,10 @@ fn per_task_pins_exact_and_revoked_pin_check() {
     // Exact: a different version conflicts, never swaps.
     let mut m2 = m.clone();
     m2.version = "2.0.0".into();
-    store.register_artifact(&agent(), &m2, Some(b"s")).unwrap();
+    let skill2 = store.register_artifact(&agent(), &m2, Some(b"s")).unwrap();
+    store
+        .promote_artifact(&oz(), &skill2.id, Channel::Dev, None, None)
+        .unwrap();
     assert!(store
         .pin_task_artifacts(
             &oz(),
@@ -601,6 +609,72 @@ fn promotion_requests_gates_and_oz_only_prod_decide() {
         .decide_promotion_request(&agent(), &req2.id, false)
         .unwrap();
     assert_eq!(decided.state, "rejected");
+}
+
+#[test]
+fn decide_and_apply_is_one_transaction() {
+    let (_home, store) = open("decide-apply-atomic");
+    let mut m = manifest(ArtifactKind::Skill, "atomic", "1.0.0", b"s");
+    m.execution = None;
+    m.entrypoint = None;
+    let skill = store.register_artifact(&agent(), &m, Some(b"s")).unwrap();
+    // Invalid move (proposed -> prod skips the lifecycle):
+    // the whole transaction rolls back — request stays
+    // pending, artifact stays proposed, no history row.
+    let bad = store
+        .create_promotion_request(
+            &oz(),
+            None,
+            "artifact",
+            Some(&skill.id),
+            None,
+            Some("prod"),
+            &json!({"passed": true}),
+            &json!({"channel": "proposed"}),
+        )
+        .unwrap();
+    assert!(store
+        .decide_and_apply_promotion_request(&oz(), &bad.id, true)
+        .is_err());
+    assert_eq!(
+        store.get_promotion_request(&bad.id).unwrap().unwrap().state,
+        "pending"
+    );
+    assert_eq!(
+        store
+            .get_registry_artifact(&skill.id)
+            .unwrap()
+            .unwrap()
+            .channel,
+        "proposed"
+    );
+    assert!(store.registry_history(&skill.id).unwrap().is_empty());
+    // Valid move: channel and decided state land together.
+    let good = store
+        .create_promotion_request(
+            &oz(),
+            None,
+            "artifact",
+            Some(&skill.id),
+            None,
+            Some("dev"),
+            &json!({"passed": true}),
+            &json!({"channel": "proposed"}),
+        )
+        .unwrap();
+    let decided = store
+        .decide_and_apply_promotion_request(&oz(), &good.id, true)
+        .unwrap();
+    assert_eq!(decided.state, "approved");
+    assert_eq!(
+        store
+            .get_registry_artifact(&skill.id)
+            .unwrap()
+            .unwrap()
+            .channel,
+        "dev"
+    );
+    assert_eq!(store.registry_history(&skill.id).unwrap().len(), 1);
 }
 
 #[test]

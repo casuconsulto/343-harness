@@ -1012,18 +1012,58 @@ pub fn validate_provider_candidate_definition(
             ));
         }
     }
-    for key in ["key_env", "account_id_env"] {
-        if let Some(v) = obj.get(key) {
-            match v.as_str() {
-                Some(s) if env_var_name_shaped(s) => {}
-                _ => {
-                    return Err(format!(
-                        "provider candidate '{entry_name}' {key} must be an env-var name (UPPER_SNAKE), never a key value"
-                    ))
+    // Every env-name field, every spelling (`key_env`,
+    // `api_key_env`, `api_key_envs`, `account_id_env`, any
+    // `*_env` / `*_envs` / `*_env_var`), at any nesting depth:
+    // one shared validator, no spelling rides through as a
+    // plain definition field (review medium).
+    fn validate_env_fields(entry_name: &str, value: &Value) -> Result<(), String> {
+        match value {
+            Value::Object(map) => {
+                for (key, v) in map {
+                    let lower = key.to_ascii_lowercase();
+                    let plural = lower.ends_with("_envs");
+                    let singular = lower.ends_with("_env")
+                        || lower.ends_with("_env_var")
+                        || lower == "env_var"
+                        || lower == "key_env_name";
+                    if plural {
+                        match v.as_array() {
+                            Some(items)
+                                if items.iter().all(|item| {
+                                    item.as_str().is_some_and(env_var_name_shaped)
+                                }) => {}
+                            _ => {
+                                return Err(format!(
+                                    "provider candidate '{entry_name}' {key} must be an array of env-var names (UPPER_SNAKE), never key values"
+                                ))
+                            }
+                        }
+                    } else if singular {
+                        match v.as_str() {
+                            Some(s) if env_var_name_shaped(s) => {}
+                            _ => {
+                                return Err(format!(
+                                    "provider candidate '{entry_name}' {key} must be an env-var name (UPPER_SNAKE), never a key value"
+                                ))
+                            }
+                        }
+                    } else {
+                        validate_env_fields(entry_name, v)?;
+                    }
                 }
+                Ok(())
             }
+            Value::Array(items) => {
+                for item in items {
+                    validate_env_fields(entry_name, item)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
+    validate_env_fields(entry_name, definition)?;
     Ok(())
 }
 

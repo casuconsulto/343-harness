@@ -82,7 +82,18 @@ impl RubricCheck {
                 .any(|tc| {
                     tc.arguments_json.get(field).is_some_and(|v| match v {
                         serde_json::Value::String(s) => s == expected,
-                        other => other.to_string() == *expected,
+                        serde_json::Value::Bool(b) => expected == if *b { "true" } else { "false" },
+                        serde_json::Value::Number(n) => expected.parse::<f64>().is_ok_and(|e| {
+                            n.as_f64().is_some_and(|a| (a - e).abs() < f64::EPSILON)
+                        }),
+                        serde_json::Value::Null => expected == "null",
+                        // Objects/arrays: compare serialized form
+                        // via a writer, not an owned String.
+                        other => {
+                            let mut buf = Vec::new();
+                            serde_json::to_writer(&mut buf, other).is_ok()
+                                && buf == expected.as_bytes()
+                        }
                     })
                 }),
             RubricCheck::MaxChars { max } => response.content.chars().count() <= *max,
@@ -353,9 +364,17 @@ impl BenchmarkReport {
     /// earned/possible/score_ratio are never trusted (H6): a
     /// hand-edited report cannot inflate its own ratio.
     pub fn recomputed_ratio(&self) -> f64 {
-        let earned: u32 = self.task_scores.iter().map(|s| s.earned.min(s.possible)).sum();
+        let earned: u32 = self
+            .task_scores
+            .iter()
+            .map(|s| s.earned.min(s.possible))
+            .sum();
         let possible: u32 = self.task_scores.iter().map(|s| s.possible).sum();
-        if possible == 0 { 0.0 } else { earned as f64 / possible as f64 }
+        if possible == 0 {
+            0.0
+        } else {
+            earned as f64 / possible as f64
+        }
     }
 
     /// Structural validity: known pack, task ids exactly the
@@ -363,18 +382,28 @@ impl BenchmarkReport {
     /// with the per-task scores. Anything else is not evidence.
     pub fn validate_structure(&self) -> Result<(), String> {
         if self.pack_version != BENCHMARK_PACK_V0_VERSION {
-            return Err(format!("benchmark pack '{}' is not the recorded pack {BENCHMARK_PACK_V0_VERSION}", self.pack_version));
+            return Err(format!(
+                "benchmark pack '{}' is not the recorded pack {BENCHMARK_PACK_V0_VERSION}",
+                self.pack_version
+            ));
         }
         let pack = benchmark_pack_v0();
         if self.task_scores.len() != pack.tasks.len() {
             return Err("benchmark task_scores do not cover the pack".to_string());
         }
         for (score, task) in self.task_scores.iter().zip(pack.tasks.iter()) {
-            if score.task_id != task.id || score.kind != task.kind || score.possible != task.weight {
-                return Err(format!("benchmark score for '{}' does not match pack task '{}'", score.task_id, task.id));
+            if score.task_id != task.id || score.kind != task.kind || score.possible != task.weight
+            {
+                return Err(format!(
+                    "benchmark score for '{}' does not match pack task '{}'",
+                    score.task_id, task.id
+                ));
             }
             if score.earned > score.possible {
-                return Err(format!("benchmark score earned exceeds possible for '{}'", score.task_id));
+                return Err(format!(
+                    "benchmark score earned exceeds possible for '{}'",
+                    score.task_id
+                ));
             }
         }
         let earned: u32 = self.task_scores.iter().map(|s| s.earned).sum();

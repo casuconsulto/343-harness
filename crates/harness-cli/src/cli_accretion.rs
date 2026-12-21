@@ -223,8 +223,7 @@ fn encode_payload_b64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
-        let n = chunk.iter().fold(0u32, |acc, b| (acc << 8) | *b as u32)
-            << (8 * (3 - chunk.len()));
+        let n = chunk.iter().fold(0u32, |acc, b| (acc << 8) | *b as u32) << (8 * (3 - chunk.len()));
         for i in 0..4 {
             if i < chunk.len() + 1 {
                 out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);

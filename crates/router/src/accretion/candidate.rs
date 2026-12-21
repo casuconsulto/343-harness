@@ -240,7 +240,6 @@ fn validate_plain_field(field: &str, value: &str) -> Result<(), CandidateError> 
     Ok(())
 }
 
-
 /// Env names a candidate may never reference: harness/system
 /// credentials and well-known live-provider keys. Referencing one
 /// would let a probe send an existing secret to a candidate-chosen
@@ -248,26 +247,61 @@ fn validate_plain_field(field: &str, value: &str) -> Result<(), CandidateError> 
 /// candidate-scoped: `<CANDIDATE_SLUG>_API_KEY` (or `_KEY`), and
 /// account envs `<CANDIDATE_SLUG>_ACCOUNT_ID`.
 pub const SYSTEM_ENV_DENYLIST: &[&str] = &[
-    "HARNESS_API_TOKEN", "HARNESS_TOKEN", "HARNESS_HOME", "HARNESS_PORT",
-    "HOME", "PATH", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD",
-    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
-    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
-    "GOOGLE_APPLICATION_CREDENTIALS", "GCP_SERVICE_ACCOUNT_KEY",
-    "AZURE_CLIENT_SECRET", "GITHUB_TOKEN", "GH_TOKEN",
-    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
-    "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY",
-    "CLOUDFLARE_API_KEY", "CLOUDFLARE_API_TOKEN", "CF_API_KEY",
-    "MISTRAL_API_KEY", "COHERE_API_KEY", "TOGETHER_API_KEY",
-    "FIREWORKS_API_KEY", "DEEPSEEK_API_KEY", "XAI_API_KEY",
-    "PERPLEXITY_API_KEY", "HUGGINGFACE_API_KEY", "HF_TOKEN",
-    "SSH_AUTH_SOCK", "DATABASE_URL", "REDIS_URL",
+    "HARNESS_API_TOKEN",
+    "HARNESS_TOKEN",
+    "HARNESS_HOME",
+    "HARNESS_PORT",
+    "HOME",
+    "PATH",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PWD",
+    "OLDPWD",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GCP_SERVICE_ACCOUNT_KEY",
+    "AZURE_CLIENT_SECRET",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "CLOUDFLARE_API_KEY",
+    "CLOUDFLARE_API_TOKEN",
+    "CF_API_KEY",
+    "MISTRAL_API_KEY",
+    "COHERE_API_KEY",
+    "TOGETHER_API_KEY",
+    "FIREWORKS_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "XAI_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "HUGGINGFACE_API_KEY",
+    "HF_TOKEN",
+    "SSH_AUTH_SOCK",
+    "DATABASE_URL",
+    "REDIS_URL",
 ];
 
 pub fn candidate_env_prefix(name: &str) -> String {
     name.trim().to_ascii_uppercase().replace(['-', '.'], "_")
 }
 
-fn validate_candidate_env(field: &str, candidate_name: &str, env: &str, account: bool) -> Result<(), CandidateError> {
+fn validate_candidate_env(
+    field: &str,
+    candidate_name: &str,
+    env: &str,
+    account: bool,
+) -> Result<(), CandidateError> {
     validate_env_name(field, env)?;
     if SYSTEM_ENV_DENYLIST.contains(&env) || env.starts_with("HARNESS_") {
         return Err(CandidateError::InvalidDefinition(format!(
@@ -281,7 +315,11 @@ fn validate_candidate_env(field: &str, candidate_name: &str, env: &str, account:
         env.ends_with("_API_KEY") || env.ends_with("_KEY")
     };
     if !env.starts_with(&prefix) || !suffix_ok || env.len() <= prefix.len() {
-        let want = if account { "<CANDIDATE>_ACCOUNT_ID" } else { "<CANDIDATE>_API_KEY" };
+        let want = if account {
+            "<CANDIDATE>_ACCOUNT_ID"
+        } else {
+            "<CANDIDATE>_API_KEY"
+        };
         return Err(CandidateError::InvalidDefinition(format!(
             "field '{field}' must be candidate-scoped ({want} for candidate '{candidate_name}'); reusing another provider's or the system's env name is refused"
         )));
@@ -332,7 +370,10 @@ fn host_is_private_or_metadata(host: &str) -> bool {
     // Non-canonical numeric hosts (decimal/octal/hex ip spellings)
     // are an ssrf spelling trick; refuse anything all-numeric that
     // is not a canonical dotted quad, and hex forms outright.
-    if h.starts_with("0x") || (h.chars().all(|c| c.is_ascii_digit() || c == '.') && h.parse::<std::net::Ipv4Addr>().is_err()) {
+    if h.starts_with("0x")
+        || (h.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && h.parse::<std::net::Ipv4Addr>().is_err())
+    {
         return true;
     }
     if let Ok(ip) = h.parse::<std::net::IpAddr>() {
@@ -357,9 +398,9 @@ fn host_is_private_or_metadata(host: &str) -> bool {
                     || v6.is_multicast()
                     || (v6.segments()[0] & 0xfe00) == 0xfc00
                     || (v6.segments()[0] & 0xffc0) == 0xfe80
-                    || v6.to_ipv4_mapped().is_some_and(|v4| {
-                        v4.is_private() || v4.is_loopback() || v4.is_link_local()
-                    })
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_private() || v4.is_loopback() || v4.is_link_local())
             }
         };
     }
@@ -369,7 +410,33 @@ fn host_is_private_or_metadata(host: &str) -> bool {
 fn host_is_loopback(host: &str) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     h == "localhost"
-        || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Minimal percent-decoding for url component checks:
+/// `%61pi_key` must read as `api_key` before any name check.
+/// Invalid escapes pass through unchanged (they then fail the
+/// shape checks on their literal form, never silently decode).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && (bytes[i + 1] as char).is_ascii_hexdigit()
+            && (bytes[i + 2] as char).is_ascii_hexdigit()
+        {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("0");
+            out.push(u8::from_str_radix(hex, 16).unwrap_or(b'%'));
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Validate a candidate base_url destination (H5): https only
@@ -401,7 +468,10 @@ pub fn validate_candidate_base_url(
     let host = if let Some(stripped) = authority.strip_prefix('[') {
         stripped.split(']').next().unwrap_or("")
     } else {
-        authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority)
+        authority
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(authority)
     };
     if host.is_empty() {
         return Err(CandidateError::InvalidDefinition(
@@ -436,10 +506,38 @@ pub fn validate_candidate_base_url(
             ))
         }
     }
+    // Secret riding as a path segment: percent-decode each
+    // segment and apply the same secret-shape check a plain
+    // field gets (urls were exempt from the long-token check).
+    {
+        let path = rest
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .split_once('/')
+            .map(|(_, p)| p)
+            .unwrap_or("");
+        for segment in path.split('/') {
+            let decoded = percent_decode(segment);
+            if looks_like_secret_value(&decoded) {
+                return Err(CandidateError::SecretShapedValue {
+                    field: "base_url".to_string(),
+                });
+            }
+        }
+    }
     if let Some(query) = url.split('?').nth(1) {
         for pair in query.split('&') {
-            let key = pair.split('=').next().unwrap_or("");
-            let norm = normalized_field_name(key);
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            // Percent-encoded keys (`%61pi_key`) decode before
+            // the forbidden-field check; values get the
+            // secret-shape check too.
+            let norm = normalized_field_name(&percent_decode(key));
+            if looks_like_secret_value(&percent_decode(value)) {
+                return Err(CandidateError::SecretShapedValue {
+                    field: "base_url".to_string(),
+                });
+            }
             if FORBIDDEN_LITERAL_FIELDS.contains(&norm.as_str())
                 || ["key", "token", "secret", "password", "auth"]
                     .iter()
@@ -458,10 +556,7 @@ pub fn validate_candidate_base_url(
             .iter()
             .filter(|seg| seg.contains('{') || seg.contains('}'))
             .collect();
-        if !has_account_env
-            || placeholders.len() != 1
-            || *placeholders[0] != "{account_id}"
-        {
+        if !has_account_env || placeholders.len() != 1 || *placeholders[0] != "{account_id}" {
             return Err(CandidateError::InvalidDefinition(
                 "base_url may contain only a single {account_id} path segment, and only with account_id_env named"
                     .to_string(),
@@ -1041,8 +1136,13 @@ mod tests {
         assert_eq!(c.state, CandidateState::Probed);
         assert!(!c.in_rotation());
 
-        c.promote_to_preview_gated(TransitionActor::policy("auto_preview"), "gates green", 103, true)
-            .unwrap();
+        c.promote_to_preview_gated(
+            TransitionActor::policy("auto_preview"),
+            "gates green",
+            103,
+            true,
+        )
+        .unwrap();
         assert!(!c.in_rotation());
         assert!(rotation_pool_entries(std::slice::from_ref(&c)).is_empty());
 
@@ -1205,7 +1305,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn h5_env_reuse_and_ssrf_refused() {
         // Live-provider env reuse: the exfil shape.
@@ -1271,7 +1370,8 @@ mod tests {
     fn h5_candidate_preview_auto_preview_gate() {
         let mut c = ProviderCandidate::new(definition(), 0).unwrap();
         c.begin_probing(TransitionActor::agent("a"), 1).unwrap();
-        c.complete_probing(TransitionActor::agent("a"), "p", true, 2).unwrap();
+        c.complete_probing(TransitionActor::agent("a"), "p", true, 2)
+            .unwrap();
         // Agent/policy with policy off: refused, state unchanged.
         assert!(c
             .promote_to_preview_gated(TransitionActor::agent("a"), "x", 3, false)
@@ -1283,7 +1383,9 @@ mod tests {
         // Policy on: agent preview allowed; prod still oz-only.
         c.promote_to_preview_gated(TransitionActor::agent("a"), "x", 4, true)
             .unwrap();
-        assert!(c.promote_to_prod(TransitionActor::agent("a"), "x", 5).is_err());
+        assert!(c
+            .promote_to_prod(TransitionActor::agent("a"), "x", 5)
+            .is_err());
     }
 
     #[test]

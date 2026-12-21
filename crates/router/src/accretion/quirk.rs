@@ -235,6 +235,15 @@ pub fn replay_thought_signature_fixture(fixture: &QuirkFixture) -> QuirkReplayOu
             Vec::new(),
         );
     };
+    // Empty fixture proves nothing: no parts, no expected
+    // calls, or an expected call without a signature all fail
+    // by name instead of replaying green vacuously.
+    if parts.is_empty() {
+        return fail(
+            "fixture exchange response_parts is empty; an empty fixture proves nothing".to_string(),
+            Vec::new(),
+        );
+    }
     let (_content, tool_calls) = parse_candidate_parts(parts);
     let expected_calls = fixture
         .expected
@@ -242,6 +251,19 @@ pub fn replay_thought_signature_fixture(fixture: &QuirkFixture) -> QuirkReplayOu
         .and_then(|c| c.as_array())
         .cloned()
         .unwrap_or_default();
+    if expected_calls.is_empty()
+        || expected_calls.iter().any(|c| {
+            c.get("thought_signature")
+                .and_then(|v| v.as_str())
+                .is_none_or(|sig| sig.trim().is_empty())
+        })
+    {
+        return fail(
+            "fixture expected.tool_calls missing/empty or carries no thought_signature; replay would pass vacuously"
+                .to_string(),
+            Vec::new(),
+        );
+    }
     if tool_calls.len() != expected_calls.len() {
         return fail(
             format!(
@@ -338,6 +360,19 @@ pub fn replay_schema_sanitization_fixture(fixture: &QuirkFixture) -> QuirkReplay
     let Some(input) = fixture.exchange.get("input_schema") else {
         return fail("fixture exchange missing input_schema".to_string());
     };
+    // Missing/false expectations fail by name: the checks
+    // below are conditional on these flags, so an empty
+    // expected would pass any input vacuously.
+    for flag in [
+        "no_additional_properties_anywhere",
+        "no_type_arrays_anywhere",
+    ] {
+        if fixture.expected.get(flag).and_then(|v| v.as_bool()) != Some(true) {
+            return fail(format!(
+                "fixture expected.{flag} missing or not true; schema replay would pass vacuously"
+            ));
+        }
+    }
     let sanitized = sanitize_gemini_schema(input);
     let text = sanitized.to_string();
     if fixture
@@ -426,9 +461,14 @@ pub const OPAQUE_TOOL_CALL_FIELDS: &[&str] = &["thought_signature"];
 pub fn detect_tool_call_opaque_drops(before: &[ToolCall], after: &[ToolCall]) -> Vec<String> {
     let mut dropped = Vec::new();
     for issued in before {
-        let restored = after
-            .iter()
-            .find(|c| c.id == issued.id || c.name == issued.name);
+        // Match by id only: a different call carrying the same
+        // name+signature must not mask the drop of the issued
+        // call. A missing/empty id is a drop.
+        let restored = if issued.id.trim().is_empty() {
+            None
+        } else {
+            after.iter().find(|c| c.id == issued.id)
+        };
         if let Some(signature) = &issued.thought_signature {
             let preserved = restored
                 .is_some_and(|c| c.thought_signature.as_deref() == Some(signature.as_str()));

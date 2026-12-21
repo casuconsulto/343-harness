@@ -1222,7 +1222,7 @@ mod tests {
             path: Some("/tmp/other/file.txt".into()),
             ..inside.clone()
         };
-        assert!(grant_covers(&[grant.clone()], &inside, 1000));
+        assert!(grant_covers(std::slice::from_ref(&grant), &inside, 1000));
         assert!(!grant_covers(&[grant], &outside, 1000));
     }
 
@@ -1255,7 +1255,7 @@ mod tests {
         // Seam 5: checkout grant (task/run null, 24h) covers the
         // benign write and a benign shell in the same checkout.
         let grant = row(checkout.clone(), Some(24 * 60 * 60 * 1000), 0);
-        assert!(grant_covers(&[grant.clone()], &requested, 1000));
+        assert!(grant_covers(std::slice::from_ref(&grant), &requested, 1000));
         let shell = GrantScope {
             tool_name: Some("run_shell".into()),
             risk_class: Some("process".into()),
@@ -1352,7 +1352,7 @@ mod tests {
                     assert_eq!(scope.command_hash, Some(command_hash(command)));
                     assert!(scope.capability.is_none(), "{command}: {scope:?}");
                     assert!(
-                        !grant_covers(&[checkout_grant.clone()], &scope, 1000),
+                        !grant_covers(std::slice::from_ref(&checkout_grant), &scope, 1000),
                         "checkout grant must not cover {command}"
                     );
                 }
@@ -1386,7 +1386,7 @@ mod tests {
                 PolicyDecision::NeedsApproval { scope, .. } => {
                     assert_eq!(scope.capability.as_deref(), Some("existing_checkout_write"));
                     assert!(
-                        grant_covers(&[checkout_grant.clone()], &scope, 1000),
+                        grant_covers(std::slice::from_ref(&checkout_grant), &scope, 1000),
                         "checkout grant must cover benign {command}"
                     );
                 }
@@ -1639,7 +1639,7 @@ mod tests {
             &worktree,
             WorkspaceMode::Worktree,
             &knowledge_for("write_file"),
-            &[link.clone()],
+            std::slice::from_ref(&link),
         );
         assert!(matches!(d, PolicyDecision::Deny(_)), "symlink root: {d:?}");
         // Existing checkout under protected home: no exemption.
