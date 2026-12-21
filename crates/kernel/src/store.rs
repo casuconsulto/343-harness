@@ -3,6 +3,13 @@
 //! tables + append-only events. Every state change and its event
 //! append commit in one transaction (spec §5.3, §7.2, §7.3).
 
+use crate::accretion::{
+    authorize_transition, parse_semver, reject_secret_shaped, validate_manifest,
+    validate_provider_candidate_definition, validate_skill_allowlist, Actor, ActorSurface,
+    ArtifactKind, Channel, Manifest, PinViolation, PromotionRequestRow, ProviderCandidateRow,
+    ProviderCandidateState, QuirkFixtureRow, RegistryArtifactRow, RegistryPromotionRow,
+    TaskArtifactPinRow,
+};
 use crate::model::*;
 use crate::redact::Redactor;
 use crate::sha256::sha256_hex;
@@ -15,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE IF NOT EXISTS tasks(
@@ -308,6 +315,96 @@ CREATE TABLE IF NOT EXISTS view_sessions(
 CREATE INDEX IF NOT EXISTS idx_view_versions_view ON view_versions(view_id, version);
 CREATE INDEX IF NOT EXISTS idx_view_patches_view ON view_patches(view_id, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_view_sessions_view ON view_sessions(view_id, expires_at_ms);
+"#;
+
+/// Slice 4 schema v4 (self-building accretion, spec §11):
+/// registry artifacts/promotions, provider candidates, quirk
+/// fixtures, promotion requests, per-task artifact pins.
+/// Additive only; applied after v3 with the same checksum
+/// discipline. Downgrade refuses via the recorded-version
+/// guard (default 7): an older binary never opens a v4 DB.
+const MIGRATION_4: &str = r#"
+CREATE TABLE IF NOT EXISTS registry_artifacts(
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  version TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  manifest_json TEXT NOT NULL,
+  channel TEXT NOT NULL DEFAULT 'proposed',
+  provenance_task_id TEXT REFERENCES tasks(id),
+  provenance_run_id TEXT REFERENCES runs(id),
+  author TEXT NOT NULL,
+  risk TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  revoked_at_ms INTEGER,
+  UNIQUE(kind, name, version)
+);
+CREATE TABLE IF NOT EXISTS registry_promotions(
+  id TEXT PRIMARY KEY,
+  artifact_id TEXT NOT NULL REFERENCES registry_artifacts(id),
+  from_channel TEXT NOT NULL,
+  to_channel TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  actor_surface TEXT NOT NULL,
+  evidence_artifact_id TEXT REFERENCES artifacts(id),
+  rollback_target_json TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provider_candidates(
+  entry_name TEXT PRIMARY KEY,
+  definition_json TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'candidate',
+  probe_artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+  tier TEXT,
+  tier_evidence_artifact_id TEXT REFERENCES artifacts(id),
+  rejection_reason TEXT,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quirk_fixtures(
+  id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  name TEXT NOT NULL,
+  fixture_artifact_id TEXT REFERENCES artifacts(id),
+  fix_commit TEXT,
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  created_at_ms INTEGER NOT NULL,
+  UNIQUE(provider, name)
+);
+CREATE TABLE IF NOT EXISTS promotion_requests(
+  id TEXT PRIMARY KEY,
+  task_id TEXT REFERENCES tasks(id),
+  kind TEXT NOT NULL,
+  artifact_id TEXT REFERENCES registry_artifacts(id),
+  provider_entry_name TEXT,
+  target_channel TEXT,
+  gates_json TEXT NOT NULL DEFAULT '{}',
+  rollback_target_json TEXT NOT NULL DEFAULT 'null',
+  state TEXT NOT NULL DEFAULT 'pending',
+  requested_by TEXT NOT NULL,
+  decided_by TEXT,
+  decided_at_ms INTEGER,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_artifact_pins(
+  task_id TEXT NOT NULL REFERENCES tasks(id),
+  artifact_id TEXT NOT NULL REFERENCES registry_artifacts(id),
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  version TEXT NOT NULL,
+  pinned_at_ms INTEGER NOT NULL,
+  PRIMARY KEY(task_id, kind, name)
+);
+CREATE INDEX IF NOT EXISTS idx_registry_artifacts_kind_name ON registry_artifacts(kind, name, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_registry_artifacts_channel ON registry_artifacts(channel, kind);
+CREATE INDEX IF NOT EXISTS idx_registry_promotions_artifact ON registry_promotions(artifact_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_provider_candidates_state ON provider_candidates(state);
+CREATE INDEX IF NOT EXISTS idx_quirk_fixtures_provider ON quirk_fixtures(provider, name);
+CREATE INDEX IF NOT EXISTS idx_promotion_requests_state ON promotion_requests(state, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_task_artifact_pins_artifact ON task_artifact_pins(artifact_id);
 "#;
 
 #[derive(Debug)]
@@ -1678,6 +1775,202 @@ impl OwnerStore {
     ) -> StoreResult<Value> {
         self.inner.views_snapshot(all, tree_id, status)
     }
+
+    // Slice 4 accretion registry (owner mutators + reads).
+    pub fn register_artifact(
+        &self,
+        actor: &Actor,
+        manifest: &Manifest,
+        payload: Option<&[u8]>,
+    ) -> StoreResult<RegistryArtifactRow> {
+        self.inner.register_artifact(actor, manifest, payload)
+    }
+    pub fn get_registry_artifact(
+        &self,
+        artifact_id: &str,
+    ) -> StoreResult<Option<RegistryArtifactRow>> {
+        self.inner.get_registry_artifact(artifact_id)
+    }
+    pub fn get_registry_artifact_by(
+        &self,
+        kind: &str,
+        name: &str,
+        version: &str,
+    ) -> StoreResult<Option<RegistryArtifactRow>> {
+        self.inner.get_registry_artifact_by(kind, name, version)
+    }
+    pub fn latest_registry_artifact(
+        &self,
+        kind: &str,
+        name: &str,
+    ) -> StoreResult<Option<RegistryArtifactRow>> {
+        self.inner.latest_registry_artifact(kind, name)
+    }
+    pub fn list_registry_artifacts(
+        &self,
+        kind: Option<&str>,
+        channel: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<RegistryArtifactRow>> {
+        self.inner.list_registry_artifacts(kind, channel, limit)
+    }
+    pub fn registry_history(&self, artifact_id: &str) -> StoreResult<Vec<RegistryPromotionRow>> {
+        self.inner.registry_history(artifact_id)
+    }
+    pub fn promote_artifact(
+        &self,
+        actor: &Actor,
+        artifact_id: &str,
+        to: Channel,
+        evidence_artifact_id: Option<&str>,
+        rollback_target: Option<Value>,
+    ) -> StoreResult<RegistryArtifactRow> {
+        self.inner.promote_artifact(
+            actor,
+            artifact_id,
+            to,
+            evidence_artifact_id,
+            rollback_target,
+        )
+    }
+    pub fn revoke_artifact(
+        &self,
+        actor: &Actor,
+        artifact_id: &str,
+        reason: Option<&str>,
+    ) -> StoreResult<RegistryArtifactRow> {
+        self.inner.revoke_artifact(actor, artifact_id, reason)
+    }
+    pub fn rollback_artifact(
+        &self,
+        actor: &Actor,
+        artifact_id: &str,
+        evidence_artifact_id: Option<&str>,
+    ) -> StoreResult<RegistryArtifactRow> {
+        self.inner
+            .rollback_artifact(actor, artifact_id, evidence_artifact_id)
+    }
+    pub fn pin_task_artifacts(
+        &self,
+        actor: &Actor,
+        task_id: &str,
+        pins: &[(String, String, String)],
+    ) -> StoreResult<Vec<TaskArtifactPinRow>> {
+        self.inner.pin_task_artifacts(actor, task_id, pins)
+    }
+    pub fn task_artifact_pins(&self, task_id: &str) -> StoreResult<Vec<TaskArtifactPinRow>> {
+        self.inner.task_artifact_pins(task_id)
+    }
+    pub fn check_task_pins(&self, task_id: &str) -> StoreResult<Vec<PinViolation>> {
+        self.inner.check_task_pins(task_id)
+    }
+    pub fn upsert_provider_candidate(
+        &self,
+        actor: &Actor,
+        entry_name: &str,
+        definition: &Value,
+    ) -> StoreResult<ProviderCandidateRow> {
+        self.inner
+            .upsert_provider_candidate(actor, entry_name, definition)
+    }
+    pub fn get_provider_candidate(
+        &self,
+        entry_name: &str,
+    ) -> StoreResult<Option<ProviderCandidateRow>> {
+        self.inner.get_provider_candidate(entry_name)
+    }
+    pub fn list_provider_candidates(
+        &self,
+        state: Option<&str>,
+    ) -> StoreResult<Vec<ProviderCandidateRow>> {
+        self.inner.list_provider_candidates(state)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_provider_candidate(
+        &self,
+        actor: &Actor,
+        entry_name: &str,
+        to_state: Option<ProviderCandidateState>,
+        probe_artifact_id: Option<&str>,
+        tier: Option<&str>,
+        tier_evidence_artifact_id: Option<&str>,
+        rejection_reason: Option<&str>,
+    ) -> StoreResult<ProviderCandidateRow> {
+        self.inner.update_provider_candidate(
+            actor,
+            entry_name,
+            to_state,
+            probe_artifact_id,
+            tier,
+            tier_evidence_artifact_id,
+            rejection_reason,
+        )
+    }
+    pub fn add_quirk_fixture(
+        &self,
+        actor: &Actor,
+        provider: &str,
+        name: &str,
+        fixture_artifact_id: Option<&str>,
+        fix_commit: Option<&str>,
+        detail: &Value,
+    ) -> StoreResult<QuirkFixtureRow> {
+        self.inner.add_quirk_fixture(
+            actor,
+            provider,
+            name,
+            fixture_artifact_id,
+            fix_commit,
+            detail,
+        )
+    }
+    pub fn list_quirk_fixtures(&self, provider: Option<&str>) -> StoreResult<Vec<QuirkFixtureRow>> {
+        self.inner.list_quirk_fixtures(provider)
+    }
+    pub fn get_quirk_fixture(&self, id: &str) -> StoreResult<Option<QuirkFixtureRow>> {
+        self.inner.get_quirk_fixture(id)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_promotion_request(
+        &self,
+        actor: &Actor,
+        task_id: Option<&str>,
+        kind: &str,
+        artifact_id: Option<&str>,
+        provider_entry_name: Option<&str>,
+        target_channel: Option<&str>,
+        gates: &Value,
+        rollback_target: &Value,
+    ) -> StoreResult<PromotionRequestRow> {
+        self.inner.create_promotion_request(
+            actor,
+            task_id,
+            kind,
+            artifact_id,
+            provider_entry_name,
+            target_channel,
+            gates,
+            rollback_target,
+        )
+    }
+    pub fn get_promotion_request(&self, id: &str) -> StoreResult<Option<PromotionRequestRow>> {
+        self.inner.get_promotion_request(id)
+    }
+    pub fn list_promotion_requests(
+        &self,
+        state: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<PromotionRequestRow>> {
+        self.inner.list_promotion_requests(state, limit)
+    }
+    pub fn decide_promotion_request(
+        &self,
+        actor: &Actor,
+        id: &str,
+        approve: bool,
+    ) -> StoreResult<PromotionRequestRow> {
+        self.inner.decide_promotion_request(actor, id, approve)
+    }
 }
 
 /// Query-only store handle (slice 2 §13): the only store type
@@ -1964,6 +2257,77 @@ impl ReadOnlyStore {
         status: Option<&str>,
     ) -> StoreResult<Value> {
         self.inner.views_snapshot(all, tree_id, status)
+    }
+
+    // Slice 4 accretion registry reads (queries only;
+    // register/promote/revoke/pin/candidate/quirk/promotion
+    // mutations stay owner-only). On a pre-v4 DB opened
+    // read-only these error on the missing tables.
+    pub fn get_registry_artifact(
+        &self,
+        artifact_id: &str,
+    ) -> StoreResult<Option<RegistryArtifactRow>> {
+        self.inner.get_registry_artifact(artifact_id)
+    }
+    pub fn get_registry_artifact_by(
+        &self,
+        kind: &str,
+        name: &str,
+        version: &str,
+    ) -> StoreResult<Option<RegistryArtifactRow>> {
+        self.inner.get_registry_artifact_by(kind, name, version)
+    }
+    pub fn latest_registry_artifact(
+        &self,
+        kind: &str,
+        name: &str,
+    ) -> StoreResult<Option<RegistryArtifactRow>> {
+        self.inner.latest_registry_artifact(kind, name)
+    }
+    pub fn list_registry_artifacts(
+        &self,
+        kind: Option<&str>,
+        channel: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<RegistryArtifactRow>> {
+        self.inner.list_registry_artifacts(kind, channel, limit)
+    }
+    pub fn registry_history(&self, artifact_id: &str) -> StoreResult<Vec<RegistryPromotionRow>> {
+        self.inner.registry_history(artifact_id)
+    }
+    pub fn task_artifact_pins(&self, task_id: &str) -> StoreResult<Vec<TaskArtifactPinRow>> {
+        self.inner.task_artifact_pins(task_id)
+    }
+    pub fn check_task_pins(&self, task_id: &str) -> StoreResult<Vec<PinViolation>> {
+        self.inner.check_task_pins(task_id)
+    }
+    pub fn get_provider_candidate(
+        &self,
+        entry_name: &str,
+    ) -> StoreResult<Option<ProviderCandidateRow>> {
+        self.inner.get_provider_candidate(entry_name)
+    }
+    pub fn list_provider_candidates(
+        &self,
+        state: Option<&str>,
+    ) -> StoreResult<Vec<ProviderCandidateRow>> {
+        self.inner.list_provider_candidates(state)
+    }
+    pub fn list_quirk_fixtures(&self, provider: Option<&str>) -> StoreResult<Vec<QuirkFixtureRow>> {
+        self.inner.list_quirk_fixtures(provider)
+    }
+    pub fn get_quirk_fixture(&self, id: &str) -> StoreResult<Option<QuirkFixtureRow>> {
+        self.inner.get_quirk_fixture(id)
+    }
+    pub fn get_promotion_request(&self, id: &str) -> StoreResult<Option<PromotionRequestRow>> {
+        self.inner.get_promotion_request(id)
+    }
+    pub fn list_promotion_requests(
+        &self,
+        state: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<PromotionRequestRow>> {
+        self.inner.list_promotion_requests(state, limit)
     }
 }
 
@@ -2408,6 +2772,8 @@ impl KernelStore {
         // the post-v2 state, not the stale snapshot.
         let recorded = Self::recorded_migrations(conn)?;
         Self::apply_migration_3(conn, &recorded)?;
+        let recorded = Self::recorded_migrations(conn)?;
+        Self::apply_migration_4(conn, &recorded)?;
         Ok(SCHEMA_VERSION)
     }
 
@@ -2751,6 +3117,80 @@ impl KernelStore {
                         }),
                     )?;
                 }
+                tx.commit()?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Migration 4 (slice 4 accretion registry), applied
+    /// after v3, same checksum discipline as migration 3:
+    /// recorded+matching is done, recorded+differing is
+    /// accepted only if every expected object verifies
+    /// (checksum updated, event recorded), absent applies the
+    /// additive literal in one transaction with its migration
+    /// row and a `schema.migrated` event. Partial objects
+    /// with no record must verify before adoption.
+    fn apply_migration_4(conn: &mut Connection, recorded: &[(i64, String)]) -> Result<()> {
+        let checksum = sha256_hex(MIGRATION_4.as_bytes());
+        match recorded.iter().find(|(version, _)| *version == 4) {
+            Some((_, existing)) if *existing == checksum => Ok(()),
+            Some((_, existing)) => {
+                Self::verify_schema_objects_for(conn, MIGRATION_4).map_err(|detail| {
+                    anyhow!(
+                        "kernel schema migration 4 checksum mismatch and schema does not verify ({detail}); refusing to open corrupt store"
+                    )
+                })?;
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "UPDATE schema_migrations SET checksum = ?1 WHERE version = 4",
+                    params![checksum],
+                )?;
+                insert_schema_event_tx(
+                    &tx,
+                    "schema.checksum_updated",
+                    json!({
+                        "version": 4,
+                        "previous_checksum": existing,
+                        "checksum": checksum,
+                        "reason": "forward migration: integrity_check passed and schema objects verified",
+                    }),
+                )?;
+                tx.commit()?;
+                tracing::warn!(
+                    "kernel schema migration 4 checksum updated after forward-migration verification"
+                );
+                Ok(())
+            }
+            None => {
+                let has_registry: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_artifacts')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if has_registry {
+                    Self::verify_schema_objects_for(conn, MIGRATION_4).map_err(|detail| {
+                        anyhow!(
+                            "kernel store has accretion registry objects but no migration 4 record and they do not verify ({detail}); refusing to open"
+                        )
+                    })?;
+                }
+                let from_version = recorded.last().map(|(version, _)| *version).unwrap_or(3);
+                let tx = conn.transaction()?;
+                tx.execute_batch(MIGRATION_4)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations(version, applied_at_ms, checksum) VALUES(4, ?1, ?2)",
+                    params![now_ms(), checksum],
+                )?;
+                insert_schema_event_tx(
+                    &tx,
+                    "schema.migrated",
+                    json!({
+                        "from_version": from_version,
+                        "to_version": 4,
+                        "adopted_existing_objects": has_registry,
+                    }),
+                )?;
                 tx.commit()?;
                 Ok(())
             }
@@ -7361,6 +7801,1246 @@ fn verification_from_row(row: &rusqlite::Row) -> rusqlite::Result<VerificationRo
     })
 }
 
+// ---- slice 4 accretion registry (spec §§6, 7, 11) ----
+//
+// Mutators live on the owner surface; reads forward to
+// ReadOnlyStore too. Every state change appends its event in
+// the same transaction. Prod transitions are operator-only by
+// actor surface type (accretion::authorize_transition), never
+// by caller convention.
+
+fn registry_artifact_from_row(row: &rusqlite::Row) -> rusqlite::Result<RegistryArtifactRow> {
+    let manifest_json: String = row.get("manifest_json")?;
+    let manifest: Manifest = serde_json::from_str(&manifest_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("corrupt registry manifest_json: {e}"),
+            )),
+        )
+    })?;
+    Ok(RegistryArtifactRow {
+        id: row.get("id")?,
+        kind: row.get("kind")?,
+        name: row.get("name")?,
+        version: row.get("version")?,
+        content_hash: row.get("content_hash")?,
+        manifest,
+        channel: row.get("channel")?,
+        provenance_task_id: row.get("provenance_task_id")?,
+        provenance_run_id: row.get("provenance_run_id")?,
+        author: row.get("author")?,
+        risk: row.get("risk")?,
+        created_at_ms: row.get("created_at_ms")?,
+        updated_at_ms: row.get("updated_at_ms")?,
+        revoked_at_ms: row.get("revoked_at_ms")?,
+    })
+}
+
+fn registry_promotion_from_row(row: &rusqlite::Row) -> rusqlite::Result<RegistryPromotionRow> {
+    let rollback_json: String = row.get("rollback_target_json")?;
+    Ok(RegistryPromotionRow {
+        id: row.get("id")?,
+        artifact_id: row.get("artifact_id")?,
+        from_channel: row.get("from_channel")?,
+        to_channel: row.get("to_channel")?,
+        actor: row.get("actor")?,
+        actor_surface: row.get("actor_surface")?,
+        evidence_artifact_id: row.get("evidence_artifact_id")?,
+        rollback_target: serde_json::from_str(&rollback_json).unwrap_or(Value::Null),
+        created_at_ms: row.get("created_at_ms")?,
+    })
+}
+
+fn provider_candidate_from_row(row: &rusqlite::Row) -> rusqlite::Result<ProviderCandidateRow> {
+    let definition_json: String = row.get("definition_json")?;
+    let probe_json: String = row.get("probe_artifact_ids_json")?;
+    Ok(ProviderCandidateRow {
+        entry_name: row.get("entry_name")?,
+        definition: serde_json::from_str(&definition_json).unwrap_or(Value::Null),
+        state: row.get("state")?,
+        probe_artifact_ids: serde_json::from_str(&probe_json).unwrap_or_default(),
+        tier: row.get("tier")?,
+        tier_evidence_artifact_id: row.get("tier_evidence_artifact_id")?,
+        rejection_reason: row.get("rejection_reason")?,
+        created_at_ms: row.get("created_at_ms")?,
+        updated_at_ms: row.get("updated_at_ms")?,
+    })
+}
+
+fn quirk_fixture_from_row(row: &rusqlite::Row) -> rusqlite::Result<QuirkFixtureRow> {
+    let detail_json: String = row.get("detail_json")?;
+    Ok(QuirkFixtureRow {
+        id: row.get("id")?,
+        provider: row.get("provider")?,
+        name: row.get("name")?,
+        fixture_artifact_id: row.get("fixture_artifact_id")?,
+        fix_commit: row.get("fix_commit")?,
+        detail: serde_json::from_str(&detail_json).unwrap_or(Value::Null),
+        created_at_ms: row.get("created_at_ms")?,
+    })
+}
+
+fn promotion_request_from_row(row: &rusqlite::Row) -> rusqlite::Result<PromotionRequestRow> {
+    let gates_json: String = row.get("gates_json")?;
+    let rollback_json: String = row.get("rollback_target_json")?;
+    Ok(PromotionRequestRow {
+        id: row.get("id")?,
+        task_id: row.get("task_id")?,
+        kind: row.get("kind")?,
+        artifact_id: row.get("artifact_id")?,
+        provider_entry_name: row.get("provider_entry_name")?,
+        target_channel: row.get("target_channel")?,
+        gates: serde_json::from_str(&gates_json).unwrap_or(Value::Null),
+        rollback_target: serde_json::from_str(&rollback_json).unwrap_or(Value::Null),
+        state: row.get("state")?,
+        requested_by: row.get("requested_by")?,
+        decided_by: row.get("decided_by")?,
+        decided_at_ms: row.get("decided_at_ms")?,
+        created_at_ms: row.get("created_at_ms")?,
+        updated_at_ms: row.get("updated_at_ms")?,
+    })
+}
+
+fn task_pin_from_row(row: &rusqlite::Row) -> rusqlite::Result<TaskArtifactPinRow> {
+    Ok(TaskArtifactPinRow {
+        task_id: row.get("task_id")?,
+        artifact_id: row.get("artifact_id")?,
+        kind: row.get("kind")?,
+        name: row.get("name")?,
+        version: row.get("version")?,
+        pinned_at_ms: row.get("pinned_at_ms")?,
+    })
+}
+
+impl KernelStore {
+    /// Register a manifest (spec §7): validates the closed
+    /// capability vocabulary, semver, content hash (against
+    /// `payload` when supplied), name collisions, skill
+    /// narrowing, and secret-shaped values before anything is
+    /// stored. Lands in `proposed`. Re-registering the same
+    /// (kind, name, version) with the same content hash is an
+    /// idempotent replay; a different hash under the same
+    /// version is a conflict — versions are immutable.
+    pub fn register_artifact(
+        &self,
+        actor: &Actor,
+        manifest: &Manifest,
+        payload: Option<&[u8]>,
+    ) -> StoreResult<RegistryArtifactRow> {
+        self.ensure_writable()?;
+        if actor.surface == ActorSurface::View {
+            return Err(StoreError::Validation(
+                "view surface may not register registry artifacts; views are clients".into(),
+            ));
+        }
+        validate_manifest(manifest, payload).map_err(StoreError::Validation)?;
+        let mut conn = self.lock_writable()?;
+        let tx = conn.transaction()?;
+        if manifest.kind == ArtifactKind::Skill {
+            let mut available: Vec<String> = tools::path_safety::BUILTIN_TOOL_NAMES
+                .iter()
+                .chain(tools::path_safety::KERNEL_RESERVED_TOOL_NAMES.iter())
+                .map(|s| s.to_string())
+                .collect();
+            let mut stmt = tx.prepare(
+                "SELECT name FROM registry_artifacts WHERE kind = 'tool' AND channel NOT IN ('rejected', 'revoked')",
+            )?;
+            let names = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for name in names {
+                available.push(name?);
+            }
+            drop(stmt);
+            validate_skill_allowlist(manifest, &available).map_err(StoreError::Validation)?;
+        }
+        let existing: Option<RegistryArtifactRow> = tx
+            .query_row(
+                "SELECT * FROM registry_artifacts WHERE kind = ?1 AND name = ?2 AND version = ?3",
+                params![manifest.kind.as_str(), manifest.name, manifest.version],
+                registry_artifact_from_row,
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            if existing.content_hash == manifest.content_hash {
+                return Ok(existing);
+            }
+            return Err(StoreError::Conflict(format!(
+                "registry {} {} {} already registered with content_hash {}; versions are immutable, bump the version",
+                manifest.kind.as_str(),
+                manifest.name,
+                manifest.version,
+                existing.content_hash
+            )));
+        }
+        let now = now_ms();
+        let id = new_id("reg");
+        let manifest_json = serde_json::to_string(manifest)
+            .map_err(|e| StoreError::Validation(format!("manifest does not serialize: {e}")))?;
+        tx.execute(
+            "INSERT INTO registry_artifacts(id, kind, name, version, content_hash, manifest_json, channel, provenance_task_id, provenance_run_id, author, risk, created_at_ms, updated_at_ms, revoked_at_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'proposed', ?7, ?8, ?9, ?10, ?11, ?11, NULL)",
+            params![
+                id,
+                manifest.kind.as_str(),
+                manifest.name,
+                manifest.version,
+                manifest.content_hash,
+                manifest_json,
+                manifest.provenance.task,
+                manifest.provenance.run,
+                manifest.provenance.author.as_str(),
+                manifest.risk.as_str(),
+                now
+            ],
+        )?;
+        self.append_event_tx(
+            &tx,
+            manifest.provenance.task.as_deref(),
+            manifest.provenance.run.as_deref(),
+            "registry.registered",
+            actor.surface.as_str(),
+            Some(&actor.id),
+            json!({
+                "schema_version": 1,
+                "artifact_id": id,
+                "kind": manifest.kind.as_str(),
+                "name": manifest.name,
+                "version": manifest.version,
+                "content_hash": manifest.content_hash,
+                "channel": "proposed",
+                "author": manifest.provenance.author.as_str(),
+                "risk": manifest.risk.as_str(),
+                "actor": actor.provenance(),
+            }),
+        )?;
+        let row = tx.query_row(
+            "SELECT * FROM registry_artifacts WHERE id = ?1",
+            params![id],
+            registry_artifact_from_row,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn get_registry_artifact(
+        &self,
+        artifact_id: &str,
+    ) -> StoreResult<Option<RegistryArtifactRow>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT * FROM registry_artifacts WHERE id = ?1",
+                params![artifact_id],
+                registry_artifact_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn get_registry_artifact_by(
+        &self,
+        kind: &str,
+        name: &str,
+        version: &str,
+    ) -> StoreResult<Option<RegistryArtifactRow>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT * FROM registry_artifacts WHERE kind = ?1 AND name = ?2 AND version = ?3",
+                params![kind, name, version],
+                registry_artifact_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Highest semver registered for (kind, name), any channel.
+    pub fn latest_registry_artifact(
+        &self,
+        kind: &str,
+        name: &str,
+    ) -> StoreResult<Option<RegistryArtifactRow>> {
+        let rows = self.list_registry_artifacts(Some(kind), None, 10_000)?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| r.name == name)
+            .max_by_key(|r| parse_semver(&r.version).unwrap_or((0, 0, 0))))
+    }
+
+    pub fn list_registry_artifacts(
+        &self,
+        kind: Option<&str>,
+        channel: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<RegistryArtifactRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT * FROM registry_artifacts
+             WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR channel = ?2)
+             ORDER BY kind, name, created_at_ms LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![kind, channel, limit.clamp(1, 10_000)],
+            registry_artifact_from_row,
+        )?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn registry_history(&self, artifact_id: &str) -> StoreResult<Vec<RegistryPromotionRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT * FROM registry_promotions WHERE artifact_id = ?1 ORDER BY created_at_ms, id",
+        )?;
+        let rows = stmt.query_map(params![artifact_id], registry_promotion_from_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Promote/reject/revoke one artifact along the lifecycle
+    /// (spec §7.3). The rollback target is recorded in the
+    /// promotion row before the channel moves (spec §4): an
+    /// explicit `rollback_target` object when the caller has a
+    /// richer one (db backup id, prior binary hash), otherwise
+    /// the exact prior state derived here. A null/non-object
+    /// explicit target refuses — a promotion without a recorded
+    /// rollback target does not start.
+    pub fn promote_artifact(
+        &self,
+        actor: &Actor,
+        artifact_id: &str,
+        to: Channel,
+        evidence_artifact_id: Option<&str>,
+        rollback_target: Option<Value>,
+    ) -> StoreResult<RegistryArtifactRow> {
+        self.ensure_writable()?;
+        if let Some(target) = &rollback_target {
+            if !target.is_object() {
+                return Err(StoreError::Validation(
+                    "rollback_target must be a JSON object naming the prior version/channel (and db backup / binary hash when they ride along); a promotion without a recorded rollback target refuses to start".into(),
+                ));
+            }
+        }
+        let auto_preview = self.kernel_config().accretion.auto_preview;
+        let mut conn = self.lock_writable()?;
+        let tx = conn.transaction()?;
+        let current: RegistryArtifactRow = tx
+            .query_row(
+                "SELECT * FROM registry_artifacts WHERE id = ?1",
+                params![artifact_id],
+                registry_artifact_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("registry artifact {artifact_id}")))?;
+        let from = Channel::parse(&current.channel).ok_or_else(|| {
+            StoreError::Other(anyhow!(
+                "registry artifact {artifact_id} has corrupt channel '{}'",
+                current.channel
+            ))
+        })?;
+        if !from.can_transition_to(to) {
+            return Err(StoreError::InvalidTransition(format!(
+                "registry {} {} {} cannot move {} -> {}; lifecycle is proposed -> dev -> preview -> prod, -> rejected, -> revoked (rollback is its own recorded path)",
+                current.kind,
+                current.name,
+                current.version,
+                from.as_str(),
+                to.as_str()
+            )));
+        }
+        authorize_transition(actor, from, to, auto_preview).map_err(StoreError::Validation)?;
+        let rollback_target = rollback_target.unwrap_or_else(|| {
+            json!({
+                "artifact_id": current.id,
+                "kind": current.kind,
+                "name": current.name,
+                "version": current.version,
+                "content_hash": current.content_hash,
+                "channel": from.as_str(),
+            })
+        });
+        let now = now_ms();
+        tx.execute(
+            "INSERT INTO registry_promotions(id, artifact_id, from_channel, to_channel, actor, actor_surface, evidence_artifact_id, rollback_target_json, created_at_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                new_id("promo"),
+                artifact_id,
+                from.as_str(),
+                to.as_str(),
+                actor.provenance(),
+                actor.surface.as_str(),
+                evidence_artifact_id,
+                rollback_target.to_string(),
+                now
+            ],
+        )?;
+        tx.execute(
+            "UPDATE registry_artifacts SET channel = ?1, updated_at_ms = ?2,
+                    revoked_at_ms = CASE WHEN ?1 = 'revoked' THEN ?2 ELSE revoked_at_ms END
+             WHERE id = ?3",
+            params![to.as_str(), now, artifact_id],
+        )?;
+        let event_kind = if to == Channel::Revoked {
+            "registry.revoked"
+        } else {
+            "registry.promoted"
+        };
+        self.append_event_tx(
+            &tx,
+            current.provenance_task_id.as_deref(),
+            current.provenance_run_id.as_deref(),
+            event_kind,
+            actor.surface.as_str(),
+            Some(&actor.id),
+            json!({
+                "schema_version": 1,
+                "artifact_id": artifact_id,
+                "kind": current.kind,
+                "name": current.name,
+                "version": current.version,
+                "from_channel": from.as_str(),
+                "to_channel": to.as_str(),
+                "evidence_artifact_id": evidence_artifact_id,
+                "rollback_target": rollback_target,
+                "actor": actor.provenance(),
+            }),
+        )?;
+        let row = tx.query_row(
+            "SELECT * FROM registry_artifacts WHERE id = ?1",
+            params![artifact_id],
+            registry_artifact_from_row,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// Revocation is immediate and recorded (spec §7.3).
+    /// Idempotent: revoking an already-revoked artifact returns
+    /// it unchanged.
+    pub fn revoke_artifact(
+        &self,
+        actor: &Actor,
+        artifact_id: &str,
+        reason: Option<&str>,
+    ) -> StoreResult<RegistryArtifactRow> {
+        if let Some(current) = self.get_registry_artifact(artifact_id)? {
+            if current.channel == Channel::Revoked.as_str() {
+                return Ok(current);
+            }
+        }
+        self.promote_artifact(
+            actor,
+            artifact_id,
+            Channel::Revoked,
+            None,
+            reason.map(|reason| json!({ "revoke_reason": reason })),
+        )
+    }
+
+    /// Roll back to the channel recorded in the latest
+    /// promotion's rollback target (spec §5.5). No recorded
+    /// target is an operator incident, not a command: it
+    /// errors naming the missing target. Leaving prod is an
+    /// operator act, like entering it.
+    pub fn rollback_artifact(
+        &self,
+        actor: &Actor,
+        artifact_id: &str,
+        evidence_artifact_id: Option<&str>,
+    ) -> StoreResult<RegistryArtifactRow> {
+        self.ensure_writable()?;
+        if actor.surface == ActorSurface::View {
+            return Err(StoreError::Validation(
+                "view surface may not roll back registry artifacts".into(),
+            ));
+        }
+        let mut conn = self.lock_writable()?;
+        let tx = conn.transaction()?;
+        let current: RegistryArtifactRow = tx
+            .query_row(
+                "SELECT * FROM registry_artifacts WHERE id = ?1",
+                params![artifact_id],
+                registry_artifact_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("registry artifact {artifact_id}")))?;
+        let from = Channel::parse(&current.channel).ok_or_else(|| {
+            StoreError::Other(anyhow!(
+                "registry artifact {artifact_id} has corrupt channel '{}'",
+                current.channel
+            ))
+        })?;
+        let latest: Option<RegistryPromotionRow> = tx
+            .query_row(
+                "SELECT * FROM registry_promotions WHERE artifact_id = ?1 ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+                params![artifact_id],
+                registry_promotion_from_row,
+            )
+            .optional()?;
+        let target_channel = latest
+            .as_ref()
+            .and_then(|p| p.rollback_target.get("channel"))
+            .and_then(|v| v.as_str())
+            .and_then(Channel::parse)
+            .ok_or_else(|| {
+                StoreError::Conflict(format!(
+                    "registry artifact {artifact_id} has no recorded rollback target; a rollback with no recorded target is an operator incident, not a command (spec §5.5)"
+                ))
+            })?;
+        if !from.is_rollback_to(target_channel) {
+            return Err(StoreError::InvalidTransition(format!(
+                "registry artifact {artifact_id} in {} cannot roll back to recorded target {}; rollback returns to a strictly earlier live channel",
+                from.as_str(),
+                target_channel.as_str()
+            )));
+        }
+        if from == Channel::Prod && actor.surface != ActorSurface::Operator {
+            return Err(StoreError::Validation(
+                "rolling back the prod channel is oz's call, like promoting to it: operator surface required".into(),
+            ));
+        }
+        let rollback_target = json!({
+            "artifact_id": current.id,
+            "kind": current.kind,
+            "name": current.name,
+            "version": current.version,
+            "content_hash": current.content_hash,
+            "channel": from.as_str(),
+        });
+        let now = now_ms();
+        tx.execute(
+            "INSERT INTO registry_promotions(id, artifact_id, from_channel, to_channel, actor, actor_surface, evidence_artifact_id, rollback_target_json, created_at_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                new_id("promo"),
+                artifact_id,
+                from.as_str(),
+                target_channel.as_str(),
+                actor.provenance(),
+                actor.surface.as_str(),
+                evidence_artifact_id,
+                rollback_target.to_string(),
+                now
+            ],
+        )?;
+        tx.execute(
+            "UPDATE registry_artifacts SET channel = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![target_channel.as_str(), now, artifact_id],
+        )?;
+        self.append_event_tx(
+            &tx,
+            current.provenance_task_id.as_deref(),
+            current.provenance_run_id.as_deref(),
+            "promotion.rolled_back",
+            actor.surface.as_str(),
+            Some(&actor.id),
+            json!({
+                "schema_version": 1,
+                "artifact_id": artifact_id,
+                "kind": current.kind,
+                "name": current.name,
+                "version": current.version,
+                "from_channel": from.as_str(),
+                "to_channel": target_channel.as_str(),
+                "evidence_artifact_id": evidence_artifact_id,
+                "rollback_target": rollback_target,
+                "actor": actor.provenance(),
+            }),
+        )?;
+        let row = tx.query_row(
+            "SELECT * FROM registry_artifacts WHERE id = ?1",
+            params![artifact_id],
+            registry_artifact_from_row,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// Pin exact artifact versions to a task (spec §7.3).
+    /// Pins are immutable once set: re-pinning the same
+    /// version replays, a different version conflicts —
+    /// upgrades apply to new tasks.
+    pub fn pin_task_artifacts(
+        &self,
+        actor: &Actor,
+        task_id: &str,
+        pins: &[(String, String, String)],
+    ) -> StoreResult<Vec<TaskArtifactPinRow>> {
+        self.ensure_writable()?;
+        if actor.surface == ActorSurface::View {
+            return Err(StoreError::Validation(
+                "view surface may not pin task artifacts".into(),
+            ));
+        }
+        let mut conn = self.lock_writable()?;
+        let tx = conn.transaction()?;
+        let task_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1)",
+            params![task_id],
+            |row| row.get(0),
+        )?;
+        if !task_exists {
+            return Err(StoreError::NotFound(format!("task {task_id}")));
+        }
+        let now = now_ms();
+        for (kind, name, version) in pins {
+            let artifact: RegistryArtifactRow = tx
+                .query_row(
+                    "SELECT * FROM registry_artifacts WHERE kind = ?1 AND name = ?2 AND version = ?3",
+                    params![kind, name, version],
+                    registry_artifact_from_row,
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    StoreError::NotFound(format!(
+                        "registry artifact {kind}/{name}@{version} to pin"
+                    ))
+                })?;
+            if matches!(artifact.channel.as_str(), "revoked" | "rejected") {
+                return Err(StoreError::Validation(format!(
+                    "cannot pin {kind}/{name}@{version}: channel is {}",
+                    artifact.channel
+                )));
+            }
+            let existing: Option<TaskArtifactPinRow> = tx
+                .query_row(
+                    "SELECT * FROM task_artifact_pins WHERE task_id = ?1 AND kind = ?2 AND name = ?3",
+                    params![task_id, kind, name],
+                    task_pin_from_row,
+                )
+                .optional()?;
+            match existing {
+                Some(pin) if pin.version == *version => {}
+                Some(pin) => {
+                    return Err(StoreError::Conflict(format!(
+                        "task {task_id} already pins {kind}/{name}@{}; pins are exact and immutable, upgrades apply to new tasks",
+                        pin.version
+                    )));
+                }
+                None => {
+                    tx.execute(
+                        "INSERT INTO task_artifact_pins(task_id, artifact_id, kind, name, version, pinned_at_ms)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![task_id, artifact.id, kind, name, version, now],
+                    )?;
+                }
+            }
+        }
+        self.append_event_tx(
+            &tx,
+            Some(task_id),
+            None,
+            "registry.pinned",
+            actor.surface.as_str(),
+            Some(&actor.id),
+            json!({
+                "schema_version": 1,
+                "task_id": task_id,
+                "pins": pins
+                    .iter()
+                    .map(|(kind, name, version)| json!({"kind": kind, "name": name, "version": version}))
+                    .collect::<Vec<_>>(),
+                "actor": actor.provenance(),
+            }),
+        )?;
+        let mut stmt =
+            tx.prepare("SELECT * FROM task_artifact_pins WHERE task_id = ?1 ORDER BY kind, name")?;
+        let rows = stmt.query_map(params![task_id], task_pin_from_row)?;
+        let pins_out = rows.collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+        tx.commit()?;
+        Ok(pins_out)
+    }
+
+    pub fn task_artifact_pins(&self, task_id: &str) -> StoreResult<Vec<TaskArtifactPinRow>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT * FROM task_artifact_pins WHERE task_id = ?1 ORDER BY kind, name")?;
+        let rows = stmt.query_map(params![task_id], task_pin_from_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Revoked/rejected/missing pins for a task. The executor
+    /// checks this before work: a run pinning a revoked
+    /// version fails honestly at next use, never silently
+    /// swaps versions mid-run (spec §7.3).
+    pub fn check_task_pins(&self, task_id: &str) -> StoreResult<Vec<PinViolation>> {
+        let pins = self.task_artifact_pins(task_id)?;
+        let mut violations = Vec::new();
+        for pin in pins {
+            match self.get_registry_artifact(&pin.artifact_id)? {
+                None => violations.push(PinViolation {
+                    kind: pin.kind,
+                    name: pin.name,
+                    version: pin.version,
+                    problem: "missing".to_string(),
+                }),
+                Some(artifact) if matches!(artifact.channel.as_str(), "revoked" | "rejected") => {
+                    violations.push(PinViolation {
+                        kind: pin.kind,
+                        name: pin.name,
+                        version: pin.version,
+                        problem: artifact.channel.clone(),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(violations)
+    }
+
+    // ---- provider candidates (spec §6) ----
+
+    /// Create (or, while still a candidate/rejected, revise)
+    /// a provider candidate definition. Candidates start
+    /// disabled: present in the registry, absent from
+    /// rotation. Definitions carry env-var names only.
+    pub fn upsert_provider_candidate(
+        &self,
+        actor: &Actor,
+        entry_name: &str,
+        definition: &Value,
+    ) -> StoreResult<ProviderCandidateRow> {
+        self.ensure_writable()?;
+        if actor.surface == ActorSurface::View {
+            return Err(StoreError::Validation(
+                "view surface may not propose provider candidates".into(),
+            ));
+        }
+        validate_provider_candidate_definition(entry_name, definition)
+            .map_err(StoreError::Validation)?;
+        let mut conn = self.lock_writable()?;
+        let tx = conn.transaction()?;
+        let existing: Option<ProviderCandidateRow> = tx
+            .query_row(
+                "SELECT * FROM provider_candidates WHERE entry_name = ?1",
+                params![entry_name],
+                provider_candidate_from_row,
+            )
+            .optional()?;
+        let now = now_ms();
+        match &existing {
+            None => {
+                tx.execute(
+                    "INSERT INTO provider_candidates(entry_name, definition_json, state, probe_artifact_ids_json, tier, tier_evidence_artifact_id, rejection_reason, created_at_ms, updated_at_ms)
+                     VALUES(?1, ?2, 'candidate', '[]', NULL, NULL, NULL, ?3, ?3)",
+                    params![entry_name, definition.to_string(), now],
+                )?;
+            }
+            Some(row) if matches!(row.state.as_str(), "candidate" | "rejected") => {
+                tx.execute(
+                    "UPDATE provider_candidates SET definition_json = ?1, state = 'candidate',
+                            rejection_reason = NULL, updated_at_ms = ?2 WHERE entry_name = ?3",
+                    params![definition.to_string(), now, entry_name],
+                )?;
+            }
+            Some(row) => {
+                return Err(StoreError::Conflict(format!(
+                    "provider candidate '{entry_name}' is in state {}; its definition is frozen once probing starts",
+                    row.state
+                )));
+            }
+        }
+        self.append_event_tx(
+            &tx,
+            None,
+            None,
+            "provider.candidate_registered",
+            actor.surface.as_str(),
+            Some(&actor.id),
+            json!({
+                "schema_version": 1,
+                "entry_name": entry_name,
+                "state": "candidate",
+                "actor": actor.provenance(),
+            }),
+        )?;
+        let row = tx.query_row(
+            "SELECT * FROM provider_candidates WHERE entry_name = ?1",
+            params![entry_name],
+            provider_candidate_from_row,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn get_provider_candidate(
+        &self,
+        entry_name: &str,
+    ) -> StoreResult<Option<ProviderCandidateRow>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT * FROM provider_candidates WHERE entry_name = ?1",
+                params![entry_name],
+                provider_candidate_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_provider_candidates(
+        &self,
+        state: Option<&str>,
+    ) -> StoreResult<Vec<ProviderCandidateRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT * FROM provider_candidates WHERE (?1 IS NULL OR state = ?1) ORDER BY entry_name",
+        )?;
+        let rows = stmt.query_map(params![state], provider_candidate_from_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Advance a candidate and/or record probe + tier evidence
+    /// (spec §§6.1–6.3). Prod admission is operator-only.
+    /// Setting a tier requires evidence artifact, except an
+    /// operator override recorded as such in the event.
+    /// Reaching `probed` appends `provider.candidate_probed`;
+    /// a tier change appends `provider.tier_changed`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_provider_candidate(
+        &self,
+        actor: &Actor,
+        entry_name: &str,
+        to_state: Option<ProviderCandidateState>,
+        probe_artifact_id: Option<&str>,
+        tier: Option<&str>,
+        tier_evidence_artifact_id: Option<&str>,
+        rejection_reason: Option<&str>,
+    ) -> StoreResult<ProviderCandidateRow> {
+        self.ensure_writable()?;
+        if actor.surface == ActorSurface::View {
+            return Err(StoreError::Validation(
+                "view surface may not mutate provider candidates".into(),
+            ));
+        }
+        if let Some(tier) = tier {
+            if !valid_minimum_tier(tier) {
+                return Err(StoreError::Validation(format!(
+                    "provider tier '{tier}' invalid: weak|standard|strong"
+                )));
+            }
+            if tier_evidence_artifact_id.is_none() && actor.surface != ActorSurface::Operator {
+                return Err(StoreError::Validation(
+                    "assigning a capability tier requires recorded evidence (benchmark/probe artifact); config may lower freely, raising needs evidence or a recorded oz override (spec §§4, 6.3)".into(),
+                ));
+            }
+        }
+        let mut conn = self.lock_writable()?;
+        let tx = conn.transaction()?;
+        let current: ProviderCandidateRow = tx
+            .query_row(
+                "SELECT * FROM provider_candidates WHERE entry_name = ?1",
+                params![entry_name],
+                provider_candidate_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("provider candidate {entry_name}")))?;
+        let from = ProviderCandidateState::parse(&current.state).ok_or_else(|| {
+            StoreError::Other(anyhow!(
+                "provider candidate {entry_name} has corrupt state '{}'",
+                current.state
+            ))
+        })?;
+        let to = to_state.unwrap_or(from);
+        if to != from && !from.can_transition_to(to) {
+            return Err(StoreError::InvalidTransition(format!(
+                "provider candidate '{entry_name}' cannot move {} -> {}; lifecycle is candidate -> probing -> probed -> preview -> prod, or -> rejected",
+                from.as_str(),
+                to.as_str()
+            )));
+        }
+        if to == ProviderCandidateState::Prod && actor.surface != ActorSurface::Operator {
+            return Err(StoreError::Validation(
+                "admitting a provider candidate to prod is oz's call, unconditionally: operator surface required (spec §4)".into(),
+            ));
+        }
+        let mut probe_ids = current.probe_artifact_ids.clone();
+        if let Some(probe_id) = probe_artifact_id {
+            if !probe_ids.iter().any(|p| p == probe_id) {
+                probe_ids.push(probe_id.to_string());
+            }
+        }
+        let now = now_ms();
+        tx.execute(
+            "UPDATE provider_candidates SET state = ?1, probe_artifact_ids_json = ?2,
+                    tier = COALESCE(?3, tier),
+                    tier_evidence_artifact_id = COALESCE(?4, tier_evidence_artifact_id),
+                    rejection_reason = CASE WHEN ?1 = 'rejected' THEN ?5 ELSE rejection_reason END,
+                    updated_at_ms = ?6
+             WHERE entry_name = ?7",
+            params![
+                to.as_str(),
+                serde_json::to_string(&probe_ids).unwrap_or_else(|_| "[]".into()),
+                tier,
+                tier_evidence_artifact_id,
+                rejection_reason,
+                now,
+                entry_name
+            ],
+        )?;
+        if to == ProviderCandidateState::Probed && from != ProviderCandidateState::Probed {
+            self.append_event_tx(
+                &tx,
+                None,
+                None,
+                "provider.candidate_probed",
+                actor.surface.as_str(),
+                Some(&actor.id),
+                json!({
+                    "schema_version": 1,
+                    "entry_name": entry_name,
+                    "probe_artifact_ids": probe_ids,
+                    "actor": actor.provenance(),
+                }),
+            )?;
+        }
+        if let Some(tier) = tier {
+            if current.tier.as_deref() != Some(tier) {
+                self.append_event_tx(
+                    &tx,
+                    None,
+                    None,
+                    "provider.tier_changed",
+                    actor.surface.as_str(),
+                    Some(&actor.id),
+                    json!({
+                        "schema_version": 1,
+                        "entry_name": entry_name,
+                        "from_tier": current.tier,
+                        "to_tier": tier,
+                        "tier_evidence_artifact_id": tier_evidence_artifact_id,
+                        "oz_override": tier_evidence_artifact_id.is_none(),
+                        "actor": actor.provenance(),
+                    }),
+                )?;
+            }
+        }
+        if to != from && !matches!(to, ProviderCandidateState::Probed) {
+            self.append_event_tx(
+                &tx,
+                None,
+                None,
+                "provider.candidate_state_changed",
+                actor.surface.as_str(),
+                Some(&actor.id),
+                json!({
+                    "schema_version": 1,
+                    "entry_name": entry_name,
+                    "from_state": from.as_str(),
+                    "to_state": to.as_str(),
+                    "rejection_reason": rejection_reason,
+                    "actor": actor.provenance(),
+                }),
+            )?;
+        }
+        let row = tx.query_row(
+            "SELECT * FROM provider_candidates WHERE entry_name = ?1",
+            params![entry_name],
+            provider_candidate_from_row,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    // ---- quirk fixtures (spec §6.4) ----
+
+    /// Record a provider-quirk fixture: provider, field/shape,
+    /// observed failure, redacted recorded exchange, fix
+    /// commit. A new quirk becomes a fixture before it becomes
+    /// a fix, so the failure stays reproducible.
+    pub fn add_quirk_fixture(
+        &self,
+        actor: &Actor,
+        provider: &str,
+        name: &str,
+        fixture_artifact_id: Option<&str>,
+        fix_commit: Option<&str>,
+        detail: &Value,
+    ) -> StoreResult<QuirkFixtureRow> {
+        self.ensure_writable()?;
+        if actor.surface == ActorSurface::View {
+            return Err(StoreError::Validation(
+                "view surface may not record quirk fixtures".into(),
+            ));
+        }
+        if provider.trim().is_empty() || name.trim().is_empty() {
+            return Err(StoreError::Validation(
+                "quirk fixture requires non-empty provider and name".into(),
+            ));
+        }
+        reject_secret_shaped(detail, "quirk fixture detail").map_err(StoreError::Validation)?;
+        let mut conn = self.lock_writable()?;
+        let tx = conn.transaction()?;
+        let existing: Option<QuirkFixtureRow> = tx
+            .query_row(
+                "SELECT * FROM quirk_fixtures WHERE provider = ?1 AND name = ?2",
+                params![provider, name],
+                quirk_fixture_from_row,
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            if existing.fixture_artifact_id.as_deref() == fixture_artifact_id {
+                return Ok(existing);
+            }
+            return Err(StoreError::Conflict(format!(
+                "quirk fixture {provider}/{name} already recorded with fixture artifact {:?}; fixtures are evidence, record a new name for a new exchange",
+                existing.fixture_artifact_id
+            )));
+        }
+        let id = new_id("quirk");
+        tx.execute(
+            "INSERT INTO quirk_fixtures(id, provider, name, fixture_artifact_id, fix_commit, detail_json, created_at_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                provider,
+                name,
+                fixture_artifact_id,
+                fix_commit,
+                detail.to_string(),
+                now_ms()
+            ],
+        )?;
+        self.append_event_tx(
+            &tx,
+            None,
+            None,
+            "provider.quirk_fixture_recorded",
+            actor.surface.as_str(),
+            Some(&actor.id),
+            json!({
+                "schema_version": 1,
+                "quirk_id": id,
+                "provider": provider,
+                "name": name,
+                "fixture_artifact_id": fixture_artifact_id,
+                "fix_commit": fix_commit,
+                "actor": actor.provenance(),
+            }),
+        )?;
+        let row = tx.query_row(
+            "SELECT * FROM quirk_fixtures WHERE id = ?1",
+            params![id],
+            quirk_fixture_from_row,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn list_quirk_fixtures(&self, provider: Option<&str>) -> StoreResult<Vec<QuirkFixtureRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT * FROM quirk_fixtures WHERE (?1 IS NULL OR provider = ?1) ORDER BY provider, name",
+        )?;
+        let rows = stmt.query_map(params![provider], quirk_fixture_from_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn get_quirk_fixture(&self, id: &str) -> StoreResult<Option<QuirkFixtureRow>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT * FROM quirk_fixtures WHERE id = ?1",
+                params![id],
+                quirk_fixture_from_row,
+            )
+            .optional()?)
+    }
+
+    // ---- promotion requests (spec §§5.3–5.4, 11) ----
+
+    /// Create a promotion request with gate evidence. The
+    /// request is the artifact oz decides on; deciding it
+    /// records the decision, executing the promotion is the
+    /// promotion machinery's job (operator surface).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_promotion_request(
+        &self,
+        actor: &Actor,
+        task_id: Option<&str>,
+        kind: &str,
+        artifact_id: Option<&str>,
+        provider_entry_name: Option<&str>,
+        target_channel: Option<&str>,
+        gates: &Value,
+        rollback_target: &Value,
+    ) -> StoreResult<PromotionRequestRow> {
+        self.ensure_writable()?;
+        if actor.surface == ActorSurface::View {
+            return Err(StoreError::Validation(
+                "view surface may not create promotion requests".into(),
+            ));
+        }
+        if !matches!(kind, "deploy" | "artifact" | "provider") {
+            return Err(StoreError::Validation(format!(
+                "promotion request kind '{kind}' invalid: deploy|artifact|provider"
+            )));
+        }
+        if let Some(target) = target_channel {
+            if Channel::parse(target).is_none() && ProviderCandidateState::parse(target).is_none() {
+                return Err(StoreError::Validation(format!(
+                    "promotion request target_channel '{target}' invalid"
+                )));
+            }
+        }
+        if !gates.is_object() {
+            return Err(StoreError::Validation(
+                "promotion request gates must be a JSON object of gate evidence (build/tests/lint/review/migration/quirk)".into(),
+            ));
+        }
+        reject_secret_shaped(gates, "promotion request gates").map_err(StoreError::Validation)?;
+        let prod_bound = kind == "deploy" || target_channel == Some("prod");
+        if prod_bound && !rollback_target.is_object() {
+            return Err(StoreError::Validation(
+                "a prod-bound promotion request must record its rollback target (prior version/binary hash/db backup) before it can be decided; a promotion without one refuses to start (spec §4)".into(),
+            ));
+        }
+        let mut conn = self.lock_writable()?;
+        let tx = conn.transaction()?;
+        let now = now_ms();
+        let id = new_id("promreq");
+        tx.execute(
+            "INSERT INTO promotion_requests(id, task_id, kind, artifact_id, provider_entry_name, target_channel, gates_json, rollback_target_json, state, requested_by, decided_by, decided_at_ms, created_at_ms, updated_at_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, NULL, NULL, ?10, ?10)",
+            params![
+                id,
+                task_id,
+                kind,
+                artifact_id,
+                provider_entry_name,
+                target_channel,
+                gates.to_string(),
+                rollback_target.to_string(),
+                actor.provenance(),
+                now
+            ],
+        )?;
+        self.append_event_tx(
+            &tx,
+            task_id,
+            None,
+            "promotion.requested",
+            actor.surface.as_str(),
+            Some(&actor.id),
+            json!({
+                "schema_version": 1,
+                "promotion_request_id": id,
+                "kind": kind,
+                "artifact_id": artifact_id,
+                "provider_entry_name": provider_entry_name,
+                "target_channel": target_channel,
+                "gates": gates,
+                "rollback_target": rollback_target,
+                "actor": actor.provenance(),
+            }),
+        )?;
+        let row = tx.query_row(
+            "SELECT * FROM promotion_requests WHERE id = ?1",
+            params![id],
+            promotion_request_from_row,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn get_promotion_request(&self, id: &str) -> StoreResult<Option<PromotionRequestRow>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT * FROM promotion_requests WHERE id = ?1",
+                params![id],
+                promotion_request_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_promotion_requests(
+        &self,
+        state: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<Vec<PromotionRequestRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT * FROM promotion_requests WHERE (?1 IS NULL OR state = ?1)
+             ORDER BY created_at_ms DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![state, limit.clamp(1, 10_000)],
+            promotion_request_from_row,
+        )?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Decide a pending promotion request. Prod-bound
+    /// requests (deploy, or target prod) are oz-only by actor
+    /// surface; approval expiry/silence is never consent, so
+    /// only an explicit decide moves state.
+    pub fn decide_promotion_request(
+        &self,
+        actor: &Actor,
+        id: &str,
+        approve: bool,
+    ) -> StoreResult<PromotionRequestRow> {
+        self.ensure_writable()?;
+        if actor.surface == ActorSurface::View {
+            return Err(StoreError::Validation(
+                "view surface may not decide promotion requests".into(),
+            ));
+        }
+        let mut conn = self.lock_writable()?;
+        let tx = conn.transaction()?;
+        let current: PromotionRequestRow = tx
+            .query_row(
+                "SELECT * FROM promotion_requests WHERE id = ?1",
+                params![id],
+                promotion_request_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("promotion request {id}")))?;
+        if current.state != "pending" {
+            return Err(StoreError::InvalidTransition(format!(
+                "promotion request {id} is already {}; only pending requests can be decided",
+                current.state
+            )));
+        }
+        let prod_bound =
+            current.kind == "deploy" || current.target_channel.as_deref() == Some("prod");
+        if prod_bound && actor.surface != ActorSurface::Operator {
+            return Err(StoreError::Validation(
+                "deciding a prod-bound promotion request is oz's call, unconditionally: operator surface required (spec §4)".into(),
+            ));
+        }
+        let now = now_ms();
+        let state = if approve { "approved" } else { "rejected" };
+        tx.execute(
+            "UPDATE promotion_requests SET state = ?1, decided_by = ?2, decided_at_ms = ?3, updated_at_ms = ?3 WHERE id = ?4",
+            params![state, actor.provenance(), now, id],
+        )?;
+        self.append_event_tx(
+            &tx,
+            current.task_id.as_deref(),
+            None,
+            "promotion.decided",
+            actor.surface.as_str(),
+            Some(&actor.id),
+            json!({
+                "schema_version": 1,
+                "promotion_request_id": id,
+                "kind": current.kind,
+                "target_channel": current.target_channel,
+                "state": state,
+                "decided_by": actor.provenance(),
+            }),
+        )?;
+        let row = tx.query_row(
+            "SELECT * FROM promotion_requests WHERE id = ?1",
+            params![id],
+            promotion_request_from_row,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8305,7 +9985,7 @@ mod tests {
     fn migration_v1_to_v3_backfills_roots_and_reservations() {
         let home = make_v1_home("migrate-v2");
         let store = KernelStore::open(&home, Redactor::default()).unwrap();
-        assert_eq!(store.schema_version(), 3);
+        assert_eq!(store.schema_version(), 4);
         let task = store.get_task("task_v1").unwrap().unwrap();
         assert_eq!(task.root_task_id, "task_v1");
         assert_eq!(task.depth, 0);
@@ -8348,7 +10028,7 @@ mod tests {
         store.release_instance_lock();
         // Reopen is a no-op migration-wise.
         let reopened = KernelStore::open(&home, Redactor::default()).unwrap();
-        assert_eq!(reopened.schema_version(), 3);
+        assert_eq!(reopened.schema_version(), 4);
         assert_eq!(reopened.tree_tasks("task_v1").unwrap().len(), 2);
         reopened.release_instance_lock();
     }

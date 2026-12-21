@@ -2,6 +2,7 @@
 //! cancellation tokens, and command surface used by http/cli.
 //! Representations are clients of this state, never owners.
 
+use crate::accretion;
 use crate::executor;
 use crate::model::*;
 use crate::process::ProcessManager;
@@ -601,6 +602,36 @@ impl Kernel {
                 }
             }
         }
+        // Slice 4 §5.1: self-modification is derived by the
+        // kernel from repo identity (canonical remote or
+        // registered repo key), never asserted by the client.
+        // Existing-checkout/read-only modes refuse for
+        // self-tasks: worktree only, the live deployment is a
+        // protected path. (Brief spec/defect reference check
+        // is accretion::check_brief_reference; carding at
+        // creation is the api layer's surface.)
+        let accretion_cfg = &self.inner.config.accretion;
+        let remote = req
+            .repo_path
+            .as_deref()
+            .and_then(|repo| accretion::repo_remote_url(Path::new(repo)));
+        let is_self =
+            accretion::is_harness_repo(remote.as_deref(), repo_key.as_deref(), accretion_cfg);
+        accretion::check_self_task_mode(is_self, req.workspace_mode)
+            .map_err(StoreError::Conflict)?;
+        let mut owned_req;
+        let req = if is_self && req.source_kind != "self_modification" {
+            owned_req = req.clone();
+            owned_req.source_kind = accretion::derive_source_kind(
+                &req.source_kind,
+                remote.as_deref(),
+                repo_key.as_deref(),
+                accretion_cfg,
+            );
+            &owned_req
+        } else {
+            req
+        };
         let created = self.inner.store.create_task(
             req,
             idempotency_key,

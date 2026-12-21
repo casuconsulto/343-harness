@@ -737,6 +737,38 @@ async fn execute_run_inner(
         return finish_cancelled(&inner, &task, &run, None).await;
     }
 
+    // Slice 4 §7.3: per-task artifact pins are exact versions.
+    // A revoked/rejected/missing pin fails honestly before
+    // work starts — never a silent version swap mid-run.
+    match store.check_task_pins(&task.id) {
+        Ok(violations) if !violations.is_empty() => {
+            let detail = violations
+                .iter()
+                .map(|v| format!("{}/{}@{} {}", v.kind, v.name, v.version, v.problem))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = store.append_event(
+                Some(&task.id),
+                Some(&run.id),
+                "registry.pin_violation",
+                "kernel",
+                json!({
+                    "schema_version": 1,
+                    "violations": violations,
+                }),
+            );
+            return finish_attention(
+                &inner,
+                &task,
+                &run,
+                "registry_pin_revoked",
+                &format!("pinned registry artifact(s) no longer runnable: {detail}"),
+            )
+            .await;
+        }
+        _ => {}
+    }
+
     // ---- workspace preparation ----
     let grants = effective_grants(&inner, &task, &run.id);
     let repo_canonical = PathBuf::from(&repo_path)
@@ -3043,7 +3075,18 @@ fn classify_tool(
             registry.tool_risk_class(tool_name)
         },
     };
-    let decision = policy::classify(tool_name, args, &ctx.workspace, ctx.mode, &knowledge);
+    // Slice 4 §5.2: protected-path registry denies outright
+    // (live deployment), layered over ordinary classification
+    // and before any grant coverage check downstream.
+    let protected = ctx.inner.config.accretion.protected_path_list();
+    let decision = policy::classify_with_protected_paths(
+        tool_name,
+        args,
+        &ctx.workspace,
+        ctx.mode,
+        &knowledge,
+        &protected,
+    );
     // keep-alive is a grant/approval decision, never a model
     // self-grant (H7). Layer it over an otherwise-allowed or
     // approval-bound process spawn.
@@ -6398,6 +6441,14 @@ fn write_child_handoff(
             "denied": approvals_denied,
             "cancelled": approvals_cancelled,
         },
+        // Slice 4 §9 honest label: present only when the
+        // router/reshaping path recorded degradation in the
+        // task routing; never fabricated from the floor alone.
+        "degraded": serde_json::from_str::<Value>(&task.routing_json)
+            .ok()
+            .and_then(|routing| DegradedInfo::from_routing(&routing))
+            .map(|d| json!(d))
+            .unwrap_or(Value::Null),
         "integration_status": task.integration_status,
         "workspace_mode": task.workspace_mode,
         "workspace_path": run.workspace_path,

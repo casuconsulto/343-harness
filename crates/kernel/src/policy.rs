@@ -13,10 +13,11 @@
 //! cwd/env confinement in the process manager — a tripwire, not a
 //! sandbox claim.
 
+use crate::accretion::{is_protected_path, protected_path_root};
 use crate::model::{GrantRow, GrantScope, WorkspaceMode};
 use crate::sha256::sha256_hex;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tools::path_safety;
 
 pub use path_safety::{
@@ -350,6 +351,88 @@ pub fn classify(
             },
         ),
     }
+}
+
+/// Slice 4 §5.2: classification with the protected-path
+/// registry layered over `classify`. A write (or process cwd,
+/// or shell command naming the path) under a protected path —
+/// the live binary, checkout, unit, providers.toml, env,
+/// state home, ledger, kernel db — is denied outright, not
+/// carded: there is no approval that makes a task write the
+/// running deployment. Promotion machinery is the only
+/// writer, and it runs as the operator surface, not a task.
+/// This check runs before grant coverage in the executor, so
+/// no grant can cover it either.
+pub fn classify_with_protected_paths(
+    tool_name: &str,
+    args: &Value,
+    workspace: &Path,
+    mode: WorkspaceMode,
+    knowledge: &ToolKnowledge,
+    protected: &[PathBuf],
+) -> PolicyDecision {
+    if !protected.is_empty() {
+        let deny = |root: &PathBuf, what: &str| {
+            PolicyDecision::Deny(format!(
+                "protected path: {what} falls under {} (live deployment registry, slice 4 §5.2); writes there are denied outright, not carded — promotion machinery is the only writer",
+                root.display()
+            ))
+        };
+        match tool_name {
+            "write_file" | "patch_file" => {
+                let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let resolved = resolve_tool_path(workspace, raw);
+                if let Some(root) = protected_path_root(&resolved, protected) {
+                    return deny(root, raw);
+                }
+            }
+            "run_shell" | "run_process" => {
+                let cwd_raw = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
+                let cwd = resolve_tool_path(workspace, cwd_raw);
+                if let Some(root) = protected_path_root(&cwd, protected) {
+                    return deny(root, cwd_raw);
+                }
+                let command_text = if tool_name == "run_shell" {
+                    args.get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    args.get("argv")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default()
+                };
+                for root in protected {
+                    let root_text = root.display().to_string();
+                    if !root_text.is_empty() && command_text.contains(&root_text) {
+                        return deny(root, "command referencing a protected path");
+                    }
+                }
+            }
+            _ => {}
+        }
+        // An existing checkout that *is* inside a protected
+        // path (pointed at the live checkout) denies every
+        // writing tool, whatever the relative path. Worktree
+        // mode is exempt: sanctioned worktrees live under the
+        // protected state home by design, and their writes are
+        // already checked path-by-path above.
+        if mode == WorkspaceMode::ExistingCheckout
+            && matches!(tool_name, "write_file" | "patch_file" | "run_shell" | "run_process")
+            && is_protected_path(workspace, protected)
+        {
+            if let Some(root) = protected_path_root(workspace, protected) {
+                return deny(root, "workspace");
+            }
+        }
+    }
+    classify(tool_name, args, workspace, mode, knowledge)
 }
 
 /// True when an enforceable grant covers the requested scope

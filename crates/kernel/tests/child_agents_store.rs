@@ -817,7 +817,7 @@ fn read_only_store_queries_without_mutators() {
     // compile. Runtime checks cover the query surface.
     let ro = store.read_only_view();
     assert!(ro.is_read_only());
-    assert_eq!(ro.schema_version(), 3);
+    assert_eq!(ro.schema_version(), 4);
     assert_eq!(ro.children_of(&root.task.id).unwrap().len(), 1);
     assert!(ro.tree(&root.task.id).unwrap().is_some());
     assert_eq!(ro.roots(10).unwrap().len(), 1);

@@ -645,6 +645,68 @@ pub fn valid_minimum_tier(tier: &str) -> bool {
     MINIMUM_TIERS.contains(&tier)
 }
 
+pub fn tier_rank(tier: &str) -> Option<u8> {
+    match tier {
+        "weak" => Some(0),
+        "standard" => Some(1),
+        "strong" => Some(2),
+        _ => None,
+    }
+}
+
+/// Honest degradation label (slice 4 spec §9): a run completed
+/// under degradation records this in its handoff/run record.
+/// `succeeded_verified` under a lowered floor says so; there is
+/// no silent quality cliff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DegradedInfo {
+    pub tier_used: String,
+    pub floor: Option<String>,
+    pub reshaped: bool,
+}
+
+impl DegradedInfo {
+    /// `Some` when the run actually degraded: it was reshaped
+    /// for weak supply, or the tier used sits below the floor
+    /// the task originally asked for (oz lowered it, recorded).
+    /// Running at/above the floor unreshaped is not degraded.
+    pub fn assess(tier_used: &str, floor: Option<&str>, reshaped: bool) -> Option<Self> {
+        let below_floor = match (tier_rank(tier_used), floor.and_then(tier_rank)) {
+            (Some(used), Some(floor_rank)) => used < floor_rank,
+            _ => false,
+        };
+        if reshaped || below_floor {
+            Some(Self {
+                tier_used: tier_used.to_string(),
+                floor: floor.map(|f| f.to_string()),
+                reshaped,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Read the label off a stored routing object: the router /
+    /// reshaping path records `degraded_tier_used` + `reshaped`
+    /// alongside `minimum_tier` (the floor). Absent tier-used
+    /// means no degradation was recorded — never fabricated.
+    pub fn from_routing(routing: &Value) -> Option<Self> {
+        let tier_used = routing.get("degraded_tier_used")?.as_str()?;
+        if !valid_minimum_tier(tier_used) {
+            return None;
+        }
+        let floor = routing
+            .get("minimum_tier")
+            .and_then(|v| v.as_str())
+            .filter(|t| valid_minimum_tier(t));
+        let reshaped = routing
+            .get("reshaped")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        Self::assess(tier_used, floor, reshaped)
+    }
+}
+
 /// Parse stored task JSON strictly (M9): corrupt budget /
 /// verification / routing JSON is an error the executor turns
 /// into needs_attention, never a silent default. Returns a
@@ -678,6 +740,10 @@ pub const ROUTING_KEYS: &[&str] = &[
     // Slice 2 §10.1: soft ranking penalty for entries already
     // running siblings; best-effort, never a hard constraint.
     "prefer_distinct_entry",
+    // Slice 4 §9 degradation label inputs, recorded by the
+    // router/reshaping path, read into the handoff.
+    "degraded_tier_used",
+    "reshaped",
 ];
 
 /// Validate a routing object: allowlisted keys only, every
@@ -729,6 +795,7 @@ pub fn validate_routing_value(value: &Value) -> Result<(), String> {
         "local_first",
         "allow_unknown_cost",
         "prefer_distinct_entry",
+        "reshaped",
     ] {
         if let Some(v) = present(key) {
             if !v.is_boolean() {
@@ -755,6 +822,16 @@ pub fn validate_routing_value(value: &Value) -> Result<(), String> {
             match v.as_str() {
                 Some(text) if !text.trim().is_empty() => {}
                 _ => return Err(format!("routing.{key} must be a non-empty string; got {v}")),
+            }
+        }
+    }
+    if let Some(tier) = present("degraded_tier_used") {
+        match tier.as_str() {
+            Some(t) if valid_minimum_tier(t) => {}
+            _ => {
+                return Err(format!(
+                    "routing.degraded_tier_used must be one of {MINIMUM_TIERS:?}; got {tier}"
+                ))
             }
         }
     }
@@ -1064,6 +1141,234 @@ pub struct VerificationRow {
     pub finished_at_ms: Option<i64>,
 }
 
+/// Slice 4 `[accretion]` config (spec §11): preview channel,
+/// auto-preview policy switch (default off), benchmark pack
+/// ref, the protected-path registry, and the harness repo
+/// identity. Closed key set, same discipline as `[kernel]`:
+/// unknown keys are named startup errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccretionConfig {
+    pub preview_port: Option<u16>,
+    pub preview_home: Option<String>,
+    /// Recorded policy switch: agent dev -> preview promotion
+    /// allowed only when true. Default off (spec §14.2). Prod
+    /// is never policy-promoted, switch or no switch.
+    pub auto_preview: bool,
+    /// Registry ref of the tier benchmark pack, e.g. `pack/bench@1.0.0`.
+    pub benchmark_pack: Option<String>,
+    /// Extra protected paths beyond the live_* set.
+    pub protected_paths: Vec<String>,
+    /// Canonical remote url of the harness repo (identity).
+    pub harness_repo_remote: Option<String>,
+    /// Registered repo key of the harness repo (identity).
+    pub harness_repo_key: Option<String>,
+    pub live_binary_path: Option<String>,
+    pub live_checkout_path: Option<String>,
+    pub live_unit_path: Option<String>,
+    pub live_providers_path: Option<String>,
+    pub live_env_path: Option<String>,
+    pub live_home_path: Option<String>,
+    pub live_ledger_path: Option<String>,
+    pub live_kernel_db_path: Option<String>,
+}
+
+impl Default for AccretionConfig {
+    fn default() -> Self {
+        Self {
+            preview_port: None,
+            preview_home: None,
+            auto_preview: false,
+            benchmark_pack: None,
+            protected_paths: Vec::new(),
+            harness_repo_remote: None,
+            harness_repo_key: None,
+            live_binary_path: None,
+            live_checkout_path: None,
+            live_unit_path: None,
+            live_providers_path: None,
+            live_env_path: None,
+            live_home_path: None,
+            live_ledger_path: None,
+            live_kernel_db_path: None,
+        }
+    }
+}
+
+impl AccretionConfig {
+    /// The full protected-path registry (spec §5.2): explicit
+    /// `protected_paths` plus every configured live_* path.
+    /// Writes under any of these deny outright in policy.
+    pub fn protected_path_list(&self) -> Vec<std::path::PathBuf> {
+        let mut paths: Vec<std::path::PathBuf> = self
+            .protected_paths
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect();
+        for live in [
+            &self.live_binary_path,
+            &self.live_checkout_path,
+            &self.live_unit_path,
+            &self.live_providers_path,
+            &self.live_env_path,
+            &self.live_home_path,
+            &self.live_ledger_path,
+            &self.live_kernel_db_path,
+        ] {
+            if let Some(path) = live {
+                paths.push(std::path::PathBuf::from(path));
+            }
+        }
+        paths
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.preview_port == Some(0) {
+            return Err(
+                "accretion config invalid: preview_port must be in 1..=65535 (got 0)".to_string(),
+            );
+        }
+        for (key, value) in [
+            ("preview_home", &self.preview_home),
+            ("benchmark_pack", &self.benchmark_pack),
+            ("harness_repo_remote", &self.harness_repo_remote),
+            ("harness_repo_key", &self.harness_repo_key),
+        ] {
+            if let Some(v) = value {
+                if v.trim().is_empty() {
+                    return Err(format!(
+                        "accretion config invalid: [accretion] {key} must be a non-empty string"
+                    ));
+                }
+            }
+        }
+        for path in &self.protected_paths {
+            if path.trim().is_empty() {
+                return Err(
+                    "accretion config invalid: [accretion] protected_paths entries must be non-empty strings"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse the `[accretion]` table out of providers.toml-shaped
+    /// text. Missing table keeps defaults (auto_preview off, no
+    /// protected paths registered, no harness identity — self
+    /// detection simply never fires). Present-but-wrong is a
+    /// named error.
+    pub fn from_toml_value(value: &toml::Value) -> Result<Self, String> {
+        const KNOWN_KEYS: &[&str] = &[
+            "preview_port",
+            "preview_home",
+            "auto_preview",
+            "benchmark_pack",
+            "protected_paths",
+            "harness_repo_remote",
+            "harness_repo_key",
+            "live_binary_path",
+            "live_checkout_path",
+            "live_unit_path",
+            "live_providers_path",
+            "live_env_path",
+            "live_home_path",
+            "live_ledger_path",
+            "live_kernel_db_path",
+        ];
+        let mut cfg = Self::default();
+        let Some(accretion_value) = value.get("accretion") else {
+            return Ok(cfg);
+        };
+        let table = accretion_value
+            .as_table()
+            .ok_or_else(|| "accretion config invalid: [accretion] must be a table".to_string())?;
+        for key in table.keys() {
+            if !KNOWN_KEYS.contains(&key.as_str()) {
+                return Err(format!(
+                    "accretion config invalid: unknown [accretion] key '{key}' (known: {})",
+                    KNOWN_KEYS.join(", ")
+                ));
+            }
+        }
+        if let Some(v) = table.get("preview_port") {
+            let n = v.as_integer().ok_or_else(|| {
+                format!(
+                    "accretion config invalid: [accretion] preview_port must be an integer in 1..=65535 (got {})",
+                    v.type_str()
+                )
+            })?;
+            if !(1..=65535).contains(&n) {
+                return Err(format!(
+                    "accretion config invalid: [accretion] preview_port must be in 1..=65535 (got {n})"
+                ));
+            }
+            cfg.preview_port = Some(n as u16);
+        }
+        if let Some(v) = table.get("auto_preview") {
+            cfg.auto_preview = v.as_bool().ok_or_else(|| {
+                format!(
+                    "accretion config invalid: [accretion] auto_preview must be a boolean (got {})",
+                    v.type_str()
+                )
+            })?;
+        }
+        let get_string = |key: &str| -> Result<Option<String>, String> {
+            match table.get(key) {
+                None => Ok(None),
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| {
+                        format!(
+                            "accretion config invalid: [accretion] {key} must be a string (got {})",
+                            v.type_str()
+                        )
+                    })?;
+                    if s.trim().is_empty() {
+                        return Err(format!(
+                            "accretion config invalid: [accretion] {key} must be a non-empty string"
+                        ));
+                    }
+                    Ok(Some(s.to_string()))
+                }
+            }
+        };
+        cfg.preview_home = get_string("preview_home")?;
+        cfg.benchmark_pack = get_string("benchmark_pack")?;
+        cfg.harness_repo_remote = get_string("harness_repo_remote")?;
+        cfg.harness_repo_key = get_string("harness_repo_key")?;
+        cfg.live_binary_path = get_string("live_binary_path")?;
+        cfg.live_checkout_path = get_string("live_checkout_path")?;
+        cfg.live_unit_path = get_string("live_unit_path")?;
+        cfg.live_providers_path = get_string("live_providers_path")?;
+        cfg.live_env_path = get_string("live_env_path")?;
+        cfg.live_home_path = get_string("live_home_path")?;
+        cfg.live_ledger_path = get_string("live_ledger_path")?;
+        cfg.live_kernel_db_path = get_string("live_kernel_db_path")?;
+        if let Some(v) = table.get("protected_paths") {
+            let items = v.as_array().ok_or_else(|| {
+                format!(
+                    "accretion config invalid: [accretion] protected_paths must be an array of strings (got {})",
+                    v.type_str()
+                )
+            })?;
+            for item in items {
+                let s = item.as_str().ok_or_else(|| {
+                    "accretion config invalid: [accretion] protected_paths entries must be strings"
+                        .to_string()
+                })?;
+                if s.trim().is_empty() {
+                    return Err(
+                        "accretion config invalid: [accretion] protected_paths entries must be non-empty strings"
+                            .to_string(),
+                    );
+                }
+                cfg.protected_paths.push(s.to_string());
+            }
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct KernelConfig {
     pub max_concurrent_runs: usize,
@@ -1087,6 +1392,8 @@ pub struct KernelConfig {
     /// Per-tree concurrent-run share; `None` means the global
     /// cap (no extra limit), per spec §9.3 default.
     pub max_concurrent_runs_per_tree: Option<usize>,
+    // ---- slice 4 accretion (§§5.2, 11) ----
+    pub accretion: AccretionConfig,
 }
 
 impl Default for KernelConfig {
@@ -1105,6 +1412,7 @@ impl Default for KernelConfig {
             max_children_per_task: 32,
             max_tree_tasks: 64,
             max_concurrent_runs_per_tree: None,
+            accretion: AccretionConfig::default(),
         }
     }
 }
@@ -1194,6 +1502,7 @@ impl KernelConfig {
                     .to_string(),
             );
         }
+        self.accretion.validate()?;
         Ok(())
     }
 
@@ -1222,7 +1531,9 @@ impl KernelConfig {
             .parse()
             .map_err(|e| format!("kernel config invalid: toml parse failed: {e}"))?;
         let mut cfg = Self::default();
+        cfg.accretion = AccretionConfig::from_toml_value(&value)?;
         let Some(kernel_value) = value.get("kernel") else {
+            cfg.validate()?;
             return Ok(cfg);
         };
         let table = kernel_value

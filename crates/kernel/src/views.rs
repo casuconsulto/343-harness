@@ -4365,7 +4365,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(store.schema_version(), 3);
+        assert_eq!(store.schema_version(), 4);
         store.release_instance_lock();
         drop(store);
         // Simulate a slice-1 (schema v1) DB.
@@ -4381,7 +4381,7 @@ mod tests {
             .unwrap();
         }
         let reopened = KernelStore::open(&home, Redactor::default()).unwrap();
-        assert_eq!(reopened.schema_version(), 3);
+        assert_eq!(reopened.schema_version(), 4);
         assert!(reopened.get_task(&created.task.id).unwrap().is_some());
         assert!(reopened.list_views(true).unwrap().is_empty());
         let view = reopened
