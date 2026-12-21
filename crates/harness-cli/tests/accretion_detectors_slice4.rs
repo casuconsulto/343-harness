@@ -23,27 +23,35 @@ use accretion::{
 };
 
 fn passing_input() -> GateInput {
+    // Server-derived evidence shape (lane B B2): hash-bound
+    // test log artifact, non-empty server diff, review artifact.
+    let test_log =
+        "test result: ok. 10 passed; 0 failed; 0 ignored; 0 filtered out".to_string();
+    let diff = "--- a/crates/kernel/src/lib.rs\n+++ b/crates/kernel/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n".to_string();
     GateInput {
         author: "agent:run_1".to_string(),
         build: Some(BuildEvidence {
             ok: true,
+            binary_path: Some("/tmp/candidate/harness".to_string()),
             binary_hash: Some("a".repeat(64)),
             target: None,
         }),
-        test_log: Some(
-            "test result: ok. 10 passed; 0 failed; 0 ignored; 0 filtered out".to_string(),
-        ),
+        test_log_sha256: Some(kernel::sha256::sha256_hex(test_log.as_bytes())),
+        test_log_artifact_id: Some("art_test_log".to_string()),
+        test_log: Some(test_log),
         baseline_test_count: Some(10),
         fmt_ok: Some(true),
         clippy_ok: Some(true),
         review: Some(ReviewEvidence {
             reviewer: "oz".to_string(),
             verdict: "approve".to_string(),
-            artifact_id: None,
+            artifact_id: Some("art_review".to_string()),
             findings: Vec::new(),
         }),
         changed_files: vec!["crates/kernel/src/lib.rs".to_string()],
-        diff_text: Some(String::new()),
+        diff_sha256: Some(kernel::sha256::sha256_hex(diff.as_bytes())),
+        diff_text: Some(diff),
+        server_derived: true,
         ..GateInput::default()
     }
 }
