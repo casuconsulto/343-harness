@@ -10,7 +10,7 @@ views/
   chat/    chat.html/.js/.css + manifest.json — base bundle, registry shape
   shared/  fold.js (pure fold + presence), vocabulary.js (catalog,
            intents, component-lines generation format)
-  tests/   node --test views/tests/fold.test.js views/tests/vocabulary.test.js
+  tests/   node --test views/tests/*.test.js
 ```
 
 ## how shell and chat communicate
@@ -27,7 +27,11 @@ bridges by postMessage, authenticated by `event.source` identity:
 shell → frame
 
 - `harness.state` — full snapshot (fold `toSnapshot`), presence,
-  `read_only`/`preview`/`demo` flags, shell-stored `view_state`
+  `read_only`/`preview`/`demo` flags, shell-stored `view_state`,
+  and `model_sections` (+ state/detail) for the model selector:
+  the shell fetches `GET /api/models/grouped` with the view
+  session (read capability) and passes provider-family sections
+  down; a fetch failure degrades the selector by name
 - `harness.event` — one kernel event; frame folds it with the same
   `fold.js`; a seq gap makes the frame ask for state
 - `harness.patch` — fetched bundle html + seq + pending approval ids
@@ -44,6 +48,11 @@ frame → shell
   rollback/promote=pin) with the operator token. waive is
   `/api/tasks/{task}/processes/{process}/waive` (task_id
   required, shell derives it from its fold as fallback).
+  `task.create` may carry `provider` (family) + `model` from the
+  model selector; the shell maps the pair to
+  `routing: {provider, model}` on `POST /api/tasks` (absent =
+  auto pool routing; a model without its family is refused by
+  vocabulary validation).
   `attachment.add` and riding attachments are refused by name
   (`attachments_unsupported` — no attachment route in
   contract v1), never silently dropped.
@@ -88,4 +97,4 @@ logged in the shell, never sent. `?seq=N` is replay (read-only
 banner, commands refused). static export downloads a standalone
 html (snapshot + inlined bundle) that renders with no daemon.
 
-tests: `node --test crates/harness-cli/ui/views/tests/fold.test.js crates/harness-cli/ui/views/tests/vocabulary.test.js`
+tests: `node --test crates/harness-cli/ui/views/tests/*.test.js`

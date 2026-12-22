@@ -44,6 +44,16 @@
   var notices = [];
   var selectedCubicle = {}; // surface id -> run_id/task_id
   var gotState = false;
+  /* Model selector (oz 2026-12-22): sections arrive from the
+   * shell in harness.state (shell fetched /api/models/grouped);
+   * this view never fetches. Selection is null (auto pool
+   * routing) or {provider: family, model: id|null}. */
+  var modelSections = [];
+  var modelSectionsState = 'loading';
+  var modelSectionsDetail = null;
+  var modelSelection = null;
+  var modelSelectionRestored = false;
+  var modelSectionsRenderedKey = null;
 
   var $ = function (id) { return document.getElementById(id); };
   function el(tag, cls, text) {
@@ -761,6 +771,29 @@
     modeRow.appendChild(runLabel);
     input.panel.appendChild(modeRow);
 
+    /* model selector: auto default + one expandable section per
+     * provider family (gemini one section, entry count shown),
+     * search across models, lane labels per section. */
+    input.modelBox = el('div', 'model-selector');
+    input.modelBox.setAttribute('aria-label', 'model selector');
+    var modelHead = el('div', 'model-head');
+    modelHead.appendChild(el('span', 'model-title', 'model'));
+    input.modelStatus = el('span', 'muted', '');
+    modelHead.appendChild(input.modelStatus);
+    input.modelBox.appendChild(modelHead);
+    input.modelSearch = document.createElement('input');
+    input.modelSearch.type = 'search';
+    input.modelSearch.placeholder = 'search models…';
+    input.modelSearch.setAttribute('aria-label', 'search models');
+    input.modelSearch.addEventListener('input', function () {
+      renderModelList();
+    });
+    input.modelBox.appendChild(input.modelSearch);
+    input.modelList = el('div', 'model-list');
+    input.modelBox.appendChild(input.modelList);
+    input.panel.appendChild(input.modelBox);
+    renderModelList();
+
     input.commandRow = el('div', 'command-row');
     input.commandRow.hidden = true;
     input.command = document.createElement('select');
@@ -824,6 +857,141 @@
     input.panel.appendChild(el('div', 'muted',
       'ctrl+enter sends · prefixes: /task /patch /cancel <run>'));
     updateRouting();
+  }
+
+  function modelSelectionLabel() {
+    if (!modelSelection) return 'auto (pool routing)';
+    return modelSelection.provider +
+      (modelSelection.model ? ' / ' + modelSelection.model : ' / any model');
+  }
+
+  function setModelSelection(selection) {
+    modelSelection = selection;
+    viewState.model_selection = selection;
+    sendViewState();
+    renderModelList();
+    updateRouting();
+  }
+
+  function fmtContext(n) {
+    if (!n) return null;
+    if (n >= 1000000) return (Math.round(n / 100000) / 10) + 'm context';
+    if (n >= 1000) return Math.round(n / 1000) + 'k context';
+    return n + ' context';
+  }
+
+  function modelOption(label, meta, selected, onPick, disabled) {
+    var b = btn('', onPick, { 'aria-pressed': String(!!selected) });
+    b.className = 'model-option' + (selected ? ' selected' : '');
+    b.disabled = !!disabled || inert();
+    b.appendChild(el('span', 'model-option-icon', selected ? '✓' : '○'));
+    var text = el('span', 'model-option-text');
+    text.appendChild(el('span', 'model-option-label mono', label));
+    if (meta) text.appendChild(el('span', 'model-meta', meta));
+    b.appendChild(text);
+    return b;
+  }
+
+  function renderModelList() {
+    if (!input.modelList) return;
+    var query = (input.modelSearch.value || '').trim().toLowerCase();
+    input.modelStatus.textContent =
+      modelSectionsState === 'loading' ? 'loading…'
+      : modelSectionsState === 'unavailable'
+        ? '✕ unavailable' + (modelSectionsDetail
+            ? ' — ' + modelSectionsDetail : '')
+      : modelSectionsState === 'demo' ? 'demo sections'
+      : modelSections.length + ' providers';
+    var list = input.modelList;
+    list.innerHTML = '';
+    list.appendChild(modelOption('auto (pool routing)',
+      'lane rules decide', !modelSelection,
+      function () { setModelSelection(null); }, false));
+    var anyShown = false;
+    modelSections.forEach(function (section) {
+      var models = (section.models || []).filter(function (m) {
+        return !query ||
+          section.family.toLowerCase().indexOf(query) !== -1 ||
+          m.id.toLowerCase().indexOf(query) !== -1;
+      });
+      if (query && !models.length &&
+          section.family.toLowerCase().indexOf(query) === -1) return;
+      anyShown = true;
+      var details = el('details', 'model-section');
+      if (query || (modelSelection &&
+          modelSelection.provider === section.family)) {
+        details.open = true;
+      }
+      var summary = el('summary', 'model-section-head');
+      summary.appendChild(el('span', 'model-family', section.family));
+      summary.appendChild(el('span', 'chip model-count',
+        section.entry_count + (section.entry_count === 1
+          ? ' entry' : ' entries')));
+      var lanes = (section.lanes || []).join('+');
+      if (lanes) {
+        summary.appendChild(el('span', 'chip', 'lane: ' + lanes));
+      }
+      (section.capabilities || []).forEach(function (cap) {
+        if (cap !== 'chat') summary.appendChild(el('span', 'chip', cap));
+      });
+      if (section.state && section.state !== 'ok') {
+        var icon = section.state === 'unavailable' ? '✕'
+          : section.state === 'degraded' ? '⚠' : '○';
+        summary.appendChild(el('span', 'chip model-state',
+          icon + ' ' + section.state.replace('_', ' ')));
+      }
+      if (section.available_count != null &&
+          section.configured_count != null &&
+          section.available_count !== section.configured_count) {
+        summary.appendChild(el('span', 'chip',
+          section.available_count + ' of ' + section.configured_count +
+          ' available'));
+      }
+      details.appendChild(summary);
+      if (section.detail) {
+        details.appendChild(el('p', 'muted model-detail', section.detail));
+      }
+      var familySelected = !!modelSelection &&
+        modelSelection.provider === section.family && !modelSelection.model;
+      details.appendChild(modelOption('any model in ' + section.family,
+        'family pin, model autopicked', familySelected,
+        function () {
+          setModelSelection({ provider: section.family, model: null });
+        }, section.state === 'not_configured'));
+      models.forEach(function (m) {
+        var meta = [];
+        var ctx = fmtContext(m.context_length);
+        if (ctx) meta.push(ctx);
+        if (m.supports_tools) meta.push('tools');
+        if (m.supports_vision) meta.push('vision');
+        var pricing = m.pricing || {};
+        if (pricing.source === 'local_free') meta.push('free (local)');
+        else if (pricing.input_per_1m_usd != null ||
+                 pricing.output_per_1m_usd != null) {
+          meta.push('$' + (pricing.input_per_1m_usd == null
+              ? '?' : pricing.input_per_1m_usd) + '/$' +
+            (pricing.output_per_1m_usd == null
+              ? '?' : pricing.output_per_1m_usd) + ' per 1m');
+        } else meta.push('price unknown');
+        var selected = !!modelSelection &&
+          modelSelection.provider === section.family &&
+          modelSelection.model === m.id;
+        details.appendChild(modelOption(m.id, meta.join(' · '), selected,
+          function () {
+            setModelSelection({ provider: section.family, model: m.id });
+          }, false));
+      });
+      if (!models.length) {
+        details.appendChild(el('p', 'muted model-detail',
+          query ? 'no models match the search'
+            : 'no chat models listed'));
+      }
+      list.appendChild(details);
+    });
+    if (query && !anyShown) {
+      list.appendChild(el('p', 'muted', 'no providers or models match “' +
+        query + '”'));
+    }
   }
 
   var SECRET_PATH = /(^|\/)(\.env(\..*)?|credentials.*|.*secret.*|id_rsa.*|.*\.pem|.*\.key)$/i;
@@ -931,9 +1099,15 @@
       input.text.placeholder = r.kind === 'message.send'
         ? 'message the live run…' : 'describe a task or a view…';
     }
+    var modelNote = r.kind === 'task.create'
+      ? ' · model: ' + modelSelectionLabel()
+      : (modelSelection
+          ? ' · model: ' + modelSelectionLabel() +
+            ' (applies to new tasks)'
+          : '');
     input.routing.textContent = inert()
       ? '◐ ' + inertReason() + ' — input disabled'
-      : 'will send: ' + r.kind + target + ' (' + r.via + ')';
+      : 'will send: ' + r.kind + target + ' (' + r.via + ')' + modelNote;
     var blocked = inert() ||
       (input.attachments.some(function (a) { return a.secret_like; }) &&
        !(input.secretConfirm && input.secretConfirm.checked));
@@ -954,6 +1128,10 @@
       }
     } else if (r.kind === 'task.create') {
       intent.text = r.text; intent.title = r.text.slice(0, 120);
+      if (modelSelection) {
+        intent.provider = modelSelection.provider;
+        if (modelSelection.model) intent.model = modelSelection.model;
+      }
     } else if (r.kind === 'view.describe_patch') {
       intent.view_id = MANIFEST.view_id;
       intent.description = r.text;
@@ -1168,12 +1346,31 @@
       case 'harness.state':
         gotState = true;
         state = Fold.applySnapshot(msg.snapshot);
+        if (msg.model_sections) {
+          var sectionsKey = JSON.stringify([
+            msg.model_sections, msg.model_sections_state,
+            msg.model_sections_detail]);
+          modelSections = msg.model_sections;
+          modelSectionsState = msg.model_sections_state || 'ok';
+          modelSectionsDetail = msg.model_sections_detail || null;
+          if (sectionsKey !== modelSectionsRenderedKey) {
+            modelSectionsRenderedKey = sectionsKey;
+            renderModelList();
+          }
+        }
         flags.readOnly = !!msg.read_only;
         flags.preview = !!msg.preview;
         flags.demo = !!msg.demo;
         if (msg.version != null) MANIFEST.version = msg.version;
         if (msg.view_state) {
           viewState = Object.assign(viewState, msg.view_state);
+          if (!modelSelectionRestored) {
+            modelSelectionRestored = true;
+            if (msg.view_state.model_selection) {
+              modelSelection = msg.view_state.model_selection;
+              renderModelList();
+            }
+          }
         }
         render();
         break;
@@ -1218,6 +1415,11 @@
     flags.static = true;
     flags.readOnly = true;
     gotState = true;
+    if (frozen.model_sections) {
+      modelSections = frozen.model_sections;
+      modelSectionsState = frozen.model_sections_state || 'ok';
+      renderModelList();
+    }
     state = Fold.applySnapshot(frozen.snapshot);
     var banner = $('static-banner');
     banner.textContent = '■ static export at seq ' + frozen.seq +

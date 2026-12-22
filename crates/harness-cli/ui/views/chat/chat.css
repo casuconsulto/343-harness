@@ -211,3 +211,54 @@ footer.input-layer { width: 100%; }
   .surface-head button { min-height: 2.75rem; }
   select, input { font-size: 16px; }
 }
+
+/* model selector (oz 2026-12-22): provider sections in the input
+ * panel. mobile-first: full-width tap targets, nothing widens the
+ * page, selection is icon + label + weight, never color alone. */
+.model-selector {
+  display: flex; flex-direction: column; gap: 0.4rem;
+  border-top: 1px dashed var(--border); padding-top: 0.5rem;
+  min-width: 0; max-width: 100%;
+}
+.model-head {
+  display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: baseline;
+  min-width: 0;
+}
+.model-title { font-weight: 700; }
+.model-selector input[type="search"] { width: 100%; min-width: 0; }
+.model-list {
+  display: flex; flex-direction: column; gap: 0.35rem;
+  min-width: 0; max-width: 100%;
+  max-height: 50dvh; overflow-y: auto; overflow-x: hidden;
+}
+.model-option {
+  display: flex; gap: 0.5rem; align-items: flex-start;
+  width: 100%; min-width: 0; text-align: left;
+  min-height: 2.75rem; padding: 0.5rem 0.65rem;
+}
+.model-option.selected {
+  border: 2px solid var(--accent); font-weight: 700;
+  background: var(--surface-2);
+}
+.model-option-icon { flex: 0 0 auto; font-weight: 700; }
+.model-option-text {
+  display: flex; flex-direction: column; gap: 0.1rem;
+  min-width: 0; overflow-wrap: anywhere;
+}
+.model-meta { color: var(--muted); font-size: 0.85rem; font-weight: 400; }
+.model-section {
+  border: 1px solid var(--border); border-radius: 8px;
+  padding: 0.3rem 0.5rem 0.5rem; min-width: 0; max-width: 100%;
+}
+.model-section-head {
+  cursor: pointer; min-height: 2.75rem;
+  display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center;
+  padding: 0.35rem 0.1rem; overflow-wrap: anywhere;
+}
+.model-family { font-weight: 700; }
+.model-section .model-option { margin-top: 0.35rem; }
+.model-detail { margin: 0.3rem 0; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .model-selector input[type="search"] { font-size: 16px; min-height: 2.75rem; }
+  .model-list { max-height: 45dvh; }
+}

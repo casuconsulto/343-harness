@@ -78,6 +78,13 @@
   var reconnectDelayMs = 1000;
   var frames = {};               // role -> {el, ready, lastHeartbeat, seq, approvalIds}
   var patchInFlight = null;
+  /* Model selector sections (oz 2026-12-22): shell fetches
+   * GET /api/models/grouped with the view session and passes
+   * sections to the chat view in harness.state; the view never
+   * fetches and never holds a token. */
+  var modelSections = [];
+  var modelSectionsState = 'loading'; // loading|ok|unavailable|demo
+  var modelSectionsDetail = null;
 
   var $ = function (id) { return document.getElementById(id); };
   var liveFrame = $('live-frame'), previewFrame = $('preview-frame');
@@ -216,6 +223,48 @@
     });
   }
 
+  function fetchModelSections() {
+    if (DEMO) {
+      modelSections = demoModelSections();
+      modelSectionsState = 'demo';
+      modelSectionsDetail = null;
+      return Promise.resolve(modelSections);
+    }
+    return api('/api/models/grouped').then(function (body) {
+      modelSections = (body && body.sections) || [];
+      modelSectionsState = 'ok';
+      modelSectionsDetail = null;
+      sendState('live'); sendState('preview');
+      return modelSections;
+    }).catch(function (e) {
+      /* Degrade in the selector with the named failure; the
+       * conversation itself is unaffected. */
+      modelSections = [];
+      modelSectionsState = 'unavailable';
+      modelSectionsDetail = e.message;
+      sendState('live'); sendState('preview');
+      return modelSections;
+    });
+  }
+
+  function demoModelSections() {
+    var model = function (id, ctx, tools, vision) {
+      return { id: id, context_length: ctx, supports_tools: tools,
+        supports_vision: vision,
+        pricing: { input_per_1m_usd: null, output_per_1m_usd: null,
+          source: 'unknown' } };
+    };
+    return [
+      { family: 'gemini', entry_count: 9, configured_count: 9,
+        available_count: 9, lanes: ['root'], capabilities: ['chat', 'embed'],
+        state: 'ok', models: [model('demo-flash', 1000000, true, true),
+          model('demo-pro', 1000000, true, true)] },
+      { family: 'nvidia', entry_count: 2, configured_count: 2,
+        available_count: 2, lanes: ['child'], capabilities: ['chat'],
+        state: 'ok', models: [model('demo-qwen', 131072, true, false)] }
+    ];
+  }
+
   function applyStreamEvent(event) {
     var verdict = Fold.checkSeq(state, event);
     if (verdict === 'duplicate') return;
@@ -294,6 +343,9 @@
       presence: Fold.derivePresence(state, Date.now()),
       read_only: READ_ONLY, replay_seq: REPLAY_SEQ,
       preview: role === 'preview', demo: DEMO,
+      model_sections: modelSections,
+      model_sections_state: modelSectionsState,
+      model_sections_detail: modelSectionsDetail,
       view_state: loadViewState(viewId)
     });
   }
@@ -441,9 +493,18 @@
       case 'message.send':
         return { path: '/api/runs/' + id(intent.run_id) + '/message',
           body: { message: intent.text } };
-      case 'task.create':
-        return { path: '/api/tasks',
-          body: { title: intent.title || intent.text, prompt: intent.text } };
+      case 'task.create': {
+        var taskBody = { title: intent.title || intent.text,
+          prompt: intent.text };
+        /* Selector pick: family + model pin (round-robin across
+         * the family's entries server-side). Absent = auto. */
+        if (intent.provider || intent.model) {
+          taskBody.routing = {};
+          if (intent.provider) taskBody.routing.provider = intent.provider;
+          if (intent.model) taskBody.routing.model = intent.model;
+        }
+        return { path: '/api/tasks', body: taskBody };
+      }
       case 'run.cancel':
         return { path: '/api/runs/' + id(intent.run_id) + '/cancel', body: {} };
       case 'run.resume':
@@ -666,6 +727,8 @@
       JSON.stringify({
         view_id: viewId, version: viewVersion, seq: state.seq,
         exported_at_ms: Date.now(), read_only: true,
+        model_sections: modelSections,
+        model_sections_state: modelSectionsState,
         snapshot: Fold.toSnapshot(state)
       }).replace(/<\/script/g, '<\\/script') + ';</' + 'script>';
     var inject = function (html) {
@@ -848,6 +911,7 @@
       state = Fold.applySnapshot(demoSnapshot());
       refreshViewSelect();
       setStatus('◐', 'demo data');
+      fetchModelSections();
       loadFrame('live');
       return;
     }
@@ -867,6 +931,7 @@
           ' (continuing; snapshot may still work on loopback)');
       }
     }).then(function () {
+      fetchModelSections(); // parallel; selector degrades by name
       return fetchSnapshot();
     }).then(function (snapshot) {
       if (READ_ONLY && snapshot && (snapshot.seq || 0) > REPLAY_SEQ) {

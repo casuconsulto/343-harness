@@ -152,6 +152,21 @@
         ['approve', 'deny'].indexOf(intent.decision) === -1) {
       errors.push('approval.decide decision must be approve|deny');
     }
+    /* model selector (oz 2026-12-22): task.create may carry a
+     * provider family + model pin; absent = auto pool routing.
+     * A model without its family is ambiguous in this intent —
+     * the shell maps the pair to routing {provider, model}. */
+    if (intent.kind === 'task.create') {
+      ['provider', 'model'].forEach(function (field) {
+        if (intent[field] != null &&
+            (typeof intent[field] !== 'string' || !intent[field].trim())) {
+          errors.push('task.create ' + field + ' must be a non-empty string');
+        }
+      });
+      if (intent.model != null && intent.provider == null) {
+        errors.push('task.create model requires provider (family)');
+      }
+    }
     return { ok: errors.length === 0, errors: errors, capability: spec.capability };
   }
 
