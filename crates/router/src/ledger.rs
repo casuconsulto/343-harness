@@ -1,5 +1,5 @@
 use crate::adapters::RateLimitSnapshot;
-use crate::config::{default_quota_caps, QuotaCapConfig};
+use crate::config::{default_quota_caps, family_from_entry_name, QuotaCapConfig};
 use crate::health::{EntryHealth, RouterState};
 use anyhow::{Context, Result};
 use chrono::{Datelike, TimeZone, Utc};
@@ -407,6 +407,81 @@ pub struct LedgerRecord {
     pub pricing_source: String,
     pub status: String,
     pub turn_type: String,
+}
+
+/// Row-level ledger query (infra reporting, oz 2026-12-22).
+/// Filters compose (AND). `family_entries` is the caller's
+/// resolution of a provider family to its pool entry names —
+/// `Some(vec![])` matches nothing (unknown family), `None` is no
+/// family filter. `since`/`until` are unix seconds, inclusive.
+/// `q` substring-matches model/client/user/entry. Newest first.
+#[derive(Debug, Clone)]
+pub struct LedgerQuery {
+    pub limit: usize,
+    pub offset: usize,
+    pub provider: Option<String>,
+    pub family_entries: Option<Vec<String>>,
+    pub model: Option<String>,
+    pub status: Option<String>,
+    pub turn_type: Option<String>,
+    pub client: Option<String>,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+    pub q: Option<String>,
+}
+
+impl Default for LedgerQuery {
+    fn default() -> Self {
+        Self {
+            limit: 100,
+            offset: 0,
+            provider: None,
+            family_entries: None,
+            model: None,
+            status: None,
+            turn_type: None,
+            client: None,
+            since: None,
+            until: None,
+            q: None,
+        }
+    }
+}
+
+/// One ledger row for reporting. `family` defaults to the
+/// name-derived family; callers with pool config overwrite it
+/// with the configured family. `error` is redacted on read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LedgerRow {
+    pub id: i64,
+    pub timestamp: i64,
+    pub client: String,
+    pub user: String,
+    pub provider_entry: String,
+    pub family: String,
+    pub key_alias: String,
+    pub model: String,
+    pub requested_model: Option<String>,
+    pub served_model: Option<String>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub pricing_source: String,
+    pub status: String,
+    pub turn_type: String,
+    pub duration_ms: Option<i64>,
+    pub error: Option<String>,
+    pub request_id: Option<String>,
+    pub task_id: Option<String>,
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LedgerPage {
+    /// Rows matching the filters, before limit/offset.
+    pub total: u64,
+    pub rows: Vec<LedgerRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1489,6 +1564,179 @@ impl Ledger {
         )
         .ok()
         .flatten()
+    }
+
+    /// Row-level ledger query for infra reporting: composed
+    /// filters, newest first, limit capped at 500. Error text is
+    /// redacted through the ledger redactor on read, so rows
+    /// written before a secret was registered still report clean.
+    pub fn query_rows(&self, query: &LedgerQuery) -> LedgerPage {
+        use rusqlite::types::Value;
+        let empty = LedgerPage {
+            total: 0,
+            rows: Vec::new(),
+        };
+        let mut conditions: Vec<String> = Vec::new();
+        let mut params: Vec<Value> = Vec::new();
+        let push_text = |conditions: &mut Vec<String>,
+                             params: &mut Vec<Value>,
+                             clause: &str,
+                             value: &str| {
+            conditions.push(clause.to_string());
+            params.push(Value::Text(value.to_string()));
+        };
+        if let Some(provider) = query.provider.as_deref().filter(|s| !s.trim().is_empty()) {
+            push_text(
+                &mut conditions,
+                &mut params,
+                "provider = ? COLLATE NOCASE",
+                provider.trim(),
+            );
+        }
+        if let Some(entries) = &query.family_entries {
+            if entries.is_empty() {
+                conditions.push("1 = 0".to_string());
+            } else {
+                let marks = vec!["?"; entries.len()].join(", ");
+                conditions.push(format!("provider COLLATE NOCASE IN ({marks})"));
+                for entry in entries {
+                    params.push(Value::Text(entry.clone()));
+                }
+            }
+        }
+        if let Some(model) = query.model.as_deref().filter(|s| !s.trim().is_empty()) {
+            conditions.push(
+                "(model = ? OR requested_model = ? OR served_model = ?)".to_string(),
+            );
+            for _ in 0..3 {
+                params.push(Value::Text(model.trim().to_string()));
+            }
+        }
+        if let Some(status) = query.status.as_deref().filter(|s| !s.trim().is_empty()) {
+            push_text(
+                &mut conditions,
+                &mut params,
+                "status = ? COLLATE NOCASE",
+                status.trim(),
+            );
+        }
+        if let Some(turn_type) = query
+            .turn_type
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            push_text(
+                &mut conditions,
+                &mut params,
+                "turn_type = ? COLLATE NOCASE",
+                turn_type.trim(),
+            );
+        }
+        if let Some(client) = query.client.as_deref().filter(|s| !s.trim().is_empty()) {
+            push_text(
+                &mut conditions,
+                &mut params,
+                "client = ? COLLATE NOCASE",
+                client.trim(),
+            );
+        }
+        if let Some(since) = query.since {
+            conditions.push("timestamp >= ?".to_string());
+            params.push(Value::Integer(since));
+        }
+        if let Some(until) = query.until {
+            conditions.push("timestamp <= ?".to_string());
+            params.push(Value::Integer(until));
+        }
+        if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let escaped = q
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("%{escaped}%");
+            conditions.push(
+                "(model COLLATE NOCASE LIKE ? ESCAPE '\\' \
+                  OR requested_model COLLATE NOCASE LIKE ? ESCAPE '\\' \
+                  OR served_model COLLATE NOCASE LIKE ? ESCAPE '\\' \
+                  OR client COLLATE NOCASE LIKE ? ESCAPE '\\' \
+                  OR user COLLATE NOCASE LIKE ? ESCAPE '\\' \
+                  OR provider COLLATE NOCASE LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+            for _ in 0..6 {
+                params.push(Value::Text(pattern.clone()));
+            }
+        }
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conditions.join(" AND "))
+        };
+        let Ok(conn) = self.conn.lock() else {
+            return empty;
+        };
+        let total: u64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM ai_usage_ledger{where_clause}"),
+                rusqlite::params_from_iter(params.iter()),
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n.max(0) as u64)
+            .unwrap_or(0);
+        let limit = query.limit.clamp(1, 500) as i64;
+        let offset = query.offset.min(i64::MAX as usize) as i64;
+        let mut page_params = params.clone();
+        page_params.push(Value::Integer(limit));
+        page_params.push(Value::Integer(offset));
+        let sql = format!(
+            "SELECT id, timestamp, client, user, provider, key_alias, model, \
+                    requested_model, served_model, prompt_tokens, completion_tokens, \
+                    total_tokens, cost_usd, pricing_source, status, turn_type, \
+                    duration_ms, error, request_id, task_id, run_id \
+             FROM ai_usage_ledger{where_clause} \
+             ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?"
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return LedgerPage {
+                total,
+                rows: Vec::new(),
+            };
+        };
+        let rows = stmt.query_map(rusqlite::params_from_iter(page_params.iter()), |r| {
+            let provider_entry: String = r.get(4)?;
+            Ok(LedgerRow {
+                id: r.get(0)?,
+                timestamp: r.get(1)?,
+                client: r.get(2)?,
+                user: r.get(3)?,
+                family: family_from_entry_name(&provider_entry),
+                provider_entry,
+                key_alias: r.get(5)?,
+                model: r.get(6)?,
+                requested_model: r.get(7)?,
+                served_model: r.get(8)?,
+                prompt_tokens: r.get::<_, i64>(9)?.max(0) as u64,
+                completion_tokens: r.get::<_, i64>(10)?.max(0) as u64,
+                total_tokens: r.get::<_, i64>(11)?.max(0) as u64,
+                cost_usd: r.get(12)?,
+                pricing_source: r.get(13)?,
+                status: r.get(14)?,
+                turn_type: r.get(15)?,
+                duration_ms: r.get(16)?,
+                error: r.get(17)?,
+                request_id: r.get(18)?,
+                task_id: r.get(19)?,
+                run_id: r.get(20)?,
+            })
+        });
+        let mut out: Vec<LedgerRow> = match rows {
+            Ok(iter) => iter.flatten().collect(),
+            Err(_) => Vec::new(),
+        };
+        for row in &mut out {
+            row.error = self.redact_opt(row.error.take());
+        }
+        LedgerPage { total, rows: out }
     }
 
     pub fn quota_snapshot(&self, provider: &str) -> QuotaSnapshot {
@@ -2970,5 +3218,83 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn query_rows_filters_paging_and_redaction() {
+        let ledger = Ledger::open(Some(Path::new(":memory:"))).unwrap();
+        ledger.set_known_secrets(vec!["supersecretvalue123".to_string()]);
+        {
+            let conn = ledger.conn.lock().unwrap();
+            let rows = [
+                (1000, "web", "oz", "gemini", "gemini_key", "flash-x", "success", "agent_step", None),
+                (2000, "http", "anon", "gemini-2", "gemini-2_key", "flash-x", "error_failover", "http_chat",
+                 Some("boom supersecretvalue123 Bearer abcdefghijklmnop")),
+                (3000, "web", "oz", "nvidia-qwen", "nvidia_key", "qwen-x", "success", "agent_step", None),
+                (4000, "cli", "oz", "groq", "groq_key", "llama-x", "success", "http_chat", None),
+            ];
+            for (ts, client, user, provider, key, model, status, turn, error) in rows {
+                conn.execute(
+                    "INSERT INTO ai_usage_ledger (timestamp, client, user, provider, key_alias, model, requested_model, served_model, prompt_tokens, completion_tokens, total_tokens, cost_usd, pricing_source, status, turn_type, duration_ms, error, request_id, task_id, run_id) VALUES (?1,?2,?3,?4,?5,?6,?6,?6,10,5,15,0.01,'advertised',?7,?8,100,?9,'req-1','task-1','run-1')",
+                    params![ts, client, user, provider, key, model, status, turn, error],
+                )
+                .unwrap();
+            }
+        }
+        // Newest first, total before paging.
+        let page = ledger.query_rows(&LedgerQuery::default());
+        assert_eq!(page.total, 4);
+        assert_eq!(
+            page.rows.iter().map(|r| r.timestamp).collect::<Vec<_>>(),
+            vec![4000, 3000, 2000, 1000]
+        );
+        assert_eq!(page.rows[2].family, "gemini");
+        assert_eq!(page.rows[2].provider_entry, "gemini-2");
+        assert_eq!(page.rows[2].key_alias, "gemini-2_key");
+        assert_eq!(page.rows[2].request_id.as_deref(), Some("req-1"));
+        // Error redacted on read (row was inserted raw).
+        let error = page.rows[2].error.clone().unwrap();
+        assert!(!error.contains("supersecretvalue123"), "{error}");
+        assert!(!error.contains("abcdefghijklmnop"), "{error}");
+        assert!(error.contains("[redacted]"), "{error}");
+        // Paging.
+        let page = ledger.query_rows(&LedgerQuery {
+            limit: 2,
+            offset: 2,
+            ..LedgerQuery::default()
+        });
+        assert_eq!(page.total, 4);
+        assert_eq!(
+            page.rows.iter().map(|r| r.timestamp).collect::<Vec<_>>(),
+            vec![2000, 1000]
+        );
+        // Provider / family entries / empty family.
+        let q = |query: LedgerQuery| ledger.query_rows(&query).total;
+        assert_eq!(q(LedgerQuery { provider: Some("gemini-2".into()), ..Default::default() }), 1);
+        assert_eq!(q(LedgerQuery {
+            family_entries: Some(vec!["gemini".into(), "gemini-2".into()]),
+            ..Default::default()
+        }), 2);
+        assert_eq!(q(LedgerQuery { family_entries: Some(vec![]), ..Default::default() }), 0);
+        // Model / status / turn_type / client.
+        assert_eq!(q(LedgerQuery { model: Some("flash-x".into()), ..Default::default() }), 2);
+        assert_eq!(q(LedgerQuery { status: Some("error_failover".into()), ..Default::default() }), 1);
+        assert_eq!(q(LedgerQuery { turn_type: Some("http_chat".into()), ..Default::default() }), 2);
+        assert_eq!(q(LedgerQuery { client: Some("web".into()), ..Default::default() }), 2);
+        // Since/until inclusive.
+        assert_eq!(q(LedgerQuery { since: Some(2000), until: Some(3000), ..Default::default() }), 2);
+        assert_eq!(q(LedgerQuery { since: Some(4001), ..Default::default() }), 0);
+        // q substring across model/client/user/entry, case-insensitive,
+        // LIKE wildcards escaped.
+        assert_eq!(q(LedgerQuery { q: Some("QWEN".into()), ..Default::default() }), 1);
+        assert_eq!(q(LedgerQuery { q: Some("oz".into()), ..Default::default() }), 3);
+        assert_eq!(q(LedgerQuery { q: Some("gemini".into()), ..Default::default() }), 2);
+        assert_eq!(q(LedgerQuery { q: Some("%".into()), ..Default::default() }), 0);
+        // Filters compose.
+        assert_eq!(q(LedgerQuery {
+            family_entries: Some(vec!["gemini".into(), "gemini-2".into()]),
+            status: Some("success".into()),
+            ..Default::default()
+        }), 1);
     }
 }

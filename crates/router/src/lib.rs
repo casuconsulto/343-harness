@@ -26,12 +26,13 @@ pub use compactor::{
     estimate_messages_tokens, estimate_session_tokens, CompactionRecord,
 };
 pub use config::{
-    default_config_path, load_router_config, CapabilityTier, ConcurrencyConfig,
-    LocalClassifierConfig, ModelTierRule, PoolEntry, RouterConfig, RoutingConfig,
+    default_config_path, family_from_entry_name, load_router_config, CapabilityTier,
+    ConcurrencyConfig, LocalClassifierConfig, ModelTierRule, PoolEntry, RouterConfig,
+    RoutingConfig,
 };
 pub use error::{ErrorAction, ProviderError};
 pub use health::{load_router_state, save_router_state, EntryHealth, RouterState};
-pub use ledger::QuotaSnapshot;
+pub use ledger::{LedgerPage, LedgerQuery, LedgerRow, QuotaSnapshot};
 pub use negotiator::{ModelFetcher, ModelListResult, ModelNegotiator, ResolvedModel};
 pub use ollama::{IntentClassification, OllamaRouter, TaskComplexity};
 #[allow(deprecated)]

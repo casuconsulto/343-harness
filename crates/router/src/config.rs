@@ -342,6 +342,16 @@ pub struct PoolEntry {
     pub lanes: Vec<String>,
 }
 
+/// Family derived from an entry name alone: up to the first `-`,
+/// trimmed lowercase. The fallback for ledger rows whose entry is
+/// no longer in the pool (protocol/config no longer knowable).
+pub fn family_from_entry_name(name: &str) -> String {
+    let name = name.trim();
+    let family = name.split('-').next().unwrap_or(name);
+    let family = if family.is_empty() { name } else { family };
+    family.to_ascii_lowercase()
+}
+
 impl PoolEntry {
     /// Provider family for presentation + pinning scope. Explicit
     /// `provider` config wins; derivation when absent: protocol
@@ -361,12 +371,7 @@ impl PoolEntry {
         match self.protocol.trim().to_ascii_lowercase().as_str() {
             "gemini" => "gemini".to_string(),
             "ollama" => "ollama".to_string(),
-            _ => {
-                let name = self.name.trim();
-                let family = name.split('-').next().unwrap_or(name);
-                let family = if family.is_empty() { name } else { family };
-                family.to_ascii_lowercase()
-            }
+            _ => family_from_entry_name(&self.name),
         }
     }
 
