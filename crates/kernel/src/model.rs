@@ -734,6 +734,7 @@ pub const ROUTING_KEYS: &[&str] = &[
     "provider",
     "pinned_model",
     "model",
+    "lane",
     "local_first",
     "allow_unknown_cost",
     "max_estimated_cost_usd",
@@ -822,6 +823,16 @@ pub fn validate_routing_value(value: &Value) -> Result<(), String> {
             match v.as_str() {
                 Some(text) if !text.trim().is_empty() => {}
                 _ => return Err(format!("routing.{key} must be a non-empty string; got {v}")),
+            }
+        }
+    }
+    if let Some(lane) = present("lane") {
+        match lane.as_str() {
+            Some("root") | Some("child") => {}
+            _ => {
+                return Err(format!(
+                    "routing.lane must be root|child; got {lane}"
+                ))
             }
         }
     }

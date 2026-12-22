@@ -1,4 +1,5 @@
 use crate::accretion_api;
+use crate::infra_report;
 use crate::kernel_api;
 use crate::views_api;
 use agy_session::discovery::list_agy_sessions;
@@ -506,6 +507,18 @@ async fn handle_models(State(state): State<AppState>, headers: HeaderMap) -> Res
     .into_response()
 }
 
+/// `GET /api/models/grouped`: chat models in provider-family
+/// sections for the selector (oz 2026-12-22). Authenticated like
+/// every `/api/*`; view sessions reach it with the read capability
+/// (views_api::classify) through the shell, which passes sections
+/// to the chat view — the view never fetches or holds a token.
+async fn handle_models_grouped(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    Json(state.router.grouped_models().await).into_response()
+}
+
 async fn handle_usage(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -797,36 +810,54 @@ async fn handle_pin_provider(
         .provider
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    // Validate against pool entry names (case-insensitive, matching
-    // infer's pin check): an unknown pin used to return ok:true and
-    // then 502 every stateless chat until unpinned.
+    // Validate against pool entry names and provider families
+    // (case-insensitive, matching infer's pin check): an unknown
+    // pin used to return ok:true and then 502 every stateless chat
+    // until unpinned. A family pin ("gemini") round-robins across
+    // the family's entries (oz 2026-12-22).
     let pin = match pin {
         Some(name) => {
-            let known: Vec<String> = state
-                .router
-                .config()
+            let config = state.router.config();
+            let known: Vec<String> = config
                 .pool
                 .iter()
                 .map(|entry| entry.name.clone())
                 .collect();
-            match known.iter().find(|entry| entry.eq_ignore_ascii_case(&name)) {
-                Some(entry) => Some(entry.clone()),
-                None => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({
-                            "ok": false,
-                            "error": {
-                                "code": "unknown_provider",
-                                "type": "unknown_provider",
-                                "message": format!("unknown provider '{}'", name),
-                            },
-                            "known_providers": known,
-                            "scope": "stateless_chat",
-                        })),
-                    )
-                        .into_response();
+            let families = config.provider_families();
+            if let Some(entry) = known.iter().find(|entry| entry.eq_ignore_ascii_case(&name)) {
+                // An exact entry that is also its family name
+                // ("gemini" among gemini-2…) pins the family: the
+                // selector presents one section, accounts rotate.
+                if families
+                    .iter()
+                    .any(|family| family.eq_ignore_ascii_case(&name))
+                    && config.family_entries(&name).len() > 1
+                {
+                    Some(name.to_ascii_lowercase())
+                } else {
+                    Some(entry.clone())
                 }
+            } else if let Some(family) = families
+                .iter()
+                .find(|family| family.eq_ignore_ascii_case(&name))
+            {
+                Some(family.clone())
+            } else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "error": {
+                            "code": "unknown_provider",
+                            "type": "unknown_provider",
+                            "message": format!("unknown provider '{}'", name),
+                        },
+                        "known_providers": known,
+                        "known_families": families,
+                        "scope": "stateless_chat",
+                    })),
+                )
+                    .into_response();
             }
         }
         None => None,
@@ -1583,6 +1614,9 @@ pub async fn run_server(
         .route("/api/sessions/load", post(handle_load_session))
         .route("/api/files", get(handle_list_files))
         .route("/api/provider", post(handle_pin_provider))
+        .route("/api/models/grouped", get(handle_models_grouped))
+        .route("/api/infra/report", get(infra_report::handle_infra_report))
+        .route("/api/infra/ledger", get(infra_report::handle_infra_ledger))
         .route(
             "/api/agent/turn",
             post(kernel_api::handle_agent_turn_compat),
@@ -2288,6 +2322,130 @@ mod tests {
         assert_eq!(body["ok"], true);
         assert!(body["pinned"].is_null());
         assert_eq!(state.router.stateless_pin(), None);
+    }
+
+    #[tokio::test]
+    async fn grouped_models_and_infra_endpoints_shape_and_auth() {
+        let mut state = fake_state();
+        state.router.ledger().record_full(
+            "web",
+            "oz",
+            "entry-a",
+            "entry-a-model",
+            Some("entry-a-model"),
+            Some("entry-a-model"),
+            "key-a",
+            10,
+            5,
+            Some(0.01),
+            "advertised",
+            "success",
+            "agent_step",
+            Some(42),
+            None,
+        );
+
+        // Grouped: one family section ("entry" for entry-a).
+        let resp = handle_models_grouped(State(state.clone()), HeaderMap::new()).await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["v"], 1);
+        assert_eq!(body["sections"][0]["family"], "entry");
+        assert_eq!(body["sections"][0]["entry_count"], 1);
+        assert_eq!(body["sections"][0]["models"][0]["id"], "entry-a-model");
+        assert_eq!(body["sections"][0]["state"], "ok");
+
+        // Infra report: families, usage, quotas, health; no secrets.
+        let resp =
+            infra_report::handle_infra_report(State(state.clone()), HeaderMap::new()).await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["v"], 1);
+        assert_eq!(body["service"], "343-harness");
+        assert_eq!(body["providers"][0]["family"], "entry");
+        assert_eq!(body["providers"][0]["entries"][0]["name"], "entry-a");
+        assert_eq!(body["providers"][0]["entries"][0]["configured"], true);
+        assert!(body["usage"]["totals"]["total_calls"].as_u64().unwrap() >= 1);
+        assert!(body["usage"]["by_family"]["entry"]["total_calls"]
+            .as_u64()
+            .unwrap()
+            >= 1);
+        assert!(body["quotas"].is_array());
+        assert!(body["health"]["active_inferences"].is_number());
+        assert!(
+            !body.to_string().contains("key-a-value"),
+            "key material must never ride the report"
+        );
+
+        // Infra ledger: family filter resolves to entries.
+        let params = infra_report::LedgerParams {
+            limit: None,
+            offset: None,
+            provider: None,
+            family: Some("entry".to_string()),
+            model: None,
+            status: None,
+            turn_type: None,
+            client: None,
+            since: None,
+            until: None,
+            q: None,
+        };
+        let resp = infra_report::handle_infra_ledger(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(params),
+        )
+        .await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["v"], 1);
+        assert!(body["total"].as_u64().unwrap() >= 1);
+        assert_eq!(body["rows"][0]["provider_entry"], "entry-a");
+        assert_eq!(body["rows"][0]["family"], "entry");
+        assert_eq!(body["rows"][0]["key_alias"], "key-a");
+        assert_eq!(body["limit"], 100);
+
+        // Family pin accepted by /api/provider; unknown names the
+        // known entries and families.
+        let resp = handle_pin_provider(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(ProviderPinRequest {
+                provider: Some("entry".to_string()),
+            }),
+        )
+        .await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["pinned"], "entry");
+        let resp = handle_pin_provider(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(ProviderPinRequest {
+                provider: Some("nope".to_string()),
+            }),
+        )
+        .await;
+        let (status, _, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["known_providers"][0], "entry-a");
+        assert_eq!(body["known_families"][0], "entry");
+
+        // Auth: with a token set, all three endpoints 401 bare and
+        // answer with the bearer token.
+        state.api_token = Some("sekrit".to_string());
+        for resp in [
+            handle_models_grouped(State(state.clone()), HeaderMap::new()).await,
+            infra_report::handle_infra_report(State(state.clone()), HeaderMap::new()).await,
+        ] {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        let bearer = headers(&[("authorization", "Bearer sekrit")]);
+        let resp = handle_models_grouped(State(state.clone()), bearer.clone()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = infra_report::handle_infra_report(State(state.clone()), bearer).await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[test]

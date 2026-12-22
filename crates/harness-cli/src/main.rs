@@ -19,6 +19,7 @@ mod accretion_api;
 mod cli_accretion;
 mod cli_kernel;
 mod engine;
+mod infra_report;
 mod kernel_api;
 mod loop_runner;
 mod server;

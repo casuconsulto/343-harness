@@ -414,6 +414,49 @@ impl std::fmt::Display for RoutingError {
 
 impl std::error::Error for RoutingError {}
 
+/// Chat models grouped by provider family (`GET /api/models/grouped`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupedModels {
+    pub v: u32,
+    pub generated_at: String,
+    pub sections: Vec<ProviderSection>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderSection {
+    pub family: String,
+    pub entry_count: usize,
+    pub configured_count: usize,
+    pub available_count: usize,
+    /// Lanes this family serves ("root"/"child"); a child-only
+    /// family labels itself so a selector pick is informed.
+    pub lanes: Vec<String>,
+    /// "chat" plus capability opt-ins present in the family
+    /// ("embed"/"rerank"); embed/rerank models are not in `models`.
+    pub capabilities: Vec<String>,
+    /// ok | degraded | unavailable | not_configured
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub models: Vec<GroupedModel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupedModel {
+    pub id: String,
+    pub context_length: Option<usize>,
+    pub supports_tools: bool,
+    pub supports_vision: bool,
+    pub pricing: GroupedPricing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupedPricing {
+    pub input_per_1m_usd: Option<f64>,
+    pub output_per_1m_usd: Option<f64>,
+    pub source: String,
+}
+
 // ---------------------------------------------------------------------------
 // Global priority admission
 // ---------------------------------------------------------------------------
@@ -1179,6 +1222,232 @@ impl RouterService {
             .negotiator
             .list_all_models(&self.inner.client, &self.inner.config.pool)
             .await
+    }
+
+    /// Chat models grouped by provider family for the model
+    /// selector (oz 2026-12-22): one section per family in
+    /// pool-priority order, models deduped across the family's
+    /// entries (gemini models listed once, not per account),
+    /// embed/rerank-only models excluded from the chat list.
+    /// A failed model fetch degrades its section with a named
+    /// state; entries fetch in parallel under a per-entry timeout
+    /// so one hung provider never hangs the selector.
+    pub async fn grouped_models(&self) -> GroupedModels {
+        let config = &self.inner.config;
+        let now_unix = Utc::now().timestamp().max(0) as u64;
+        // Fetch every configured entry in parallel, bounded.
+        let mut join_set = tokio::task::JoinSet::new();
+        for entry in &config.pool {
+            if entry.protocol != "ollama" && !entry.is_configured() {
+                continue;
+            }
+            let negotiator = self.inner.negotiator.clone();
+            let client = self.inner.client.clone();
+            let entry = entry.clone();
+            join_set.spawn(async move {
+                let fetched = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    negotiator.models_for_entry_with_status(&client, &entry),
+                )
+                .await;
+                let result = match fetched {
+                    Ok(result) => result,
+                    Err(_) => crate::negotiator::ModelListResult {
+                        models: Vec::new(),
+                        stale: false,
+                        detail: Some(format!(
+                            "model fetch timed out for entry '{}'",
+                            entry.name
+                        )),
+                    },
+                };
+                (entry.name.clone(), result)
+            });
+        }
+        let mut fetched: HashMap<String, crate::negotiator::ModelListResult> = HashMap::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((name, result)) = joined {
+                fetched.insert(name, result);
+            }
+        }
+
+        let mut sections = Vec::new();
+        for family in config.provider_families() {
+            let entries = config.family_entries(&family);
+            let configured: Vec<&&PoolEntry> = entries
+                .iter()
+                .filter(|e| e.protocol == "ollama" || e.is_configured())
+                .collect();
+            let mut available_count = 0usize;
+            for entry in &entries {
+                if entry.protocol != "ollama" && !entry.is_configured() {
+                    continue;
+                }
+                if !self.inner.ledger.is_provider_available(&entry.name, now_unix) {
+                    continue;
+                }
+                if entry.protocol == "ollama" {
+                    // Ollama availability is liveness: models came
+                    // back from the probe or it is down.
+                    if fetched
+                        .get(&entry.name)
+                        .map(|r| !r.models.is_empty())
+                        .unwrap_or(false)
+                    {
+                        available_count += 1;
+                    }
+                    continue;
+                }
+                let snapshot = self.inner.ledger.quota_snapshot(&entry.name);
+                if !snapshot.paused && !snapshot.is_cooling_down(now_unix) {
+                    available_count += 1;
+                }
+            }
+            // Lanes served: an unrestricted entry serves every lane.
+            let lanes: Vec<String> = if entries.iter().any(|e| e.lanes.is_empty()) {
+                vec!["root".to_string(), "child".to_string()]
+            } else {
+                let mut lanes: Vec<String> = Vec::new();
+                for entry in &entries {
+                    for lane in &entry.lanes {
+                        let lane = lane.to_ascii_lowercase();
+                        if !lanes.contains(&lane) {
+                            lanes.push(lane);
+                        }
+                    }
+                }
+                lanes.sort_by_key(|lane| match lane.as_str() {
+                    "root" => 0,
+                    "child" => 1,
+                    _ => 2,
+                });
+                lanes
+            };
+            let mut capabilities = vec!["chat".to_string()];
+            for entry in &entries {
+                for cap in &entry.capabilities {
+                    let cap = cap.to_ascii_lowercase();
+                    if !capabilities.contains(&cap) {
+                        capabilities.push(cap);
+                    }
+                }
+            }
+            // Dedupe chat models across family entries.
+            let mut by_id: HashMap<String, GroupedModel> = HashMap::new();
+            let mut details: Vec<String> = Vec::new();
+            let mut any_fetch_ok = false;
+            let mut any_fetch_failed = false;
+            for entry in &entries {
+                let Some(result) = fetched.get(&entry.name) else {
+                    continue;
+                };
+                if result.detail.is_some() {
+                    any_fetch_failed = true;
+                    if let Some(detail) = &result.detail {
+                        if !details.contains(detail) {
+                            details.push(detail.clone());
+                        }
+                    }
+                } else {
+                    any_fetch_ok = true;
+                }
+                let mut models = result.models.clone();
+                if models.is_empty()
+                    && !entry.model.trim().is_empty()
+                    && !entry.model.eq_ignore_ascii_case("auto")
+                {
+                    models.push(NegotiatedModel {
+                        id: entry.model.clone(),
+                        provider: entry.name.clone(),
+                        protocol: entry.protocol.clone(),
+                        input_cost_per_m: None,
+                        output_cost_per_m: None,
+                        context_length: Some(entry.context_window),
+                        supports_tools: entry.supports_tools,
+                        supports_vision: crate::capabilities::supports_image(&entry.model),
+                        pricing_source: "unknown".to_string(),
+                    });
+                }
+                for model in models {
+                    if crate::negotiator::is_excluded_non_chat_model(&model.id)
+                        || model.id == entry.embed_model
+                        || model.id == entry.rerank_model
+                    {
+                        continue;
+                    }
+                    let grouped = GroupedModel {
+                        id: model.id.clone(),
+                        context_length: model.context_length,
+                        supports_tools: model.supports_tools,
+                        supports_vision: model.supports_vision,
+                        pricing: GroupedPricing {
+                            input_per_1m_usd: model.input_cost_per_m,
+                            output_per_1m_usd: model.output_cost_per_m,
+                            source: model.pricing_source.clone(),
+                        },
+                    };
+                    match by_id.get_mut(&model.id) {
+                        None => {
+                            by_id.insert(model.id.clone(), grouped);
+                        }
+                        Some(existing) => {
+                            existing.context_length = match (
+                                existing.context_length,
+                                grouped.context_length,
+                            ) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (a, b) => a.or(b),
+                            };
+                            existing.supports_tools |= grouped.supports_tools;
+                            existing.supports_vision |= grouped.supports_vision;
+                            // Advertised pricing beats unknown.
+                            if existing.pricing.input_per_1m_usd.is_none()
+                                && existing.pricing.output_per_1m_usd.is_none()
+                                && (grouped.pricing.input_per_1m_usd.is_some()
+                                    || grouped.pricing.output_per_1m_usd.is_some())
+                            {
+                                existing.pricing = grouped.pricing;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut models: Vec<GroupedModel> = by_id.into_values().collect();
+            models.sort_by(|a, b| {
+                a.id.to_ascii_lowercase()
+                    .cmp(&b.id.to_ascii_lowercase())
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let state = if configured.is_empty() {
+                "not_configured"
+            } else if models.is_empty() && any_fetch_failed && !any_fetch_ok {
+                "unavailable"
+            } else if any_fetch_failed {
+                "degraded"
+            } else {
+                "ok"
+            };
+            sections.push(ProviderSection {
+                family,
+                entry_count: entries.len(),
+                configured_count: configured.len(),
+                available_count,
+                lanes,
+                capabilities,
+                state: state.to_string(),
+                detail: if details.is_empty() {
+                    None
+                } else {
+                    Some(details.join("; "))
+                },
+                models,
+            });
+        }
+        GroupedModels {
+            v: 1,
+            generated_at: Utc::now().to_rfc3339(),
+            sections,
+        }
     }
 
     pub fn quota_statuses(&self) -> Vec<crate::ledger::QuotaStatus> {
@@ -5317,5 +5586,91 @@ mod tests {
         service.set_stateless_pin(Some("gemini".to_string()));
         assert_eq!(chat(None).await, "gemini-2");
         assert_eq!(chat(None).await, "gemini-3");
+    }
+
+    #[tokio::test]
+    async fn grouped_models_sections_dedupe_and_degrade() {
+        let state = FakeState::new();
+        let model = |entry: &str, id: &str| NegotiatedModel {
+            id: id.to_string(),
+            provider: entry.to_string(),
+            protocol: "fake".to_string(),
+            input_cost_per_m: Some(1.0),
+            output_cost_per_m: Some(2.0),
+            context_length: Some(128_000),
+            supports_tools: true,
+            supports_vision: false,
+            pricing_source: "advertised".to_string(),
+        };
+        let gemini_models = |entry: &str| {
+            vec![
+                model(entry, "flash-x"),
+                model(entry, "pro-x"),
+                model(entry, "flash-embed-x"),
+            ]
+        };
+        let mut nim = test_entry("nvidia-qwen", "fake", 5, &["key-n"]);
+        nim.lanes = vec!["child".to_string()];
+        nim.capabilities = vec!["embed".to_string()];
+        nim.embed_model = "nv-embed".to_string();
+        let service = test_service(
+            test_config(vec![
+                nim,
+                test_entry("gemini", "fake", 10, &["key-1"]),
+                test_entry("gemini-2", "fake", 11, &["key-2"]),
+                test_entry("gemini-3", "fake", 12, &["key-3"]),
+                test_entry("groq", "fake", 20, &[]),
+                test_entry("cohere", "fake", 30, &["key-c"]),
+            ]),
+            state.clone(),
+            HashMap::from([
+                ("gemini".to_string(), gemini_models("gemini")),
+                ("gemini-2".to_string(), gemini_models("gemini-2")),
+                ("gemini-3".to_string(), gemini_models("gemini-3")),
+                (
+                    "nvidia-qwen".to_string(),
+                    vec![
+                        model("nvidia-qwen", "qwen-x"),
+                        model("nvidia-qwen", "nv-embed"),
+                        model("nvidia-qwen", "rerank-x"),
+                    ],
+                ),
+                ("cohere".to_string(), Vec::new()),
+            ]),
+        );
+        let grouped = service.grouped_models().await;
+        assert_eq!(grouped.v, 1);
+        let families: Vec<&str> = grouped
+            .sections
+            .iter()
+            .map(|s| s.family.as_str())
+            .collect();
+        assert_eq!(families, vec!["nvidia", "gemini", "groq", "cohere"]);
+        let gemini = &grouped.sections[1];
+        assert_eq!(gemini.entry_count, 3);
+        assert_eq!(gemini.configured_count, 3);
+        assert_eq!(gemini.available_count, 3);
+        assert_eq!(gemini.state, "ok");
+        // One section, models once, embed model excluded.
+        assert_eq!(
+            gemini.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["flash-x", "pro-x"]
+        );
+        assert_eq!(gemini.models[0].pricing.source, "advertised");
+        let nvidia = &grouped.sections[0];
+        assert_eq!(nvidia.lanes, vec!["child"]);
+        assert_eq!(nvidia.capabilities, vec!["chat", "embed"]);
+        assert_eq!(
+            nvidia.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["qwen-x"]
+        );
+        let groq = &grouped.sections[2];
+        assert_eq!(groq.state, "not_configured");
+        assert_eq!(groq.configured_count, 0);
+        assert!(groq.models.is_empty());
+        let cohere = &grouped.sections[3];
+        assert_eq!(cohere.state, "unavailable");
+        assert!(cohere.detail.is_some());
+        assert!(cohere.models.is_empty());
     }
 }

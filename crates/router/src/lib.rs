@@ -40,9 +40,10 @@ pub use pool::PoolRouter;
 pub use capability::{EmbedRequest, EmbedResponse, EmbedRole, RerankRequest, RerankResponse};
 pub use service::{RoutedEmbed, RoutedRerank};
 pub use service::{
-    AttemptOutcome, CancelToken, ChatCompletionOutcome, InferenceAttempt, InferencePriority,
-    InferenceRequest, InferenceTurnKind, RoutedCompletion, RouterService, RouterServiceBuilder,
-    RoutingConstraints, RoutingError,
+    AttemptOutcome, CancelToken, ChatCompletionOutcome, GroupedModel, GroupedModels,
+    GroupedPricing, InferenceAttempt, InferencePriority, InferenceRequest, InferenceTurnKind,
+    ProviderSection, RoutedCompletion, RouterService, RouterServiceBuilder, RoutingConstraints,
+    RoutingError,
 };
 
 pub use accretion::{

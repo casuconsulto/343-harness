@@ -743,6 +743,12 @@ fn attenuate_routing(
         out.insert("requested_model".into(), json!(model));
     }
 
+    // Lane is the child's own explicit choice; absent, the
+    // executor defaults by depth (child lane below root).
+    if let Some(lane) = requested.get("lane").and_then(Value::as_str) {
+        out.insert("lane".into(), json!(lane));
+    }
+
     let parent_unknown_cost = parent_routing
         .get("allow_unknown_cost")
         .and_then(Value::as_bool)

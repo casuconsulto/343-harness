@@ -831,4 +831,7 @@ fn degraded_label_honest() {
     // Routing validation accepts the label keys, rejects bad tiers.
     validate_routing_value(&json!({"degraded_tier_used": "weak", "reshaped": true})).unwrap();
     assert!(validate_routing_value(&json!({"degraded_tier_used": "tiny"})).is_err());
+    // Lane is a real routing key (executor reads it): root|child only.
+    validate_routing_value(&json!({"lane": "child", "provider": "gemini"})).unwrap();
+    assert!(validate_routing_value(&json!({"lane": "sideways"})).is_err());
 }

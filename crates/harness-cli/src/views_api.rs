@@ -346,6 +346,15 @@ pub(crate) fn classify(method: &Method, path: &str) -> RouteAccess {
         (true, _, "/api/events/stream") => cap(Read),
         (true, _, "/api/approvals") => cap(Read),
         (true, _, "/api/grants") => cap(Read),
+        // Model selector sections: the shell fetches grouped
+        // models with the view session and passes them to the
+        // chat view (the view itself never fetches).
+        (true, _, "/api/models/grouped") => cap(Read),
+        // Infra reporting is operator-only: the panel fetches
+        // server-side with the operator token; a view session
+        // never reads the ledger.
+        (true, _, "/api/infra/report") => RouteAccess::OperatorOnly,
+        (true, _, "/api/infra/ledger") => RouteAccess::OperatorOnly,
         // Slice 4 accretion reads: registry/candidates/promotions
         // are Read; every mutation below is OperatorOnly.
         (true, _, "/api/registry") => cap(Read),
@@ -2864,6 +2873,11 @@ mod tests {
             classify(&Method::POST, "/api/views"),
             RouteAccess::Capability(Registry)
         );
+        // Grouped models: shell fetches with the view session.
+        assert_eq!(
+            classify(&Method::GET, "/api/models/grouped"),
+            RouteAccess::Capability(Read)
+        );
         // Operator-only: session mint, shell, provider/quota/
         // sessions/files/kernel admin, and anything unknown.
         for (m, p) in [
@@ -2872,6 +2886,9 @@ mod tests {
             (Method::GET, "/api/provider"),
             (Method::POST, "/quota/action"),
             (Method::GET, "/api/kernel/health"),
+            // Infra reporting: operator token only, never a view.
+            (Method::GET, "/api/infra/report"),
+            (Method::GET, "/api/infra/ledger"),
             (Method::GET, "/api/some/future/route"),
             (Method::DELETE, "/api/tasks/t1"),
         ] {
