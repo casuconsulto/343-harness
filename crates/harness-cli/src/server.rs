@@ -337,6 +337,16 @@ fn resolve_routing_override(headers: &HeaderMap) -> Option<bool> {
 /// `x-harness-client` header > `"http"`. Identity is attribution, not
 /// authentication — anyone who can reach the harness can claim any value;
 /// per-caller quotas would need auth first and are explicitly out of scope.
+/// Lane override: `x-harness-lane: child|routine|root`.
+fn resolve_lane(headers: &HeaderMap) -> Option<String> {
+    headers.get("x-harness-lane").and_then(|v| v.to_str().ok())
+        .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "child" | "routine" => Some("child".to_string()),
+            "root" => Some("root".to_string()),
+            _ => None,
+        })
+}
+
 fn resolve_caller_identity(headers: &HeaderMap, body_user: Option<&str>) -> (String, String) {
     let client = normalize_identity(
         headers
@@ -844,6 +854,7 @@ async fn handle_chat_completions(
     // `resolve_caller_identity`): header > body `user` > "anonymous".
     let (client_name, user_name) = resolve_caller_identity(&headers, req.user.as_deref());
     let local_first_override = resolve_routing_override(&headers);
+    let lane = resolve_lane(&headers);
 
     let mut system_parts = Vec::new();
     let mut canonical_msgs = Vec::new();
@@ -922,7 +933,7 @@ async fn handle_chat_completions(
 
     let result = state
         .router
-        .complete_stateless_chat(
+        .complete_stateless_chat_lane(
             req.model.as_deref(),
             &system_prompt,
             canonical_msgs,
@@ -930,6 +941,7 @@ async fn handle_chat_completions(
             &client_name,
             &user_name,
             local_first_override,
+            lane,
         )
         .await;
 

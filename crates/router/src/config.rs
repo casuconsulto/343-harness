@@ -292,6 +292,11 @@ pub struct PoolEntry {
     /// Model-prefix tier overrides, first match wins.
     #[serde(default)]
     pub model_tiers: Vec<ModelTierRule>,
+    /// Routing lanes ("root", "child"). Empty = all lanes.
+    /// Child-only entries lead child, excluded from root
+    /// (oz 2026-12-21: nim child/routine, gemini root).
+    #[serde(default)]
+    pub lanes: Vec<String>,
 }
 
 impl PoolEntry {
@@ -328,6 +333,14 @@ impl PoolEntry {
         self.max_concurrent_per_key
             .unwrap_or(routing.concurrency.per_key)
             .max(1)
+    }
+
+    pub fn serves_lane(&self, lane: &str) -> bool {
+        self.lanes.is_empty()
+            || self.lanes.iter().any(|l| l.eq_ignore_ascii_case(lane))
+    }
+    pub fn lane_explicit(&self, lane: &str) -> bool {
+        self.lanes.iter().any(|l| l.eq_ignore_ascii_case(lane))
     }
 
     /// Is `model` on this entry known tool-call capable?
@@ -574,7 +587,7 @@ pub fn generate_sample_config() -> RouterConfig {
                 capability_tier: None,
                 max_concurrent: None,
                 max_concurrent_per_key: None,
-                model_tiers: Vec::new(),
+                model_tiers: Vec::new(), lanes: Vec::new(),
             },
             PoolEntry {
                 name: "gemini".to_string(),
@@ -604,7 +617,7 @@ pub fn generate_sample_config() -> RouterConfig {
                 capability_tier: None,
                 max_concurrent: None,
                 max_concurrent_per_key: None,
-                model_tiers: Vec::new(),
+                model_tiers: Vec::new(), lanes: Vec::new(),
             },
             PoolEntry {
                 name: "openrouter".to_string(),
@@ -634,7 +647,7 @@ pub fn generate_sample_config() -> RouterConfig {
                 capability_tier: None,
                 max_concurrent: None,
                 max_concurrent_per_key: None,
-                model_tiers: Vec::new(),
+                model_tiers: Vec::new(), lanes: Vec::new(),
             },
             PoolEntry {
                 name: "groq".to_string(),
@@ -664,7 +677,7 @@ pub fn generate_sample_config() -> RouterConfig {
                 capability_tier: None,
                 max_concurrent: None,
                 max_concurrent_per_key: None,
-                model_tiers: Vec::new(),
+                model_tiers: Vec::new(), lanes: Vec::new(),
             },
         ],
     }
@@ -793,5 +806,15 @@ base_url = "http://127.0.0.1:11434"
         assert_eq!(e.request_timeout(), std::time::Duration::from_secs(300));
         e.explicit_model = false;
         assert_eq!(e.request_timeout(), std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn test_lane_serving() {
+        let mut e = generate_sample_config().pool.remove(0);
+        assert!(e.serves_lane("root") && e.serves_lane("child"));
+        assert!(!e.lane_explicit("child"));
+        e.lanes = vec!["child".to_string()];
+        assert!(e.serves_lane("child") && e.lane_explicit("child"));
+        assert!(!e.serves_lane("root"));
     }
 }

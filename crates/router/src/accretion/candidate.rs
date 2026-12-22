@@ -733,7 +733,7 @@ impl ProviderCandidateDefinition {
             capability_tier: tier,
             max_concurrent: None,
             max_concurrent_per_key: None,
-            model_tiers: Vec::new(),
+            model_tiers: Vec::new(), lanes: Vec::new(),
         }
     }
 }

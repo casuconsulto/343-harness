@@ -129,6 +129,10 @@ pub struct RoutingConstraints {
     pub max_estimated_cost_usd: Option<f64>,
     pub allow_unknown_cost: bool,
     pub local_first: Option<bool>,
+    /// Routing lane: "root" (default) or "child" (child/routine
+    /// runs). Child-only pool entries lead child, excluded root.
+    #[serde(default)]
+    pub lane: Option<String>,
     pub priority: InferencePriority,
     pub max_attempts: Option<usize>,
 }
@@ -1440,6 +1444,24 @@ impl RouterService {
         user_name: &str,
         local_first: Option<bool>,
     ) -> std::result::Result<ChatCompletionOutcome, RoutingError> {
+        self.complete_stateless_chat_lane(
+            requested_model, system_prompt, messages, tools,
+            client_name, user_name, local_first, None,
+        ).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_stateless_chat_lane(
+        &self,
+        requested_model: Option<&str>,
+        system_prompt: &str,
+        messages: Vec<CanonicalMessage>,
+        tools: Vec<ToolDefinition>,
+        client_name: &str,
+        user_name: &str,
+        local_first: Option<bool>,
+        lane: Option<String>,
+    ) -> std::result::Result<ChatCompletionOutcome, RoutingError> {
         let has_images = messages.iter().any(|msg| {
             msg.parts
                 .iter()
@@ -1449,6 +1471,7 @@ impl RouterService {
             requires_tools: !tools.is_empty(),
             requires_vision: has_images,
             local_first,
+            lane,
             priority: InferencePriority::Interactive,
             ..RoutingConstraints::default()
         };
@@ -1862,6 +1885,21 @@ impl RouterService {
                     AttemptOutcome::CapabilityMismatch,
                 );
                 continue;
+            }
+            {
+                let lane = constraints.lane.as_deref().unwrap_or("root");
+                let pinned = constraints
+                    .pinned_entry
+                    .as_deref()
+                    .map(|pin| entry.name.eq_ignore_ascii_case(pin))
+                    .unwrap_or(false);
+                if !pinned && !entry.serves_lane(lane) {
+                    skip(
+                        format!("entry does not serve lane '{}'", lane),
+                        AttemptOutcome::CapabilityMismatch,
+                    );
+                    continue;
+                }
             }
             if !self.inner.adapters.contains(&entry.protocol) {
                 skip(
@@ -2292,6 +2330,10 @@ impl RouterService {
                     0
                 }
             };
+            let lane_name = constraints.lane.as_deref().unwrap_or("root");
+            let lane_rank = |c: &Candidate| {
+                if c.entry.lane_explicit(lane_name) { 0 } else { 1 }
+            };
             let cost_key = |c: &Candidate| c.estimated_cost_usd.unwrap_or(f64::INFINITY);
             let best_key_in_flight = |c: &Candidate| {
                 c.keys
@@ -2312,6 +2354,7 @@ impl RouterService {
                 .then_with(|| local_rank(a).cmp(&local_rank(b)))
                 .then_with(|| requested_rank(a).cmp(&requested_rank(b)))
                 .then_with(|| avoid_rank(a).cmp(&avoid_rank(b)))
+                .then_with(|| lane_rank(a).cmp(&lane_rank(b)))
                 .then_with(|| a.tier.cmp(&b.tier))
                 .then_with(|| a.entry.priority.cmp(&b.entry.priority))
                 .then_with(|| {

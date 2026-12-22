@@ -2145,6 +2145,17 @@ fn routing_constraints(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
     constraints.local_first = routing.get("local_first").and_then(|v| v.as_bool());
+    constraints.lane = routing
+        .get("lane")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            if task.depth > 0 {
+                Some("child".to_string())
+            } else {
+                Some("root".to_string())
+            }
+        });
     let string_list = |key: &str| -> Vec<String> {
         routing
             .get(key)
