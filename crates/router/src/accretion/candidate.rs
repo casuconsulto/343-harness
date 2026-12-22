@@ -705,6 +705,7 @@ impl ProviderCandidateDefinition {
     pub fn to_pool_entry(&self, tier: Option<CapabilityTier>) -> PoolEntry {
         PoolEntry {
             name: self.name.clone(),
+            provider: None,
             protocol: self.protocol.clone(),
             base_url: self.base_url.clone(),
             api_key: None,

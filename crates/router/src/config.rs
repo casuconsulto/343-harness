@@ -63,6 +63,40 @@ pub struct RouterConfig {
     pub quotas_from_file: HashSet<String>,
 }
 
+impl RouterConfig {
+    /// Provider families in pool-priority order: a family ranks by
+    /// its best (lowest) entry priority, ties break by family name.
+    /// This is the section order for the model selector and the
+    /// infra report.
+    pub fn provider_families(&self) -> Vec<String> {
+        let mut best: HashMap<String, u32> = HashMap::new();
+        for entry in &self.pool {
+            let family = entry.provider_family();
+            let slot = best.entry(family).or_insert(entry.priority);
+            *slot = (*slot).min(entry.priority);
+        }
+        let mut families: Vec<(u32, String)> =
+            best.into_iter().map(|(family, prio)| (prio, family)).collect();
+        families.sort();
+        families.into_iter().map(|(_, family)| family).collect()
+    }
+
+    /// Entries of one family, priority-ordered (name breaks ties).
+    pub fn family_entries<'a>(&'a self, family: &str) -> Vec<&'a PoolEntry> {
+        let mut entries: Vec<&PoolEntry> = self
+            .pool
+            .iter()
+            .filter(|entry| entry.provider_family().eq_ignore_ascii_case(family.trim()))
+            .collect();
+        entries.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        entries
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CapabilityTier {
@@ -208,6 +242,15 @@ pub struct KeyConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolEntry {
     pub name: String,
+    /// Optional provider family naming the group this entry belongs
+    /// to for presentation + pinning scope (oz 2026-12-22): the
+    /// gemini accounts (`gemini`, `gemini-2` …) present and pin as
+    /// one `gemini` section and round-robin behind it. Entries keep
+    /// their own keys, cooldowns, quotas, priorities, lanes, and
+    /// capabilities; ledger rows still record the serving entry.
+    /// Absent = derived by [`PoolEntry::provider_family`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     pub protocol: String, // "openai" | "anthropic" | "gemini" | "ollama" (OpenAI-compatible endpoints, incl. Cloudflare, use "openai")
     pub base_url: String,
     #[serde(default)]
@@ -300,6 +343,44 @@ pub struct PoolEntry {
 }
 
 impl PoolEntry {
+    /// Provider family for presentation + pinning scope. Explicit
+    /// `provider` config wins; derivation when absent: protocol
+    /// `gemini` → `gemini`, protocol `ollama` → `ollama`, otherwise
+    /// the entry name up to the first `-` (`nvidia-qwen` → `nvidia`,
+    /// `cohere` → `cohere`). Canonical form is trimmed lowercase, so
+    /// pin matching is case-insensitive like entry names.
+    pub fn provider_family(&self) -> String {
+        if let Some(provider) = self
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            return provider.to_ascii_lowercase();
+        }
+        match self.protocol.trim().to_ascii_lowercase().as_str() {
+            "gemini" => "gemini".to_string(),
+            "ollama" => "ollama".to_string(),
+            _ => {
+                let name = self.name.trim();
+                let family = name.split('-').next().unwrap_or(name);
+                let family = if family.is_empty() { name } else { family };
+                family.to_ascii_lowercase()
+            }
+        }
+    }
+
+    /// Does a caller pin name this entry — by entry name or by
+    /// provider family? A family pin (`"gemini"`) matches every
+    /// entry in the family; an entry pin (`"gemini-2"`) matches
+    /// only that entry (its family is `gemini`, not `gemini-2`).
+    pub fn matches_pin(&self, pin: &str) -> bool {
+        let pin = pin.trim();
+        !pin.is_empty()
+            && (self.name.eq_ignore_ascii_case(pin)
+                || self.provider_family().eq_ignore_ascii_case(pin))
+    }
+
     pub fn supports_capability(&self, cap: &str) -> bool {
         cap == "chat" || self.capabilities.iter().any(|c| c.eq_ignore_ascii_case(cap))
     }
@@ -561,6 +642,7 @@ pub fn generate_sample_config() -> RouterConfig {
         pool: vec![
             PoolEntry {
                 name: "local-ollama".to_string(),
+                provider: None,
                 api_key: None,
                 api_keys: Vec::new(),
                 api_key_envs: Vec::new(),
@@ -591,6 +673,7 @@ pub fn generate_sample_config() -> RouterConfig {
             },
             PoolEntry {
                 name: "gemini".to_string(),
+                provider: None,
                 api_key: None,
                 api_keys: Vec::new(),
                 api_key_envs: Vec::new(),
@@ -621,6 +704,7 @@ pub fn generate_sample_config() -> RouterConfig {
             },
             PoolEntry {
                 name: "openrouter".to_string(),
+                provider: None,
                 api_key: None,
                 api_keys: Vec::new(),
                 api_key_envs: Vec::new(),
@@ -651,6 +735,7 @@ pub fn generate_sample_config() -> RouterConfig {
             },
             PoolEntry {
                 name: "groq".to_string(),
+                provider: None,
                 api_key: None,
                 api_keys: Vec::new(),
                 api_key_envs: Vec::new(),
@@ -806,6 +891,83 @@ base_url = "http://127.0.0.1:11434"
         assert_eq!(e.request_timeout(), std::time::Duration::from_secs(300));
         e.explicit_model = false;
         assert_eq!(e.request_timeout(), std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn provider_family_derivation_and_explicit_override() {
+        let mut e = generate_sample_config().pool.remove(0); // local-ollama / ollama
+        assert_eq!(e.provider_family(), "ollama");
+        e.name = "gemini-7".to_string();
+        e.protocol = "gemini".to_string();
+        assert_eq!(e.provider_family(), "gemini");
+        e.name = "nvidia-qwen".to_string();
+        e.protocol = "openai".to_string();
+        assert_eq!(e.provider_family(), "nvidia");
+        e.name = "cohere".to_string();
+        assert_eq!(e.provider_family(), "cohere");
+        e.name = "cloudflare-workers".to_string();
+        assert_eq!(e.provider_family(), "cloudflare");
+        // Explicit provider wins over every derivation, canonicalized.
+        e.provider = Some("  Acme-AI ".to_string());
+        assert_eq!(e.provider_family(), "acme-ai");
+        // Blank explicit provider derives as if absent.
+        e.provider = Some("   ".to_string());
+        assert_eq!(e.provider_family(), "cloudflare");
+    }
+
+    #[test]
+    fn matches_pin_by_entry_name_or_family() {
+        let mut e = generate_sample_config().pool.remove(1); // gemini
+        e.name = "gemini-2".to_string();
+        assert!(e.matches_pin("gemini-2"));
+        assert!(e.matches_pin("GEMINI-2"));
+        assert!(e.matches_pin("gemini"));
+        assert!(e.matches_pin(" Gemini "));
+        assert!(!e.matches_pin("gemini-3"));
+        assert!(!e.matches_pin("groq"));
+        assert!(!e.matches_pin(""));
+    }
+
+    #[test]
+    fn provider_config_field_parses_and_families_order_by_priority() {
+        let cfg: RouterConfig = toml::from_str(
+            r#"
+[[pool]]
+name = "gemini-2"
+protocol = "gemini"
+base_url = "https://example.invalid"
+priority = 12
+
+[[pool]]
+name = "nvidia-qwen"
+protocol = "openai"
+base_url = "https://example.invalid"
+priority = 5
+
+[[pool]]
+name = "gemini"
+protocol = "gemini"
+base_url = "https://example.invalid"
+priority = 10
+
+[[pool]]
+name = "acme-one"
+provider = "acme"
+protocol = "openai"
+base_url = "https://example.invalid"
+priority = 5
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.pool[3].provider.as_deref(), Some("acme"));
+        // nvidia/acme tie at priority 5 -> name order; gemini best is 10.
+        assert_eq!(cfg.provider_families(), vec!["acme", "nvidia", "gemini"]);
+        let gemini: Vec<&str> = cfg
+            .family_entries("gemini")
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(gemini, vec!["gemini", "gemini-2"]);
     }
 
     #[test]

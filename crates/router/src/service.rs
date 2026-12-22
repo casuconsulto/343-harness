@@ -108,6 +108,10 @@ impl CancelToken {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RoutingConstraints {
     pub requested_model: Option<String>,
+    /// Hard pin to one pool entry by name, or to a whole provider
+    /// family by family name (`"gemini"`): family members rotate
+    /// round-robin behind the pin, lane rules bypassed as for an
+    /// entry pin. See `PoolEntry::matches_pin`.
     pub pinned_entry: Option<String>,
     pub pinned_model: Option<String>,
     #[serde(default)]
@@ -587,8 +591,11 @@ enum AdmissionError {
 struct ConcurrencyState {
     entry_in_flight: HashMap<String, usize>,
     key_in_flight: HashMap<String, usize>,
-    key_last_selected_ms: HashMap<String, i64>,
-    entry_last_selected_ms: HashMap<String, i64>,
+    /// Monotonic selection sequence per key (not wall time):
+    /// round-robin recency must rotate even when two selections
+    /// land in the same millisecond. Never-selected keys read 0.
+    key_last_selected_seq: HashMap<String, u64>,
+    next_selection_seq: u64,
 }
 
 struct ConcurrencyTracker {
@@ -639,11 +646,11 @@ impl ConcurrencyTracker {
             .unwrap_or(0)
     }
 
-    fn key_last_selected_ms(&self, entry: &str, key_alias: &str) -> i64 {
+    fn key_last_selected_seq(&self, entry: &str, key_alias: &str) -> u64 {
         let key_id = format!("{}:{}", entry, key_alias);
         self.state
             .lock()
-            .map(|s| s.key_last_selected_ms.get(&key_id).copied().unwrap_or(0))
+            .map(|s| s.key_last_selected_seq.get(&key_id).copied().unwrap_or(0))
             .unwrap_or(0)
     }
 
@@ -665,11 +672,9 @@ impl ConcurrencyTracker {
         }
         *state.entry_in_flight.entry(entry.name.clone()).or_insert(0) += 1;
         *state.key_in_flight.entry(key_id.clone()).or_insert(0) += 1;
-        let now_ms = Utc::now().timestamp_millis();
-        state.key_last_selected_ms.insert(key_id.clone(), now_ms);
-        state
-            .entry_last_selected_ms
-            .insert(entry.name.clone(), now_ms);
+        state.next_selection_seq += 1;
+        let seq = state.next_selection_seq;
+        state.key_last_selected_seq.insert(key_id.clone(), seq);
         Some(ConcurrencyPermit {
             tracker: self.clone(),
             entry: entry.name.clone(),
@@ -1247,7 +1252,10 @@ impl RouterService {
             .filter(|e| match provider {
                 None => true,
                 Some(p) => {
-                    e.name == p
+                    // Family pin (gemini/nvidia/…) plus the legacy
+                    // name-prefix form (local -> local-ollama) this
+                    // path accepted before families existed.
+                    e.matches_pin(p)
                         || e.name
                             .strip_prefix(p)
                             .map(|rest| rest.starts_with('-'))
@@ -1284,7 +1292,16 @@ impl RouterService {
         user_name: &str,
     ) -> Result<RoutedEmbed> {
         let (provider, model_pin) = match (provider, req.model.as_deref()) {
-            (None, Some(m)) if self.inner.config.pool.iter().any(|e| e.name == m) => (Some(m), None),
+            (None, Some(m))
+                if self
+                    .inner
+                    .config
+                    .pool
+                    .iter()
+                    .any(|e| e.name.eq_ignore_ascii_case(m) || e.matches_pin(m)) =>
+            {
+                (Some(m), None)
+            }
             _ => (provider, req.model.as_deref()),
         };
         let candidates = self.capability_candidates("embed", provider, model_pin, default_embed_model);
@@ -1368,7 +1385,16 @@ impl RouterService {
         user_name: &str,
     ) -> Result<RoutedRerank> {
         let (provider, model_pin) = match (provider, req.model.as_deref()) {
-            (None, Some(m)) if self.inner.config.pool.iter().any(|e| e.name == m) => (Some(m), None),
+            (None, Some(m))
+                if self
+                    .inner
+                    .config
+                    .pool
+                    .iter()
+                    .any(|e| e.name.eq_ignore_ascii_case(m) || e.matches_pin(m)) =>
+            {
+                (Some(m), None)
+            }
             _ => (provider, req.model.as_deref()),
         };
         let candidates = self.capability_candidates("rerank", provider, model_pin, default_rerank_model);
@@ -1485,6 +1511,17 @@ impl RouterService {
                 .find(|entry| entry.name.eq_ignore_ascii_case(model))
             {
                 constraints.pinned_entry = Some(entry.name.clone());
+            } else if self
+                .inner
+                .config
+                .pool
+                .iter()
+                .any(|entry| entry.provider_family().eq_ignore_ascii_case(model))
+            {
+                // A requested model naming a provider family
+                // ("gemini", "nvidia") pins the family: any entry
+                // in it may serve, round-robin (oz 2026-12-22).
+                constraints.pinned_entry = Some(model.to_ascii_lowercase());
             } else {
                 // Resolve a known negotiated model to its entry, as the
                 // old router did. Unknown models stay a preference.
@@ -1855,9 +1892,9 @@ impl RouterService {
                 continue;
             }
             if let Some(pin) = &constraints.pinned_entry {
-                if !entry.name.eq_ignore_ascii_case(pin) {
+                if !entry.matches_pin(pin) {
                     skip(
-                        format!("not pinned entry '{}'", pin),
+                        format!("not pinned entry or provider family '{}'", pin),
                         AttemptOutcome::CapabilityMismatch,
                     );
                     continue;
@@ -1867,7 +1904,7 @@ impl RouterService {
                 && !constraints
                     .allowed_entries
                     .iter()
-                    .any(|allowed| allowed.eq_ignore_ascii_case(&entry.name))
+                    .any(|allowed| entry.matches_pin(allowed))
             {
                 skip(
                     "not in allowed entries".to_string(),
@@ -1878,7 +1915,7 @@ impl RouterService {
             if constraints
                 .denied_entries
                 .iter()
-                .any(|denied| denied.eq_ignore_ascii_case(&entry.name))
+                .any(|denied| entry.matches_pin(denied))
             {
                 skip(
                     "denied entry".to_string(),
@@ -1891,7 +1928,7 @@ impl RouterService {
                 let pinned = constraints
                     .pinned_entry
                     .as_deref()
-                    .map(|pin| entry.name.eq_ignore_ascii_case(pin))
+                    .map(|pin| entry.matches_pin(pin))
                     .unwrap_or(false);
                 if !pinned && !entry.serves_lane(lane) {
                     skip(
@@ -2293,12 +2330,21 @@ impl RouterService {
         // Deterministic ranking.
         let local_first = self.local_first_for(request);
         let concurrency = self.inner.concurrency.clone();
+        // Family pin round-robin (oz 2026-12-22): the hard filter
+        // above left only entries matching the pin, so when a pin
+        // names a family every candidate here is a family member
+        // and least-recently-selected / least-in-flight ordering
+        // applies uniformly before priority — gemini accounts
+        // rotate instead of the best-priority account eating every
+        // request until it cools down. Cooldown/quota/paused
+        // entries were already skipped in preliminary eligibility.
+        let pinned_scope = constraints.pinned_entry.is_some();
         candidates.sort_by(|a, b| {
             let pin_rank = |c: &Candidate| {
                 if constraints
                     .pinned_entry
                     .as_deref()
-                    .map(|pin| c.entry.name.eq_ignore_ascii_case(pin))
+                    .map(|pin| c.entry.matches_pin(pin))
                     .unwrap_or(false)
                 {
                     0
@@ -2323,7 +2369,7 @@ impl RouterService {
                 if constraints
                     .avoid_entries
                     .iter()
-                    .any(|avoid| avoid.eq_ignore_ascii_case(&c.entry.name))
+                    .any(|avoid| c.entry.matches_pin(avoid))
                 {
                     1
                 } else {
@@ -2345,7 +2391,7 @@ impl RouterService {
             let best_key_recency = |c: &Candidate| {
                 c.keys
                     .iter()
-                    .map(|(alias, _)| concurrency.key_last_selected_ms(&c.entry.name, alias))
+                    .map(|(alias, _)| concurrency.key_last_selected_seq(&c.entry.name, alias))
                     .min()
                     .unwrap_or(0)
             };
@@ -2356,6 +2402,17 @@ impl RouterService {
                 .then_with(|| avoid_rank(a).cmp(&avoid_rank(b)))
                 .then_with(|| lane_rank(a).cmp(&lane_rank(b)))
                 .then_with(|| a.tier.cmp(&b.tier))
+                .then_with(|| {
+                    if pinned_scope {
+                        concurrency
+                            .entry_in_flight(&a.entry.name)
+                            .cmp(&concurrency.entry_in_flight(&b.entry.name))
+                            .then_with(|| best_key_in_flight(a).cmp(&best_key_in_flight(b)))
+                            .then_with(|| best_key_recency(a).cmp(&best_key_recency(b)))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
                 .then_with(|| a.entry.priority.cmp(&b.entry.priority))
                 .then_with(|| {
                     cost_key(a)
@@ -2515,13 +2572,16 @@ impl RouterService {
                 .config
                 .pool
                 .iter()
-                .any(|entry| entry.name.eq_ignore_ascii_case(pin))
+                .any(|entry| entry.matches_pin(pin))
             {
                 return Err(RoutingError::new(
                     &request.request_id,
-                    format!("pinned entry '{}' not found in pool", pin),
+                    format!(
+                        "pinned entry or provider family '{}' not found in pool",
+                        pin
+                    ),
                     Vec::new(),
-                    vec![format!("{}: pinned entry not found", pin)],
+                    vec![format!("{}: pinned entry/family not found", pin)],
                 ));
             }
         }
@@ -2691,12 +2751,12 @@ impl RouterService {
                         .then_with(|| {
                             self.inner
                                 .concurrency
-                                .key_last_selected_ms(&candidate.entry.name, &a.0)
+                                .key_last_selected_seq(&candidate.entry.name, &a.0)
                                 .cmp(
                                     &self
                                         .inner
                                         .concurrency
-                                        .key_last_selected_ms(&candidate.entry.name, &b.0),
+                                        .key_last_selected_seq(&candidate.entry.name, &b.0),
                                 )
                         })
                         .then_with(|| a.0.cmp(&b.0))
@@ -5038,5 +5098,224 @@ mod tests {
         request.constraints.avoid_entries = vec!["entry-a".to_string()];
         let pinned = service.infer(request).await.unwrap();
         assert_eq!(pinned.provider_entry, "entry-a");
+    }
+
+    fn family_request(pin: &str) -> InferenceRequest {
+        let mut request = test_request();
+        request.constraints.pinned_entry = Some(pin.to_string());
+        request
+    }
+
+    #[tokio::test]
+    async fn family_pin_round_robins_before_priority() {
+        // oz 2026-12-22: gemini is one section; accounts rotate
+        // behind it instead of best-priority eating everything.
+        // Priorities differ on purpose: rotation must win.
+        let state = FakeState::new();
+        let service = test_service(
+            test_config(vec![
+                test_entry("groq", "fake", 1, &["key-g"]),
+                test_entry("gemini", "fake", 10, &["key-1"]),
+                test_entry("gemini-2", "fake", 20, &["key-2"]),
+                test_entry("gemini-3", "fake", 30, &["key-3"]),
+            ]),
+            state.clone(),
+            HashMap::new(),
+        );
+        let mut served = Vec::new();
+        for _ in 0..6 {
+            served.push(
+                service
+                    .infer(family_request("gemini"))
+                    .await
+                    .unwrap()
+                    .provider_entry,
+            );
+        }
+        assert_eq!(
+            served,
+            vec![
+                "gemini", "gemini-2", "gemini-3", "gemini", "gemini-2", "gemini-3"
+            ]
+        );
+        // An entry pin still pins exactly one account.
+        let one = service.infer(family_request("gemini-2")).await.unwrap();
+        assert_eq!(one.provider_entry, "gemini-2");
+    }
+
+    #[tokio::test]
+    async fn explicit_provider_field_groups_family_pin() {
+        let state = FakeState::new();
+        let mut one = test_entry("acct-one", "fake", 10, &["key-1"]);
+        one.provider = Some("acme".to_string());
+        let mut two = test_entry("acct-two", "fake", 20, &["key-2"]);
+        two.provider = Some("acme".to_string());
+        let service = test_service(
+            test_config(vec![one, two, test_entry("groq", "fake", 1, &["key-g"])]),
+            state.clone(),
+            HashMap::new(),
+        );
+        let first = service.infer(family_request("acme")).await.unwrap();
+        let second = service.infer(family_request("acme")).await.unwrap();
+        assert_eq!(first.provider_entry, "acct-one");
+        assert_eq!(second.provider_entry, "acct-two");
+    }
+
+    #[tokio::test]
+    async fn family_pin_skips_paused_entry() {
+        let state = FakeState::new();
+        let service = test_service(
+            test_config(vec![
+                test_entry("gemini", "fake", 10, &["key-1"]),
+                test_entry("gemini-2", "fake", 20, &["key-2"]),
+            ]),
+            state.clone(),
+            HashMap::new(),
+        );
+        service.ledger().pause("gemini");
+        let served = service.infer(family_request("gemini")).await.unwrap();
+        assert_eq!(served.provider_entry, "gemini-2");
+        service.ledger().resume("gemini");
+        // gemini-2 was just selected; least-recently-selected is
+        // the resumed gemini account.
+        let served = service.infer(family_request("gemini")).await.unwrap();
+        assert_eq!(served.provider_entry, "gemini");
+    }
+
+    #[tokio::test]
+    async fn family_pin_bypasses_lane_and_allowed_entries_match_family() {
+        let state = FakeState::new();
+        let mut nim = test_entry("nvidia-qwen", "fake", 10, &["key-n"]);
+        nim.lanes = vec!["child".to_string()];
+        let mut gem = test_entry("gemini", "fake", 5, &["key-g"]);
+        gem.lanes = vec!["root".to_string()];
+        let service = test_service(test_config(vec![nim, gem]), state.clone(), HashMap::new());
+
+        // Explicit family pick bypasses lane like an entry pin.
+        let mut request = family_request("nvidia");
+        request.constraints.lane = Some("root".to_string());
+        let served = service.infer(request).await.unwrap();
+        assert_eq!(served.provider_entry, "nvidia-qwen");
+
+        // allowed_entries naming a family admits its entries.
+        let mut request = test_request();
+        request.constraints.lane = Some("child".to_string());
+        request.constraints.allowed_entries = vec!["nvidia".to_string()];
+        let served = service.infer(request).await.unwrap();
+        assert_eq!(served.provider_entry, "nvidia-qwen");
+
+        // Auto routing lane rules unchanged: root never sees nim.
+        let mut request = test_request();
+        request.constraints.lane = Some("root".to_string());
+        let served = service.infer(request).await.unwrap();
+        assert_eq!(served.provider_entry, "gemini");
+    }
+
+    #[tokio::test]
+    async fn pinned_model_never_substituted_within_family() {
+        let state = {
+            let mut s = FakeState::new();
+            Arc::get_mut(&mut s)
+                .unwrap()
+                .fail_entries
+                .extend(["gemini".to_string(), "gemini-2".to_string()]);
+            s
+        };
+        let model = |entry: &str| NegotiatedModel {
+            id: "shared-model".to_string(),
+            provider: entry.to_string(),
+            protocol: "fake".to_string(),
+            input_cost_per_m: Some(1.0),
+            output_cost_per_m: Some(2.0),
+            context_length: Some(128_000),
+            supports_tools: true,
+            supports_vision: true,
+            pricing_source: "advertised".to_string(),
+        };
+        let service = test_service(
+            test_config(vec![
+                test_entry("groq", "fake", 1, &["key-g"]),
+                test_entry("gemini", "fake", 10, &["key-1"]),
+                test_entry("gemini-2", "fake", 20, &["key-2"]),
+            ]),
+            state.clone(),
+            HashMap::from([
+                ("gemini".to_string(), vec![model("gemini")]),
+                ("gemini-2".to_string(), vec![model("gemini-2")]),
+            ]),
+        );
+        let mut request = family_request("gemini");
+        request.constraints.pinned_model = Some("shared-model".to_string());
+        let result = service.infer(request).await;
+        assert!(result.is_err(), "family failure must not drift to groq");
+        let calls = state.calls();
+        assert!(!calls.is_empty());
+        assert!(
+            calls
+                .iter()
+                .all(|c| c.entry.starts_with("gemini") && c.model == "shared-model"),
+            "calls: {:?}",
+            calls
+                .iter()
+                .map(|c| (c.entry.clone(), c.model.clone()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_family_pin_fails_named() {
+        let state = FakeState::new();
+        let service = test_service(
+            test_config(vec![test_entry("gemini", "fake", 10, &["key-1"])]),
+            state.clone(),
+            HashMap::new(),
+        );
+        let err = service.infer(family_request("nope")).await.unwrap_err();
+        assert!(
+            err.message.contains("nope") && err.message.contains("family"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn stateless_model_naming_family_and_family_pin_rotate() {
+        // No bare "gemini" entry: the requested model names the
+        // family, not an account.
+        let state = FakeState::new();
+        let service = test_service(
+            test_config(vec![
+                test_entry("groq", "fake", 1, &["key-g"]),
+                test_entry("gemini-2", "fake", 10, &["key-2"]),
+                test_entry("gemini-3", "fake", 20, &["key-3"]),
+            ]),
+            state.clone(),
+            HashMap::new(),
+        );
+        let chat = |model: Option<&str>| {
+            let service = service.clone();
+            let model = model.map(|m| m.to_string());
+            async move {
+                service
+                    .complete_stateless_chat(
+                        model.as_deref(),
+                        "",
+                        vec![user_message("hi")],
+                        Vec::new(),
+                        "test",
+                        "local",
+                        Some(false),
+                    )
+                    .await
+                    .unwrap()
+                    .provider_entry
+            }
+        };
+        assert_eq!(chat(Some("gemini")).await, "gemini-2");
+        assert_eq!(chat(Some("gemini")).await, "gemini-3");
+        // /api/provider family pin: same rotation, no model named.
+        service.set_stateless_pin(Some("gemini".to_string()));
+        assert_eq!(chat(None).await, "gemini-2");
+        assert_eq!(chat(None).await, "gemini-3");
     }
 }
