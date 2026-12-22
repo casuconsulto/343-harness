@@ -100,7 +100,9 @@ pub(crate) async fn build_report(state: &AppState) -> Value {
         })
         .collect();
 
-    let stats = router.ledger().compute_stats_for_period(UsagePeriod::AllTime);
+    let stats = router
+        .ledger()
+        .compute_stats_for_period(UsagePeriod::AllTime);
     // By-family rollup of the per-entry usage (entries no longer in
     // the pool fall back to name derivation).
     let entry_family: HashMap<String, String> = config
@@ -232,7 +234,6 @@ fn parse_time_bound(raw: &str, is_until: bool) -> Result<i64, String> {
     ))
 }
 
-
 /// Translate query params into a ledger query. Limit defaults to
 /// 100 and caps at 500; malformed numbers/times are named errors,
 /// never silent defaults. The family filter resolves to the
@@ -241,7 +242,12 @@ pub(crate) fn parse_ledger_params(
     params: &LedgerParams,
     config: &router::RouterConfig,
 ) -> Result<(LedgerQuery, usize, usize), String> {
-    let limit = match params.limit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let limit = match params
+        .limit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         None => 100,
         Some(raw) => {
             let parsed: usize = raw
@@ -253,7 +259,12 @@ pub(crate) fn parse_ledger_params(
             parsed.min(500)
         }
     };
-    let offset = match params.offset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let offset = match params
+        .offset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         None => 0,
         Some(raw) => raw
             .parse::<usize>()
