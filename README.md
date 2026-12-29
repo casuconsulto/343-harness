@@ -75,3 +75,9 @@ subcommands:
   `/health`, `/usage`, and `/quota`
 - `harness status` / `harness ledger` — pool health and the usage
   books
+
+## glossary
+
+| term | meaning |
+|---|---|
+| oz | the maintainer |
