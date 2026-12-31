@@ -17,6 +17,7 @@ use axum::{
 };
 use chrono::Utc;
 use router::adapters::ToolDefinition;
+use router::archive::{default_archive_path, WindowArchive};
 use router::capability::{EmbedRequest, EmbedRole, RerankRequest};
 use router::ledger::UsagePeriod;
 use router::pool::PoolRouter;
@@ -869,6 +870,145 @@ async fn handle_agent_cancel(
     }
 }
 
+
+// ---- window archive (slice 1 surface over http, for the js sdk) ----
+// envelope: state ok|empty|unavailable named, source + fetched_at
+// on every answer, so empty never masquerades as unavailable.
+
+#[derive(Debug, Deserialize)]
+struct ArchiveSessionQuery { #[serde(default)] session_id: Option<String> }
+#[derive(Debug, Deserialize)]
+struct ArchiveWindowQuery { #[serde(default)] window_id: Option<String> }
+#[derive(Debug, Deserialize)]
+struct ArchiveSearchQuery {
+    #[serde(default)] value: Option<String>,
+    #[serde(default)] kind: Option<String>,
+}
+#[derive(Debug, Deserialize)]
+struct ArchiveForgetRequest { needle: String }
+
+fn archive_envelope(state: &str, data: Value) -> Value {
+    json!({
+        "state": state,
+        "source": "343-harness window archive (sqlite, hot tier)",
+        "fetched_at": Utc::now().to_rfc3339(),
+        "data": data,
+    })
+}
+
+async fn open_archive(state: &AppState) -> Result<WindowArchive, Response> {
+    let (enabled, path) = {
+        let r = state.router.lock().await;
+        (r.config.routing.archive_enabled, r.config.routing.archive_path.clone())
+    };
+    if !enabled {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, Json(archive_envelope(
+            "unavailable", json!({ "error": "window archive disabled in routing config" })))).into_response());
+    }
+    let path = if path.is_empty() { default_archive_path() } else { PathBuf::from(path) };
+    WindowArchive::open(&path).map_err(|e| {
+        (StatusCode::SERVICE_UNAVAILABLE, Json(archive_envelope(
+            "unavailable", json!({ "error": format!("window archive open failed: {e:#}") })))).into_response()
+    })
+}
+
+fn archive_err(e: anyhow::Error) -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(archive_envelope(
+        "unavailable", json!({ "error": format!("{e:#}") })))).into_response()
+}
+
+async fn handle_archive_windows(State(state): State<AppState>, headers: HeaderMap,
+    Query(q): Query<ArchiveSessionQuery>) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) { return resp; }
+    let Some(session_id) = q.session_id.filter(|s| !s.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "session_id required" }))).into_response();
+    };
+    let archive = match open_archive(&state).await { Ok(a) => a, Err(r) => return r };
+    match archive.list_windows(&session_id) {
+        // metadata only: verbatim messages_json stays behind
+        // read_window drill-down; partial is named, not hidden.
+        Ok(windows) => {
+            let state_name = if windows.is_empty() { "empty" } else { "partial" };
+            let data: Vec<Value> = windows.iter().map(|w| json!({
+                "window_id": w.window_id, "session_id": w.session_id,
+                "rotated_at": w.rotated_at, "tier": w.tier, "summary": w.summary,
+                "turn_start": w.turn_start, "turn_end": w.turn_end,
+                "message_count": w.message_count, "byte_len": w.byte_len,
+                "chunk_count": w.chunk_count,
+                "drill_down": format!("archive://window/{}", w.window_id),
+            })).collect();
+            Json(archive_envelope(state_name, json!({
+                "windows": data,
+                "partial_reason": "metadata only; verbatim via /api/archive/window",
+            }))).into_response()
+        }
+        Err(e) => archive_err(e),
+    }
+}
+
+async fn handle_archive_window(State(state): State<AppState>, headers: HeaderMap,
+    Query(q): Query<ArchiveWindowQuery>) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) { return resp; }
+    let Some(window_id) = q.window_id.filter(|s| !s.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "window_id required" }))).into_response();
+    };
+    let archive = match open_archive(&state).await { Ok(a) => a, Err(r) => return r };
+    match archive.read_window(&window_id) {
+        Ok(Some(w)) => Json(archive_envelope("ok", serde_json::to_value(w).unwrap_or(Value::Null))).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(archive_envelope(
+            "empty", json!({ "error": format!("no archived window '{window_id}'") })))).into_response(),
+        Err(e) => archive_err(e),
+    }
+}
+
+async fn handle_archive_search(State(state): State<AppState>, headers: HeaderMap,
+    Query(q): Query<ArchiveSearchQuery>) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) { return resp; }
+    let Some(value) = q.value.filter(|s| !s.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "value required" }))).into_response();
+    };
+    let archive = match open_archive(&state).await { Ok(a) => a, Err(r) => return r };
+    match archive.search_tag(q.kind.as_deref(), &value) {
+        Ok(hits) => {
+            let state_name = if hits.is_empty() { "empty" } else { "ok" };
+            Json(archive_envelope(state_name, json!({ "hits": hits, "layer": "tag-exact" }))).into_response()
+        }
+        Err(e) => archive_err(e),
+    }
+}
+
+async fn handle_archive_reconcile(State(state): State<AppState>, headers: HeaderMap,
+    Query(q): Query<ArchiveSessionQuery>) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) { return resp; }
+    let Some(session_id) = q.session_id.filter(|s| !s.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "session_id required" }))).into_response();
+    };
+    let archive = match open_archive(&state).await { Ok(a) => a, Err(r) => return r };
+    match archive.reconcile(&session_id) {
+        Ok((windows, messages, bytes)) => Json(archive_envelope(
+            if windows == 0 { "empty" } else { "ok" },
+            json!({ "session_id": session_id, "windows": windows,
+                    "messages": messages, "bytes": bytes }))).into_response(),
+        Err(e) => archive_err(e),
+    }
+}
+
+async fn handle_archive_forget(State(state): State<AppState>, headers: HeaderMap,
+    Json(req): Json<ArchiveForgetRequest>) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) { return resp; }
+    if req.needle.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "needle required" }))).into_response();
+    }
+    let mut archive = match open_archive(&state).await { Ok(a) => a, Err(r) => return r };
+    match archive.forget(&req.needle) {
+        Ok((windows, chunks, tags)) => Json(archive_envelope("ok", json!({
+            "removed": { "windows": windows, "chunks": chunks, "tags": tags },
+            "note": "local archive only; api-sent text cannot be unsent",
+        }))).into_response(),
+        Err(e) => archive_err(e),
+    }
+}
+
 async fn handle_chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1321,6 +1461,11 @@ pub async fn run_server(
         .route("/api/agent/events", get(handle_agent_events))
         .route("/api/agent/approve", post(handle_agent_approve))
         .route("/api/agent/cancel", post(handle_agent_cancel))
+        .route("/api/archive/windows", get(handle_archive_windows))
+        .route("/api/archive/window", get(handle_archive_window))
+        .route("/api/archive/search", get(handle_archive_search))
+        .route("/api/archive/reconcile", get(handle_archive_reconcile))
+        .route("/api/archive/forget", post(handle_archive_forget))
         .layer(middleware::from_fn(log_requests))
         .with_state(state);
 
