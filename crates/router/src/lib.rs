@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod ledger;
 pub mod negotiator;
 pub mod adapters;

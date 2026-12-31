@@ -1,8 +1,9 @@
+use crate::archive::{default_archive_path, Tier, WindowArchive};
 use crate::config::RoutingConfig;
 use crate::ollama::OllamaRouter;
 use agy_session::models::{CanonicalMessage, CanonicalSession, ProviderEvent, Role};
 use chrono::Utc;
-use tracing::info;
+use tracing::{error, info};
 
 pub fn estimate_session_tokens(session: &CanonicalSession) -> usize {
     let mut total_chars = session.system_prompt.len();
@@ -48,6 +49,42 @@ pub async fn compact_session_if_needed(
     } else {
         generate_extractive_summary(older_messages)
     };
+
+    // archive write path: the rotated window lands verbatim in
+    // sqlite before the summary replaces it, so compaction is
+    // not lossy. a failed archive write is loud, never silent:
+    // compaction still proceeds (availability), and the error
+    // names the window that was not preserved.
+    if routing_cfg.archive_enabled {
+        let path = if routing_cfg.archive_path.is_empty() {
+            default_archive_path()
+        } else {
+            std::path::PathBuf::from(&routing_cfg.archive_path)
+        };
+        let tier = Tier::parse(&routing_cfg.archive_tier);
+        match WindowArchive::open(&path).and_then(|mut archive| {
+            archive.write_rotation(
+                &session.session_id,
+                0,
+                older_messages,
+                &summary_text,
+                tier,
+            )
+        }) {
+            Ok(window_id) => info!(
+                "archived rotated window {} ({} messages) to {}",
+                window_id,
+                older_messages.len(),
+                path.display()
+            ),
+            Err(e) => error!(
+                "window archive write failed for session {} ({} messages NOT preserved): {:#}",
+                session.session_id,
+                older_messages.len(),
+                e
+            ),
+        }
+    }
 
     let summary_message = CanonicalMessage {
         id: format!("compacted_{}", Utc::now().timestamp()),
