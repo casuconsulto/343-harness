@@ -83,6 +83,22 @@ pub struct RoutingConfig {
     /// `ollama_first`; the `x-harness-routing` request header wins over both.
     #[serde(default)]
     pub caller_local_first: HashMap<String, bool>,
+    /// window archive write path (slice 1): rotated windows land
+    /// verbatim in sqlite at compaction time. on by default;
+    /// disabling returns compaction to lossy.
+    #[serde(default = "default_true")]
+    pub archive_enabled: bool,
+    /// archive sqlite path; empty = default config-dir location.
+    #[serde(default)]
+    pub archive_path: String,
+    /// scope tier stamped on archived windows:
+    /// public | internal | private (unknown errs private).
+    #[serde(default = "default_archive_tier")]
+    pub archive_tier: String,
+}
+
+fn default_archive_tier() -> String {
+    "internal".to_string()
 }
 
 fn default_cooldown_secs() -> u64 {
@@ -107,6 +123,9 @@ impl Default for RoutingConfig {
             keep_recent_messages: default_keep_recent_messages(),
             ollama_first: true,
             caller_local_first: HashMap::new(),
+            archive_enabled: true,
+            archive_path: String::new(),
+            archive_tier: default_archive_tier(),
         }
     }
 }

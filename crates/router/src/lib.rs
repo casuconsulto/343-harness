@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod capabilities;
 pub mod capability;
 pub mod ledger;
