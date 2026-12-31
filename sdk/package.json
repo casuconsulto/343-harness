@@ -1,0 +1,11 @@
+{
+  "name": "@casuconsulto/343-harness-sdk",
+  "version": "0.1.0",
+  "description": "typed bun/javascript client for the 343-harness http api, archive queries included",
+  "type": "module",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "exports": { ".": { "types": "./src/index.d.ts", "default": "./src/index.js" } },
+  "scripts": { "test": "bun test" },
+  "engines": { "bun": ">=1.0" }
+}

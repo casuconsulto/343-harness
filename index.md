@@ -8,5 +8,6 @@ Multi-provider Rust coding & inference harness workspace (`agy-session`, `router
 - `crates/router/` — multi-provider LLM router crate
 - `crates/tools/` — tool execution crate
 - `crates/harness-cli/` — CLI, TUI (`ratatui`), and HTTP (`axum`) entrypoint
+- `sdk/` — typed bun/javascript client over the http api (archive queries included); `casu harness` verb on top
 - `docs/` — architecture & design documentation
 - `manifest.md`, `README.md` — Ozmos Project Complex registration & usage docs
