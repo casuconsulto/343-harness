@@ -19,7 +19,4 @@ from empty. surface verified against
 `crates/harness-cli/src/server.rs`: health, models, chat,
 embeddings, rerank, usage, quota(+action), sessions, agent
 turn/approve/cancel, archive windows/window/search/reconcile/
-forget. no tasks/runs endpoints exist. embeddings/rerank are
-served by the deployed harness-accounting-finish lineage, not
-yet by main's server.rs (2026-12-31); those methods 404
-against a main-built harness until capability endpoints land.
+forget. no tasks/runs endpoints exist on this branch.

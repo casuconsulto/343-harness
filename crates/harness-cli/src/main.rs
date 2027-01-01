@@ -105,6 +105,18 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Logging was never initialized before dec 19 2026: every
+    // info!/warn! in the workspace went nowhere, so a wedged serve
+    // process left zero journal evidence. stderr so systemd captures
+    // it; RUST_LOG overrides the info default.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
     let cli = Cli::parse();
     print_banner();
 

@@ -46,7 +46,15 @@ reference and deployment history, is preserved in
   [docs/agy_format.md](docs/agy_format.md)
 - tracks caller identity per http request (`X-Harness-Client` /
   `X-Harness-User` headers) and reports provider/model/key on every
-  response
+  response; per-caller routing overrides (`caller_local_first`,
+  `x-harness-routing`) flip local-first per caller class
+- routes by capability: image requests only go to vision-capable
+  models, and `/v1/embeddings` + `/v1/rerank` on the gateway route
+  to whichever configured provider offers them
+- archives rotated context windows verbatim in sqlite at compaction
+  time (turn-pair chunks, deterministic tags, secret scrubbing),
+  searchable via `/api/archive/*` with drill-down to the verbatim
+  window; a typed javascript sdk in `sdk/` wraps the http api
 
 ## structure
 

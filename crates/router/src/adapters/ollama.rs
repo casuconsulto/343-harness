@@ -9,8 +9,11 @@ use std::time::Duration;
 use tracing::debug;
 
 /// Native Ollama adapter ported from `tcpbot/classes/CloudInference.rb#chat_ollama`:
-/// - 3s connect timeout, 120s read timeout
+/// - 3s connect timeout; request timeout from the pool entry
+///   (autopick ollama default 25s -> failover cascade to cloud;
+///   explicit-model default 120s)
 /// - Primary `/api/chat` with automatic fallback to `/api/generate`
+///   (never after a timeout — that would double the wait)
 /// - `<think>...</think>` stripping (`extract_thinking`)
 pub struct OllamaAdapter;
 
@@ -64,31 +67,70 @@ impl ProviderAdapter for OllamaAdapter {
             None
         };
 
-        chat_ollama_raw(
+        chat_ollama_raw_with_timeout(
             &entry.base_url,
             &entry.model,
             &req_messages,
             tools_json.as_deref(),
             None,
             None,
+            entry.request_timeout(),
         )
         .await
     }
 }
 
-/// Low-level Ollama chat call with `/api/chat` -> `/api/generate` fallback.
-pub async fn chat_ollama_raw(
+/// Low-level Ollama chat call with `/api/chat` -> `/api/generate`
+/// fallback, bounded by a total deadline: a timeout anywhere is a
+/// `Network` (failover-classified) error and never retries via
+/// `/api/generate`, so the pool cascades to the next provider at
+/// the deadline instead of doubling it.
+pub async fn chat_ollama_raw_with_timeout(
     base_url: &str,
     model: &str,
     messages: &[Value],
     tools: Option<&[Value]>,
     temperature: Option<f64>,
     max_tokens: Option<u64>,
+    timeout: Duration,
+) -> Result<CompletionResponse, ProviderError> {
+    match tokio::time::timeout(
+        timeout,
+        chat_ollama_raw_inner(
+            base_url,
+            model,
+            messages,
+            tools,
+            temperature,
+            max_tokens,
+            timeout,
+        ),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(ProviderError::Network {
+            message: format!(
+                "Ollama request timed out after {:?} (model: {})",
+                timeout, model
+            ),
+        }),
+    }
+}
+
+async fn chat_ollama_raw_inner(
+    base_url: &str,
+    model: &str,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    temperature: Option<f64>,
+    max_tokens: Option<u64>,
+    timeout: Duration,
 ) -> Result<CompletionResponse, ProviderError> {
     let base = normalize_ollama_base(base_url);
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(120))
+        .timeout(timeout)
         .build()
         .unwrap_or_default();
 
@@ -112,7 +154,10 @@ pub async fn chat_ollama_raw(
     }
 
     let chat_url = format!("{}/api/chat", base);
-    debug!("Sending Ollama /api/chat request to {} (model: {})", chat_url, model);
+    debug!(
+        "Sending Ollama /api/chat request to {} (model: {})",
+        chat_url, model
+    );
 
     let res = client
         .post(&chat_url)
@@ -274,7 +319,10 @@ fn parse_ollama_tool_calls(val: Option<&Value>) -> Vec<ToolCall> {
 
 /// Strips `<think>...</think>` blocks (and unclosed trailing `<think>...`) from model output.
 /// Ported from `tcpbot/classes/CloudInference.rb#extract_thinking`.
-pub fn extract_thinking(content: &str, explicit_reasoning: Option<&str>) -> (String, Option<String>) {
+pub fn extract_thinking(
+    content: &str,
+    explicit_reasoning: Option<&str>,
+) -> (String, Option<String>) {
     let mut clean = content.to_string();
     let mut thought = explicit_reasoning
         .map(|s| s.trim().to_string())
@@ -299,4 +347,68 @@ pub fn extract_thinking(content: &str, explicit_reasoning: Option<&str>) -> (Str
     }
 
     (clean.trim().to_string(), thought)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorAction;
+    use std::time::Instant;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Slow stub: accepts, reads the request, sleeps past the client
+    /// timeout. The raw call must error as Network (failover-classified,
+    /// so the pool cascades to the next provider) well before the stub
+    /// answers, and must not retry via /api/generate.
+    #[tokio::test]
+    async fn test_ollama_timeout_is_failover_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts2 = accepts.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                accepts2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let body = r#"{"model":"slow","message":{"content":"late"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let messages = vec![json!({"role": "user", "content": "hi"})];
+        let start = Instant::now();
+        let res = chat_ollama_raw_with_timeout(
+            &format!("http://{}", addr),
+            "slow-model",
+            &messages,
+            None,
+            None,
+            None,
+            Duration::from_millis(300),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        let err = res.expect_err("slow stub must time out");
+        assert!(
+            matches!(err, ProviderError::Network { .. }),
+            "timeout must be Network, got {:?}",
+            err
+        );
+        assert!(
+            matches!(err.classify(300, 90), ErrorAction::Failover { .. }),
+            "timeout must classify failover so pool cascades"
+        );
+        assert!(elapsed < Duration::from_secs(2), "elapsed {:?}", elapsed);
+        // No /api/generate retry after a chat timeout.
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

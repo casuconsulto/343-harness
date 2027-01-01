@@ -23,11 +23,27 @@ pub struct ToolCall {
     pub arguments_json: serde_json::Value,
 }
 
+/// One content part of a message, in wire order. The harness is
+/// content-agnostic: parts pass through exactly as sent — text verbatim,
+/// image urls verbatim (usually data: urls, bytes untouched). No
+/// processing, resizing, or prompt injection anywhere downstream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text { text: String },
+    ImageUrl { url: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalMessage {
     pub id: String,
     pub role: Role,
     pub content: String,
+    /// Content parts as received (text + image_url), in order. Empty for
+    /// messages built from a plain string; adapters fall back to `content`
+    /// then, so text-only behaviour is unchanged.
+    #[serde(default)]
+    pub parts: Vec<ContentPart>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCall>,
     #[serde(default)]
@@ -35,6 +51,25 @@ pub struct CanonicalMessage {
     pub timestamp: String,
     #[serde(default)]
     pub provider_entry: Option<String>,
+}
+
+impl CanonicalMessage {
+    /// Provider-facing parts: the stored parts when present, else the
+    /// plain text content as a single text part. Text-only messages
+    /// therefore behave exactly as before.
+    pub fn content_parts(&self) -> Vec<ContentPart> {
+        if self.parts.is_empty() {
+            if self.content.is_empty() {
+                Vec::new()
+            } else {
+                vec![ContentPart::Text {
+                    text: self.content.clone(),
+                }]
+            }
+        } else {
+            self.parts.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -102,6 +102,7 @@ pub fn import_agy_session(
                 id: format!("msg_{}", step_index),
                 role: Role::User,
                 content: clean_content,
+                parts: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 timestamp,
@@ -130,6 +131,7 @@ pub fn import_agy_session(
                     id: format!("msg_{}", step_index),
                     role: Role::Assistant,
                     content: content_str,
+                    parts: Vec::new(),
                     tool_calls: calls,
                     tool_call_id: None,
                     timestamp,
@@ -151,6 +153,7 @@ pub fn import_agy_session(
                     id: format!("msg_{}", step_index),
                     role: Role::Tool,
                     content: content_str,
+                    parts: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: matched_call_id.or_else(|| Some(format!("call_{}", step_index))),
                     timestamp,
@@ -236,6 +239,7 @@ fn synthesize_interrupted_tools(
                 "note": "imported from agy without tool execution output"
             })
             .to_string(),
+            parts: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(id),
             timestamp: timestamp.to_string(),

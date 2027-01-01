@@ -1,3 +1,4 @@
+use crate::capabilities::supports_image;
 use crate::config::PoolEntry;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,10 @@ impl ModelPricing {
         }
         let in_m = self.input_cost_per_m.unwrap_or(0.0);
         let out_m = self.output_cost_per_m.unwrap_or(0.0);
-        Some((prompt_tokens as f64 / 1_000_000.0) * in_m + (completion_tokens as f64 / 1_000_000.0) * out_m)
+        Some(
+            (prompt_tokens as f64 / 1_000_000.0) * in_m
+                + (completion_tokens as f64 / 1_000_000.0) * out_m,
+        )
     }
 }
 
@@ -40,6 +44,9 @@ pub struct NegotiatedModel {
     pub output_cost_per_m: Option<f64>,
     pub context_length: Option<usize>,
     pub supports_tools: bool,
+    /// Known vision-capable: provider-advertised (`architecture.modality`
+    /// on OpenRouter) where the wire says so, else the capability table.
+    pub supports_vision: bool,
     pub pricing_source: String, // "advertised" | "local_free" | "unknown"
 }
 
@@ -196,12 +203,29 @@ impl ModelNegotiator {
             }
         }
 
+        let fetch_started = Instant::now();
         let models = match entry.protocol.as_str() {
             "ollama" => self.fetch_ollama_models(entry).await,
             "gemini" => fetch_gemini_models_standalone(client, entry).await,
             "anthropic" => fetch_anthropic_models_standalone(client, entry).await,
             _ => fetch_openai_models_standalone(client, entry).await,
         };
+        if models.is_empty() {
+            warn!(
+                "[negotiate] entry={} protocol={} models=0 dur_ms={} (fetch failed or empty; not cached)",
+                entry.name,
+                entry.protocol,
+                fetch_started.elapsed().as_millis()
+            );
+        } else {
+            tracing::info!(
+                "[negotiate] entry={} protocol={} models={} dur_ms={}",
+                entry.name,
+                entry.protocol,
+                models.len(),
+                fetch_started.elapsed().as_millis()
+            );
+        }
 
         if !models.is_empty() {
             self.cache.insert(
@@ -222,32 +246,52 @@ impl ModelNegotiator {
         client: &Client,
         entry: &PoolEntry,
         requires_tools: bool,
+        requires_image: bool,
     ) -> Option<(String, ModelPricing)> {
         let configured = entry.model.trim();
         if !configured.is_empty() && !configured.eq_ignore_ascii_case("auto") {
+            // Pinned model: it is the only model this entry can serve, so
+            // an image request it cannot do means the entry cannot serve
+            // this request at all — return None and let the router move on.
+            if requires_image {
+                let capable = self
+                    .cached_supports_vision(&entry.name, configured)
+                    .unwrap_or_else(|| supports_image(configured));
+                if !capable {
+                    return None;
+                }
+            }
             let pricing = self.pricing_for_cached_model(&entry.name, &entry.protocol, configured);
             return Some((configured.to_string(), pricing));
         }
 
         let models = self.models_for_entry(client, entry).await;
-        let candidate_count = models.len();
+        let picked = select_autopick(models, entry, requires_tools, requires_image)?;
+        debug!(
+            "[negotiator] Selected model '{}' for entry '{}' (pricing_source={})",
+            picked.id, entry.name, picked.pricing_source
+        );
+        Some((
+            picked.id.clone(),
+            ModelPricing {
+                input_cost_per_m: picked.input_cost_per_m,
+                output_cost_per_m: picked.output_cost_per_m,
+                pricing_source: picked.pricing_source.clone(),
+            },
+        ))
+    }
 
-        pick_cheapest(models, requires_tools).map(|m| {
-            debug!(
-                "[negotiator] Selected model '{}' for entry '{}' (out of {} candidates, pricing_source={})",
-                m.id,
-                entry.name,
-                candidate_count,
-                m.pricing_source
-            );
-            (
-                m.id.clone(),
-                ModelPricing {
-                    input_cost_per_m: m.input_cost_per_m,
-                    output_cost_per_m: m.output_cost_per_m,
-                    pricing_source: m.pricing_source.clone(),
-                },
-            )
+    /// Look up a cached model's vision flag (no network call): `Some` when
+    /// this entry's negotiated list already contains the model id,
+    /// `None` when the cache has nothing to say — callers fall back to
+    /// the capability table then.
+    pub fn cached_supports_vision(&self, entry_name: &str, model_id: &str) -> Option<bool> {
+        self.cache.get(entry_name).and_then(|cached| {
+            cached
+                .models
+                .iter()
+                .find(|m| m.id == model_id)
+                .map(|m| m.supports_vision)
         })
     }
 
@@ -268,7 +312,16 @@ impl ModelNegotiator {
             };
         }
         if let Some(cached) = self.cache.get(entry_name) {
-            if let Some(found) = cached.models.iter().find(|m| m.id == model_id) {
+            // Exact match first, then the `~`-canonicalised id: a provider
+            // may echo `~x` where `/v1/models` advertised `x` (or vice
+            // versa), and that must not silently drop advertised pricing
+            // to the table fallback. See `ledger::canonical_model_id`.
+            let canonical = crate::ledger::canonical_model_id(model_id);
+            if let Some(found) = cached
+                .models
+                .iter()
+                .find(|m| m.id == model_id || m.id == canonical)
+            {
                 return ModelPricing {
                     input_cost_per_m: found.input_cost_per_m,
                     output_cost_per_m: found.output_cost_per_m,
@@ -291,8 +344,9 @@ impl ModelNegotiator {
         client: &Client,
         entry: &PoolEntry,
         requires_tools: bool,
+        requires_image: bool,
     ) -> Option<String> {
-        self.resolve_model_with_pricing(client, entry, requires_tools)
+        self.resolve_model_with_pricing(client, entry, requires_tools, requires_image)
             .await
             .map(|(m, _)| m)
     }
@@ -366,6 +420,7 @@ impl ModelNegotiator {
                             output_cost_per_m: out_c,
                             context_length: Some(entry.context_window),
                             supports_tools: entry.supports_tools,
+                            supports_vision: supports_image(&entry.model),
                             pricing_source: src.to_string(),
                         });
                     }
@@ -395,46 +450,68 @@ impl ModelNegotiator {
         }
         live.models
             .into_iter()
-            .map(|id| NegotiatedModel {
-                id,
-                provider: entry.name.clone(),
-                protocol: "ollama".to_string(),
-                input_cost_per_m: Some(0.0),
-                output_cost_per_m: Some(0.0),
-                context_length: Some(entry.context_window),
-                supports_tools: entry.supports_tools,
-                pricing_source: "local_free".to_string(),
+            .map(|id| {
+                let vision = supports_image(&id);
+                // Per-model tool capability: entry config override or
+                // seeded family table, never entry-blanket true.
+                let tools = entry.model_supports_tools(&id);
+                NegotiatedModel {
+                    id,
+                    provider: entry.name.clone(),
+                    protocol: "ollama".to_string(),
+                    input_cost_per_m: Some(0.0),
+                    output_cost_per_m: Some(0.0),
+                    context_length: Some(entry.context_window),
+                    supports_tools: tools,
+                    supports_vision: vision,
+                    pricing_source: "local_free".to_string(),
+                }
             })
             .collect()
     }
 }
 
-/// Pick the cheapest capable model from a negotiated list.
+/// Autopick one model from an entry's negotiated list.
 ///
-/// Capability floor first: when `requires_tools` is set and any candidate
-/// advertises tool support, non-tool candidates are dropped. Then lowest
-/// advertised cost wins (`sort_cost`); models with no advertised price rank
-/// after every priced model and are ordered among themselves by
-/// `unknown_cost_rank` (a size/tier ordering heuristic, never a price), then
-/// by larger advertised context window.
-fn pick_cheapest(mut models: Vec<NegotiatedModel>, requires_tools: bool) -> Option<NegotiatedModel> {
-    if requires_tools {
-        let tool_capable: Vec<NegotiatedModel> =
-            models.iter().filter(|m| m.supports_tools).cloned().collect();
-        if !tool_capable.is_empty() {
-            models = tool_capable;
-        }
-    }
+/// Filters, in order: explicit-only models are never autopicked;
+/// tool requests only land on tool-capable models (none capable ->
+/// `None`, entry skipped, never a non-tool model); image requests
+/// only on vision-capable models. Survivors sort by the entry's
+/// `preferred_models` rank, then cost, then context length. The
+/// sort is stable, so unlisted equal-cost models keep discovery
+/// (`/api/tags`) order. Explicitly requested/pinned models never
+/// reach here — `resolve_model_with_pricing` returns them first.
+pub fn select_autopick(
+    models: Vec<NegotiatedModel>,
+    entry: &PoolEntry,
+    requires_tools: bool,
+    requires_image: bool,
+) -> Option<NegotiatedModel> {
+    let mut models: Vec<NegotiatedModel> = models
+        .into_iter()
+        .filter(|m| !entry.is_explicit_only(&m.id))
+        .filter(|m| !requires_tools || m.supports_tools)
+        .filter(|m| !requires_image || m.supports_vision)
+        .collect();
     models.sort_by(|a, b| {
-        a.sort_cost()
-            .partial_cmp(&b.sort_cost())
-            .unwrap_or(std::cmp::Ordering::Equal)
+        entry
+            .preference_rank(&a.id)
+            .cmp(&entry.preference_rank(&b.id))
+            .then_with(|| {
+                a.sort_cost()
+                    .partial_cmp(&b.sort_cost())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .then_with(|| {
                 unknown_cost_rank(&a.id)
                     .partial_cmp(&unknown_cost_rank(&b.id))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
-            .then_with(|| b.context_length.unwrap_or(0).cmp(&a.context_length.unwrap_or(0)))
+            .then_with(|| {
+                b.context_length
+                    .unwrap_or(0)
+                    .cmp(&a.context_length.unwrap_or(0))
+            })
     });
     models.into_iter().next()
 }
@@ -452,7 +529,12 @@ async fn fetch_gemini_models_standalone(
     let url = format!("{}/models?key={}", base, key);
 
     let fut = async {
-        let resp = match client.get(&url).timeout(Duration::from_secs(4)).send().await {
+        let resp = match client
+            .get(&url)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
                 warn!("Gemini /models returned HTTP {}", r.status());
@@ -512,6 +594,7 @@ fn parse_gemini_models(json: &Value, entry: &PoolEntry) -> Vec<NegotiatedModel> 
                 output_cost_per_m: out_c,
                 context_length: ctx,
                 supports_tools: true,
+                supports_vision: supports_image(id),
                 pricing_source: src.to_string(),
             });
         }
@@ -588,6 +671,7 @@ fn parse_anthropic_models(json: &Value, entry: &PoolEntry) -> Vec<NegotiatedMode
                 output_cost_per_m: out_c,
                 context_length: ctx,
                 supports_tools: entry.supports_tools,
+                supports_vision: supports_image(id),
                 pricing_source: src.to_string(),
             });
         }
@@ -680,6 +764,16 @@ fn parse_openai_models(json: &Value, entry: &PoolEntry) -> Vec<NegotiatedModel> 
                 .map(|params| params.iter().any(|p| p.as_str() == Some("tools")))
                 .unwrap_or(entry.supports_tools);
 
+            // OpenRouter advertises `architecture.modality`
+            // ("text->text", "text+image->text", ...): live wire wins
+            // when present, capability table is the fallback.
+            let supports_vision = m
+                .get("architecture")
+                .and_then(|a| a.get("modality"))
+                .and_then(|v| v.as_str())
+                .map(|modality| modality.contains("image"))
+                .unwrap_or_else(|| supports_image(id));
+
             out.push(NegotiatedModel {
                 id: id.to_string(),
                 provider: entry.name.clone(),
@@ -688,6 +782,7 @@ fn parse_openai_models(json: &Value, entry: &PoolEntry) -> Vec<NegotiatedModel> 
                 output_cost_per_m: out_c,
                 context_length: ctx,
                 supports_tools,
+                supports_vision,
                 pricing_source: src.to_string(),
             });
         }
@@ -865,7 +960,16 @@ mod tests {
             model: String::new(),
             context_window: 131_072,
             supports_tools: true,
+            tool_capable_models: Vec::new(),
+            preferred_models: Vec::new(),
+            explicit_only_models: Vec::new(),
+            timeout_secs: None,
+            explicit_timeout_secs: None,
+            explicit_model: false,
             priority: 100,
+            capabilities: Vec::new(),
+            embed_model: String::new(),
+            rerank_model: String::new(),
         }
     }
 
@@ -878,6 +982,7 @@ mod tests {
             output_cost_per_m: out_c,
             context_length: Some(131_072),
             supports_tools: tools,
+            supports_vision: false,
             pricing_source: if in_c.is_some() || out_c.is_some() {
                 "advertised".to_string()
             } else {
@@ -939,18 +1044,19 @@ mod tests {
         let unknown = model("vendor/acme-lite", None, None, true);
         assert!(pricey.sort_cost() < unknown.sort_cost());
         // Capability floor + advertised cost beat an unknown-priced "lite".
-        let picked = pick_cheapest(vec![unknown, pricey], false).unwrap();
+        let picked = select_autopick(vec![unknown, pricey], &entry("openai"), false, false).unwrap();
         assert_eq!(picked.id, "vendor/acme-pricey");
     }
 
     #[test]
-    fn pick_cheapest_respects_tool_floor_and_advertised_cost() {
+    fn autopick_respects_tool_floor_and_advertised_cost() {
         let cheap_no_tools = model("vendor/acme-cheap", Some(0.01), Some(0.01), false);
         let mid_tools = model("vendor/acme-mid", Some(0.10), Some(0.10), true);
-        let picked = pick_cheapest(vec![cheap_no_tools.clone(), mid_tools], true).unwrap();
+        let picked = select_autopick(vec![cheap_no_tools.clone(), mid_tools], &entry("openai"), true, false).unwrap();
         assert_eq!(picked.id, "vendor/acme-mid");
-        let picked = pick_cheapest(vec![cheap_no_tools], true).unwrap();
-        assert_eq!(picked.id, "vendor/acme-cheap");
+        // Lineage autopick semantics: no tool-capable model -> None,
+        // entry skipped, never a non-tool model.
+        assert!(select_autopick(vec![cheap_no_tools], &entry("openai"), true, false).is_none());
     }
 
     #[test]
@@ -964,7 +1070,7 @@ mod tests {
         // Among unknown-priced models the smaller/tier-lower id is picked.
         let big = model("vendor/acme-70b", None, None, true);
         let small = model("vendor/acme-8b", None, None, true);
-        assert_eq!(pick_cheapest(vec![big, small], false).unwrap().id, "vendor/acme-8b");
+        assert_eq!(select_autopick(vec![big, small], &entry("openai"), false, false).unwrap().id, "vendor/acme-8b");
     }
 
     #[test]
@@ -1013,5 +1119,125 @@ mod tests {
         assert_eq!(models[0].id, "acme-chat-x");
         assert_eq!(models[0].pricing_source, "unknown");
         assert_eq!(models[0].context_length, Some(200_000));
+    }
+
+    use crate::config::generate_sample_config;
+
+    fn local_model(id: &str, tools: bool) -> NegotiatedModel {
+        NegotiatedModel {
+            id: id.to_string(),
+            provider: "local-ollama".to_string(),
+            protocol: "ollama".to_string(),
+            input_cost_per_m: Some(0.0),
+            output_cost_per_m: Some(0.0),
+            context_length: Some(32768),
+            supports_tools: tools,
+            supports_vision: false,
+            pricing_source: "local_free".to_string(),
+        }
+    }
+
+    fn local_entry() -> PoolEntry {
+        let mut e = generate_sample_config().pool.remove(0);
+        e.preferred_models = vec![
+            "lfm2".to_string(),
+            "liquid-lfm".to_string(),
+            "llama3.1:8b".to_string(),
+        ];
+        e.explicit_only_models = vec!["phi4-mini".to_string()];
+        e
+    }
+
+    /// /api/tags order on the lenovo, dec 16 2026.
+    fn lenovo_models() -> Vec<NegotiatedModel> {
+        vec![
+            local_model("lfm2:latest", false),
+            local_model("phi4-mini:latest", true),
+            local_model("liquid-lfm:latest", true),
+            local_model("llama3.1:8b", true),
+        ]
+    }
+
+    #[test]
+    fn test_autopick_completion_preferred_order() {
+        let e = local_entry();
+        let picked = select_autopick(lenovo_models(), &e, false, false).unwrap();
+        assert_eq!(picked.id, "lfm2:latest");
+    }
+
+    #[test]
+    fn test_autopick_tool_preferred_order_skips_explicit_only() {
+        // phi4-mini is first tool-capable in tags order and must never
+        // be autopicked; liquid-lfm outranks llama3.1:8b (timed probe
+        // dec 16: tool call 2.4s vs 11.8s).
+        let e = local_entry();
+        let picked = select_autopick(lenovo_models(), &e, true, false).unwrap();
+        assert_eq!(picked.id, "liquid-lfm:latest");
+    }
+
+    #[test]
+    fn test_autopick_never_explicit_only_even_when_alone() {
+        let e = local_entry();
+        let only_phi = vec![local_model("phi4-mini:latest", true)];
+        assert!(select_autopick(only_phi.clone(), &e, false, false).is_none());
+        assert!(select_autopick(only_phi, &e, true, false).is_none());
+    }
+
+    #[test]
+    fn test_autopick_unlisted_after_listed_stable() {
+        let e = local_entry();
+        let models = vec![
+            local_model("some-new-model:latest", false),
+            local_model("llama3.1:8b", true),
+            local_model("another-unlisted:latest", false),
+        ];
+        // Listed model wins over unlisted regardless of tags order.
+        assert_eq!(
+            select_autopick(models.clone(), &e, false, false)
+                .unwrap()
+                .id,
+            "llama3.1:8b"
+        );
+        // Among unlisted, original order is kept (stable).
+        let unlisted = vec![models[0].clone(), models[2].clone()];
+        assert_eq!(
+            select_autopick(unlisted, &e, false, false).unwrap().id,
+            "some-new-model:latest"
+        );
+    }
+
+    #[test]
+    fn test_autopick_no_tool_capable_returns_none() {
+        // Entry cannot serve a tool request: None -> router skips to
+        // cloud, never a non-tool model.
+        let e = local_entry();
+        let models = vec![local_model("lfm2:latest", false)];
+        assert!(select_autopick(models, &e, true, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_explicit_only_model_still_routes_when_named() {
+        // Pinned/named model bypasses autopick filters entirely.
+        let mut e = local_entry();
+        e.model = "phi4-mini:latest".to_string();
+        let mut neg = ModelNegotiator::new();
+        let client = Client::new();
+        let (picked, _) = neg
+            .resolve_model_with_pricing(&client, &e, true, false)
+            .await
+            .unwrap();
+        assert_eq!(picked, "phi4-mini:latest");
+    }
+
+    #[test]
+    fn test_excluded_models_filter_real_ids() {
+        assert!(is_excluded_non_chat_model("gemini-2.5-flash-preview-tts"));
+        assert!(is_excluded_non_chat_model("whisper-large-v3"));
+        assert!(is_excluded_non_chat_model("text-embedding-004"));
+        assert!(is_excluded_non_chat_model("gemini-3.1-flash-image"));
+        assert!(!is_excluded_non_chat_model("gemini-3.8-flash"));
+        assert!(!is_excluded_non_chat_model(
+            "meta-llama/llama-3.3-70b-instruct:free"
+        ));
     }
 }

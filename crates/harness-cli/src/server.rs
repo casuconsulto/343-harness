@@ -1,12 +1,13 @@
 use crate::engine::{run_turn, AgentEvent, ApprovalDecision};
 use agy_session::discovery::list_agy_sessions;
 use agy_session::importer::import_agy_session;
-use agy_session::models::{CanonicalMessage, CanonicalSession, PlanState, Role, SessionSource, ToolCall};
+use agy_session::models::{CanonicalMessage, CanonicalSession, ContentPart, PlanState, Role, SessionSource, ToolCall};
 use agy_session::rules::load_system_rules;
 use agy_session::storage::{load_session, save_session};
 use axum::{
-    extract::{Query, State},
+    extract::{Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
         Html, IntoResponse, Response,
@@ -17,6 +18,8 @@ use axum::{
 use chrono::Utc;
 use router::adapters::ToolDefinition;
 use router::archive::{default_archive_path, WindowArchive};
+use router::capability::{EmbedRequest, EmbedRole, RerankRequest};
+use router::ledger::UsagePeriod;
 use router::pool::PoolRouter;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -72,6 +75,10 @@ struct ChatCompletionRequest {
     tools: Option<Vec<Value>>,
     #[serde(default)]
     stream: Option<bool>,
+    /// OpenAI `user` body field: fallback identity when the
+    /// `x-harness-user` header is absent (see `resolve_caller_identity`).
+    #[serde(default)]
+    user: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -211,6 +218,97 @@ fn extract_content_string(val: &Value) -> String {
     }
 }
 
+/// Split an OpenAI-style message `content` value into canonical content
+/// parts, in order. Text parts pass through verbatim; `image_url` parts
+/// keep their url exactly as sent (usually a data: url — the bytes go
+/// through untouched). Any other part type (input_audio, file, ...) has no
+/// canonical form yet and is dropped, same as before: previously every
+/// non-text part was dropped.
+fn extract_content_parts(val: &Value) -> Vec<ContentPart> {
+    match val {
+        Value::String(s) => {
+            if s.is_empty() {
+                Vec::new()
+            } else {
+                vec![ContentPart::Text { text: s.clone() }]
+            }
+        }
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| match p.get("type").and_then(|t| t.as_str()) {
+                Some("text") => p
+                    .get("text")
+                    .and_then(|t| t.as_str())
+                    .map(|s| ContentPart::Text { text: s.to_string() }),
+                Some("image_url") => p
+                    .get("image_url")
+                    .and_then(|u| u.get("url"))
+                    .and_then(|u| u.as_str())
+                    .filter(|u| !u.is_empty())
+                    .map(|u| ContentPart::ImageUrl { url: u.to_string() }),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+const MAX_IDENTITY_CHARS: usize = 128;
+
+/// Trim, truncate to 128 chars, empty-after-trim falls back to `default`.
+/// A too-long identity must never fail an inference call.
+fn normalize_identity(raw: Option<&str>, default: &str) -> String {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return default.to_string();
+    }
+    trimmed.chars().take(MAX_IDENTITY_CHARS).collect()
+}
+
+/// Local-first override, resolved in exactly one place
+/// (`handle_chat_completions`). Contract: `x-harness-routing:
+/// local-first|cloud-first` header overrides per-caller config and
+/// global `ollama_first` for this request. Harness autopick is the
+/// mechanism; caller classes (decision/chat/tool) are parked
+/// (oz, dec 16 2026) — casu-deck auto-picks cloud or lets harness
+/// autopick. Accounting identity stays `x-harness-client`/
+/// `x-harness-user`; local-model ledger rows are zero-cost with
+/// that caller label.
+fn resolve_routing_override(headers: &HeaderMap) -> Option<bool> {
+    headers
+        .get("x-harness-routing")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "local-first" | "local_first" | "local" => Some(true),
+            "cloud-first" | "cloud_first" | "cloud" => Some(false),
+            _ => None,
+        })
+}
+
+/// Caller identity, resolved in exactly one place (`handle_chat_completions`).
+/// Precedence: `x-harness-user` header > body `user` > `"anonymous"`;
+/// `x-harness-client` header > `"http"`. Identity is attribution, not
+/// authentication — anyone who can reach the harness can claim any value;
+/// per-caller quotas would need auth first and are explicitly out of scope.
+fn resolve_caller_identity(headers: &HeaderMap, body_user: Option<&str>) -> (String, String) {
+    let client = normalize_identity(
+        headers
+            .get("x-harness-client")
+            .and_then(|v| v.to_str().ok()),
+        "http",
+    );
+    let header_user = headers
+        .get("x-harness-user")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let user = match header_user {
+        Some(h) => normalize_identity(Some(h), "anonymous"),
+        None => normalize_identity(body_user, "anonymous"),
+    };
+    (client, user)
+}
+
 fn convert_tools(raw_tools: Option<Vec<Value>>) -> Vec<ToolDefinition> {
     let Some(arr) = raw_tools else {
         return Vec::new();
@@ -245,7 +343,10 @@ async fn handle_health(State(state): State<AppState>) -> Response {
     let mut r = state.router.lock().await;
     let ollama = r.ollama_liveness().await;
     let readiness = r.provider_readiness();
-    let quotas = r.ledger.quota_statuses(&readiness);
+    let reported = r.reported_quotas();
+    let quotas = r
+        .ledger
+        .quota_statuses_with_reported(&readiness, &reported);
 
     let providers: Vec<Value> = r
         .config
@@ -296,6 +397,7 @@ async fn handle_models(State(state): State<AppState>, headers: HeaderMap) -> Res
                 "protocol": m.protocol,
                 "context_length": m.context_length,
                 "supports_tools": m.supports_tools,
+                "supports_vision": m.supports_vision,
                 "pricing": {
                     "input_per_1m_usd": m.input_cost_per_m,
                     "output_per_1m_usd": m.output_cost_per_m,
@@ -322,13 +424,25 @@ async fn handle_usage(
     }
 
     let r = state.router.lock().await;
-    let period = q.period.as_deref().unwrap_or("daily");
+    let period = match UsagePeriod::parse(q.period.as_deref()) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": msg,
+                    "accepted_values": ["daily", "monthly", "all-time"],
+                })),
+            )
+                .into_response();
+        }
+    };
     let daily = r.ledger.daily_summary(q.provider.as_deref());
     let monthly = r.ledger.monthly_summary();
-    let stats = r.ledger.compute_stats();
+    let stats = r.ledger.compute_stats_for_period(period);
 
     Json(json!({
-        "period": period,
+        "period": period.as_str(),
         "totals": {
             "total_calls": stats.total_calls,
             "calls_today": stats.calls_today,
@@ -338,8 +452,11 @@ async fn handle_usage(
             "cost_today_usd": stats.cost_today,
         },
         "by_provider": stats.by_provider,
+        "by_model": stats.by_model,
+        "by_caller": stats.by_caller,
         "daily": daily,
         "monthly": monthly,
+        "notes": "error rows carry 0 tokens; daily covers today only; by_* views are scoped by ?period= (daily, monthly, all-time; default all-time).",
     }))
     .into_response()
 }
@@ -349,9 +466,19 @@ async fn handle_quota(State(state): State<AppState>, headers: HeaderMap) -> Resp
         return resp;
     }
 
-    let r = state.router.lock().await;
+    let mut r = state.router.lock().await;
     let readiness = r.provider_readiness();
-    let statuses = r.ledger.quota_statuses(&readiness);
+    // The partial build collected rate-limit snapshots in
+    // `last_rate_limits` but /quota called `quota_statuses()` (empty map),
+    // so nothing provider-reported ever surfaced. Wire the real map through,
+    // plus the OpenRouter key-endpoint counter (60s cache, best-effort).
+    let mut reported = r.reported_quotas();
+    if let Some(or_quota) = r.refresh_openrouter_key_quota().await {
+        reported.insert("openrouter".to_string(), or_quota);
+    }
+    let statuses = r
+        .ledger
+        .quota_statuses_with_reported(&readiness, &reported);
 
     Json(json!({
         "quotas": statuses,
@@ -891,16 +1018,10 @@ async fn handle_chat_completions(
         return resp;
     }
 
-    let client_name = headers
-        .get("x-harness-client")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("http")
-        .to_string();
-    let user_name = headers
-        .get("x-harness-user")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("anonymous")
-        .to_string();
+    // Caller identity, resolved in exactly one place (see
+    // `resolve_caller_identity`): header > body `user` > "anonymous".
+    let (client_name, user_name) = resolve_caller_identity(&headers, req.user.as_deref());
+    let local_first_override = resolve_routing_override(&headers);
 
     let mut system_parts = Vec::new();
     let mut canonical_msgs = Vec::new();
@@ -908,6 +1029,7 @@ async fn handle_chat_completions(
 
     for (idx, m) in req.messages.into_iter().enumerate() {
         let text = extract_content_string(&m.content);
+        let parts = extract_content_parts(&m.content);
         match m.role.as_str() {
             "system" => {
                 if !text.is_empty() {
@@ -918,6 +1040,7 @@ async fn handle_chat_completions(
                 id: format!("req_{}", idx),
                 role: Role::User,
                 content: text,
+                parts: parts.clone(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 timestamp: now_rfc.clone(),
@@ -948,6 +1071,7 @@ async fn handle_chat_completions(
                     id: format!("req_{}", idx),
                     role: Role::Assistant,
                     content: text,
+                    parts: parts.clone(),
                     tool_calls: tcs,
                     tool_call_id: None,
                     timestamp: now_rfc.clone(),
@@ -958,6 +1082,7 @@ async fn handle_chat_completions(
                 id: format!("req_{}", idx),
                 role: Role::Tool,
                 content: text,
+                parts: parts.clone(),
                 tool_calls: Vec::new(),
                 tool_call_id: m.tool_call_id,
                 timestamp: now_rfc.clone(),
@@ -979,12 +1104,23 @@ async fn handle_chat_completions(
             &tools,
             &client_name,
             &user_name,
+            local_first_override,
         )
         .await
     };
 
     match result {
         Ok(routed) => {
+            // Behaviour change (brief §7 step 3): the response `model`
+            // echoes the *served* model, not the requested one — that is
+            // what an OpenAI-compatible client expects `model` to mean,
+            // and it is how a caller sees a substitution without reading
+            // /usage. Falls back to the requested id when the provider
+            // did not echo one.
+            let response_model = routed
+                .served_model
+                .clone()
+                .unwrap_or_else(|| routed.model.clone());
             let completion_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
             let created = Utc::now().timestamp();
             let total_tokens = routed.prompt_tokens + routed.completion_tokens;
@@ -1030,7 +1166,7 @@ async fn handle_chat_completions(
                     "id": completion_id,
                     "object": "chat.completion.chunk",
                     "created": created,
-                    "model": routed.model,
+                    "model": response_model,
                     "choices": [{
                         "index": 0,
                         "delta": delta,
@@ -1041,7 +1177,7 @@ async fn handle_chat_completions(
                     "id": completion_id,
                     "object": "chat.completion.chunk",
                     "created": created,
-                    "model": routed.model,
+                    "model": response_model,
                     "choices": [{
                         "index": 0,
                         "delta": {},
@@ -1058,7 +1194,12 @@ async fn handle_chat_completions(
                 let mut resp = (StatusCode::OK, sse_body).into_response();
                 resp.headers_mut()
                     .insert("content-type", HeaderValue::from_static("text/event-stream"));
-                attach_harness_headers(&mut resp, &routed.provider_entry, &routed.model, &routed.key_alias);
+                attach_harness_headers(
+                    &mut resp,
+                    &routed.provider_entry,
+                    &response_model,
+                    &routed.key_alias,
+                );
                 return resp;
             }
 
@@ -1074,7 +1215,7 @@ async fn handle_chat_completions(
                 "id": completion_id,
                 "object": "chat.completion",
                 "created": created,
-                "model": routed.model,
+                "model": response_model,
                 "choices": [{
                     "index": 0,
                     "message": msg_obj,
@@ -1088,7 +1229,12 @@ async fn handle_chat_completions(
             });
 
             let mut resp = Json(body).into_response();
-            attach_harness_headers(&mut resp, &routed.provider_entry, &routed.model, &routed.key_alias);
+            attach_harness_headers(
+                &mut resp,
+                &routed.provider_entry,
+                &response_model,
+                &routed.key_alias,
+            );
             resp
         }
         Err(e) => {
@@ -1107,6 +1253,136 @@ async fn handle_chat_completions(
     }
 }
 
+
+#[derive(Debug, Deserialize)]
+struct EmbeddingsRequest {
+    input: Value, // string | [string]
+    #[serde(default)]
+    model: Option<String>,
+    /// Harness extension: force pool entry (exact or group prefix).
+    #[serde(default)]
+    provider: Option<String>,
+    /// Harness extension: "document" (default) | "query".
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    dimensions: Option<usize>,
+    #[serde(default)]
+    user: Option<String>,
+}
+
+async fn handle_embeddings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EmbeddingsRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    let (client_name, user_name) = resolve_caller_identity(&headers, req.user.as_deref());
+    let texts: Vec<String> = match &req.input {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(arr) => arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
+        _ => Vec::new(),
+    };
+    if texts.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({
+            "error": {"message": "input must be a string or array of strings", "type": "invalid_request"}
+        }))).into_response();
+    }
+    let embed_req = EmbedRequest {
+        texts,
+        role: EmbedRole::parse(req.role.as_deref()),
+        dimensions: req.dimensions,
+        model: req.model.clone(),
+    };
+    let result = {
+        let mut r = state.router.lock().await;
+        r.embed(&embed_req, req.provider.as_deref(), &client_name, &user_name).await
+    };
+    match result {
+        Ok(routed) => {
+            let data: Vec<Value> = routed.response.vectors.iter().enumerate().map(|(i, v)| json!({
+                "object": "embedding", "index": i, "embedding": v,
+            })).collect();
+            let tokens = routed.response.input_tokens.unwrap_or(0);
+            let body = json!({
+                "object": "list",
+                "data": data,
+                "model": routed.response.model,
+                "dimensions": routed.response.dimensions,
+                "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+            });
+            let mut resp = Json(body).into_response();
+            attach_harness_headers(&mut resp, &routed.provider_entry, &routed.response.model, &routed.key_alias);
+            resp
+        }
+        Err(e) => {
+            warn!("[serve] embed failed: {}", e);
+            (StatusCode::BAD_GATEWAY, Json(json!({
+                "error": {"message": e.to_string(), "type": "upstream_error"}
+            }))).into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RerankHttpRequest {
+    query: String,
+    documents: Vec<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    top_n: Option<usize>,
+    #[serde(default)]
+    user: Option<String>,
+}
+
+async fn handle_rerank(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RerankHttpRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.api_token) {
+        return resp;
+    }
+    let (client_name, user_name) = resolve_caller_identity(&headers, req.user.as_deref());
+    if req.documents.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({
+            "error": {"message": "documents must be non-empty", "type": "invalid_request"}
+        }))).into_response();
+    }
+    let rerank_req = RerankRequest {
+        query: req.query.clone(),
+        documents: req.documents.clone(),
+        top_n: req.top_n,
+        model: req.model.clone(),
+    };
+    let result = {
+        let mut r = state.router.lock().await;
+        r.rerank(&rerank_req, req.provider.as_deref(), &client_name, &user_name).await
+    };
+    match result {
+        Ok(routed) => {
+            let body = json!({
+                "results": routed.response.results,
+                "model": routed.response.model,
+            });
+            let mut resp = Json(body).into_response();
+            attach_harness_headers(&mut resp, &routed.provider_entry, &routed.response.model, &routed.key_alias);
+            resp
+        }
+        Err(e) => {
+            warn!("[serve] rerank failed: {}", e);
+            (StatusCode::BAD_GATEWAY, Json(json!({
+                "error": {"message": e.to_string(), "type": "upstream_error"}
+            }))).into_response()
+        }
+    }
+}
+
 fn attach_harness_headers(resp: &mut Response, provider: &str, model: &str, key_alias: &str) {
     if let Ok(v) = HeaderValue::from_str(provider) {
         resp.headers_mut().insert("x-harness-provider", v);
@@ -1117,6 +1393,37 @@ fn attach_harness_headers(resp: &mut Response, provider: &str, model: &str, key_
     if let Ok(v) = HeaderValue::from_str(key_alias) {
         resp.headers_mut().insert("x-harness-key", v);
     }
+}
+
+/// Request logging: one line at start, one at end (method, path,
+/// status, duration). The start line is the point — a request that
+/// never finishes (the dec 19 wedge) is visible as a start with no
+/// matching end. No headers, no bodies.
+async fn log_requests(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    info!("[http] -> {} {}", method, path);
+    let started = std::time::Instant::now();
+    let resp = next.run(req).await;
+    let dur_ms = started.elapsed().as_millis();
+    if resp.status().is_server_error() || resp.status().is_client_error() {
+        warn!(
+            "[http] <- {} {} {} dur_ms={}",
+            method,
+            path,
+            resp.status().as_u16(),
+            dur_ms
+        );
+    } else {
+        info!(
+            "[http] <- {} {} {} dur_ms={}",
+            method,
+            path,
+            resp.status().as_u16(),
+            dur_ms
+        );
+    }
+    resp
 }
 
 pub async fn run_server(
@@ -1141,6 +1448,8 @@ pub async fn run_server(
         .route("/health", get(handle_health))
         .route("/v1/models", get(handle_models))
         .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/v1/embeddings", post(handle_embeddings))
+        .route("/v1/rerank", post(handle_rerank))
         .route("/usage", get(handle_usage))
         .route("/quota", get(handle_quota))
         .route("/quota/action", post(handle_quota_action))
@@ -1157,6 +1466,7 @@ pub async fn run_server(
         .route("/api/archive/search", get(handle_archive_search))
         .route("/api/archive/reconcile", get(handle_archive_reconcile))
         .route("/api/archive/forget", post(handle_archive_forget))
+        .layer(middleware::from_fn(log_requests))
         .with_state(state);
 
     let addr: SocketAddr = format!("{}:{}", host, port).parse()?;
@@ -1164,6 +1474,8 @@ pub async fn run_server(
     println!("343-harness listening on http://{}", addr);
     println!("  GET  /                     (Embedded Web UI)");
     println!("  POST /v1/chat/completions  (OpenAI-compatible, model optional)");
+    println!("  POST /v1/embeddings        (embed capability, role extension)");
+    println!("  POST /v1/rerank            (rerank capability)");
     println!("  GET  /v1/models            (live negotiated models + pricing)");
     println!("  GET  /usage                (SQLite daily/monthly usage)");
     println!("  GET  /quota                (provider rotation & quota status)");
@@ -1172,4 +1484,121 @@ pub async fn run_server(
 
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::header::{HeaderMap, HeaderName, HeaderValue};
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (k, v) in pairs {
+            let name = HeaderName::from_bytes(k.as_bytes()).unwrap();
+            map.insert(name, HeaderValue::from_str(v).unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn test_normalize_identity_hygiene() {
+        assert_eq!(normalize_identity(None, "anonymous"), "anonymous");
+        assert_eq!(normalize_identity(Some(""), "anonymous"), "anonymous");
+        assert_eq!(normalize_identity(Some("   "), "anonymous"), "anonymous");
+        assert_eq!(normalize_identity(Some("  alice  "), "anonymous"), "alice");
+        // 200 chars truncate to 128, and the call still succeeds (no error).
+        let long = "x".repeat(200);
+        assert_eq!(normalize_identity(Some(&long), "anonymous").len(), 128);
+        // Multi-byte chars truncate by char, not by byte (no panic, no split).
+        let wide = "é".repeat(200);
+        assert_eq!(
+            normalize_identity(Some(&wide), "anonymous").chars().count(),
+            128
+        );
+    }
+
+    #[test]
+    fn test_resolve_caller_identity_precedence() {
+        // Header wins over body.
+        let (client, user) = resolve_caller_identity(
+            &headers(&[
+                ("x-harness-client", "gigglebitch-builder"),
+                ("x-harness-user", "discord:123"),
+            ]),
+            Some("body-user"),
+        );
+        assert_eq!(client, "gigglebitch-builder");
+        assert_eq!(user, "discord:123");
+
+        // Body-only records the body user.
+        let (client, user) = resolve_caller_identity(&headers(&[]), Some("body-user"));
+        assert_eq!(client, "http");
+        assert_eq!(user, "body-user");
+
+        // Neither records anonymous.
+        let (_, user) = resolve_caller_identity(&headers(&[]), None);
+        assert_eq!(user, "anonymous");
+
+        // A whitespace-only header falls through to the body, not to a
+        // blank user.
+        let (_, user) =
+            resolve_caller_identity(&headers(&[("x-harness-user", "   ")]), Some("body-user"));
+        assert_eq!(user, "body-user");
+
+        // Client hygiene: trimmed, truncated, defaulted.
+        let (client, _) =
+            resolve_caller_identity(&headers(&[("x-harness-client", "  cli  ")]), None);
+        assert_eq!(client, "cli");
+    }
+
+    #[test]
+    fn test_usage_period_parse() {
+        assert_eq!(UsagePeriod::parse(None).unwrap(), UsagePeriod::AllTime);
+        assert_eq!(UsagePeriod::parse(Some("")).unwrap(), UsagePeriod::AllTime);
+        assert_eq!(
+            UsagePeriod::parse(Some("daily")).unwrap(),
+            UsagePeriod::Daily
+        );
+        assert_eq!(
+            UsagePeriod::parse(Some("Monthly")).unwrap(),
+            UsagePeriod::Monthly
+        );
+        assert_eq!(
+            UsagePeriod::parse(Some("ALL-TIME")).unwrap(),
+            UsagePeriod::AllTime
+        );
+        let err = UsagePeriod::parse(Some("bogus")).unwrap_err();
+        assert!(err.contains("bogus"), "error names the bad value: {err}");
+        assert!(err.contains("daily"), "error lists accepted values: {err}");
+    }
+
+    #[test]
+    fn test_extract_content_parts_vision() {
+        let val: Value = serde_json::json!([
+            { "type": "text", "text": "what is this?" },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,abcd" } },
+        ]);
+        let parts = extract_content_parts(&val);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0],
+            ContentPart::Text { text: "what is this?".to_string() }
+        );
+        assert_eq!(
+            parts[1],
+            ContentPart::ImageUrl { url: "data:image/png;base64,abcd".to_string() }
+        );
+        // The text view used by every other consumer stays text-only.
+        assert_eq!(extract_content_string(&val), "what is this?");
+    }
+
+    #[test]
+    fn test_extract_content_parts_plain_string() {
+        let val: Value = serde_json::json!("hello");
+        assert_eq!(
+            extract_content_parts(&val),
+            vec![ContentPart::Text { text: "hello".to_string() }]
+        );
+        assert_eq!(extract_content_parts(&Value::Null), Vec::new());
+    }
 }

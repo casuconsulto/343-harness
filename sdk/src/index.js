@@ -12,12 +12,7 @@
 // /v1/embeddings /v1/rerank /usage /quota /quota/action
 // /api/sessions /api/agent/turn|approve|cancel and
 // /api/archive/windows|window|search|reconcile|forget.
-// there are no tasks/runs endpoints; not invented.
-// note (2026-12-31 cherry-pick onto main): /v1/embeddings and
-// /v1/rerank exist on the deployed harness-accounting-finish
-// lineage, not yet on main's server.rs; those two methods
-// throw http 404 against a main-built harness until the
-// capability endpoints land on main.
+// there are no tasks/runs endpoints on this branch; not invented.
 
 export class HarnessError extends Error {
   constructor(kind, message, { status = null, body = null, source = null } = {}) {

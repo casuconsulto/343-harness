@@ -1,7 +1,7 @@
 use super::{CompletionResponse, ProviderAdapter, RateLimitSnapshot, ToolDefinition};
 use crate::config::PoolEntry;
 use crate::error::ProviderError;
-use agy_session::models::{CanonicalMessage, CanonicalSession, Role, ToolCall};
+use agy_session::models::{CanonicalMessage, CanonicalSession, ContentPart, Role, ToolCall};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tracing::{debug, warn};
@@ -50,15 +50,20 @@ impl ProviderAdapter for OpenAIAdapter {
                 Role::User => {
                     req_messages.push(json!({
                         "role": "user",
-                        "content": msg.content
+                        "content": openai_content(msg)
                     }));
                 }
                 Role::Assistant => {
                     let mut obj = json!({
                         "role": "assistant"
                     });
-                    if !msg.content.is_empty() {
-                        obj["content"] = json!(msg.content);
+                    if !msg.content.is_empty()
+                        || msg
+                            .parts
+                            .iter()
+                            .any(|p| matches!(p, ContentPart::ImageUrl { .. }))
+                    {
+                        obj["content"] = openai_content(msg);
                     }
                     if !msg.tool_calls.is_empty() {
                         let calls: Vec<Value> = msg
@@ -167,11 +172,7 @@ impl ProviderAdapter for OpenAIAdapter {
         let rate_limit = extract_openai_rate_limits(&headers);
         let res_json: Value = res.json().await.map_err(|e| ProviderError::Other(e.to_string()))?;
 
-        let served_model = res_json
-            .get("model")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .filter(|s| !s.is_empty());
+        let served_model = served_model_from_json(&res_json);
 
         let choice = res_json
             .get("choices")
@@ -244,6 +245,46 @@ impl ProviderAdapter for OpenAIAdapter {
     }
 }
 
+/// Canonical content for an OpenAI-protocol request. Text-only messages
+/// keep the plain string form, byte-identical to before; a message with
+/// image parts is sent as the OpenAI parts array, image_url urls verbatim.
+fn openai_content(msg: &CanonicalMessage) -> Value {
+    let parts = msg.content_parts();
+    if !parts
+        .iter()
+        .any(|p| matches!(p, ContentPart::ImageUrl { .. }))
+    {
+        return json!(msg.content);
+    }
+    let wire: Vec<Value> = parts
+        .into_iter()
+        .map(|p| match p {
+            ContentPart::Text { text } => json!({ "type": "text", "text": text }),
+            ContentPart::ImageUrl { url } => {
+                json!({ "type": "image_url", "image_url": { "url": url } })
+            }
+        })
+        .collect();
+    json!(wire)
+}
+
+/// Read the provider-echoed model id verbatim from a chat-completions JSON
+/// body. This is the shared path for every `openai`-protocol entry — groq,
+/// openrouter, mistral, cerebras, cohere, nvidia, cloudflare — because
+/// `pool.rs` dispatches any protocol that is not anthropic/gemini/ollama to
+/// this adapter. Groq therefore needs no separate adapter: its responses
+/// carry the same top-level `"model"` echo and `x-ratelimit-*` headers,
+/// both parsed here. Verified by reading the dispatch (`pool.rs`, adapter
+/// match) plus this file, not by a live Groq call — no Groq key is on this
+/// machine to call with.
+fn served_model_from_json(res_json: &Value) -> Option<String> {
+    res_json
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn extract_openai_rate_limits(headers: &reqwest::header::HeaderMap) -> Option<RateLimitSnapshot> {
     let parse_u64 = |name: &str| -> Option<u64> {
         headers
@@ -277,5 +318,98 @@ fn extract_openai_rate_limits(headers: &reqwest::header::HeaderMap) -> Option<Ra
         Some(snap)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (k, v) in pairs {
+            let name = reqwest::header::HeaderName::from_bytes(k.as_bytes()).unwrap();
+            map.insert(name, HeaderValue::from_str(v).unwrap());
+        }
+        map
+    }
+
+    fn vision_msg() -> CanonicalMessage {
+        CanonicalMessage {
+            id: "m1".to_string(),
+            role: Role::User,
+            content: "what is this?".to_string(),
+            parts: vec![
+                ContentPart::Text { text: "what is this?".to_string() },
+                ContentPart::ImageUrl {
+                    url: "data:image/png;base64,abcd".to_string(),
+                },
+            ],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            timestamp: "2026-12-09T00:00:00Z".to_string(),
+            provider_entry: None,
+        }
+    }
+
+    #[test]
+    fn test_openai_content_image_parts() {
+        let content = openai_content(&vision_msg());
+        assert!(content.is_array());
+        assert_eq!(content[0], json!({ "type": "text", "text": "what is this?" }));
+        assert_eq!(
+            content[1],
+            json!({ "type": "image_url", "image_url": { "url": "data:image/png;base64,abcd" } })
+        );
+    }
+
+    #[test]
+    fn test_openai_content_text_only_stays_string() {
+        let mut msg = vision_msg();
+        msg.parts = Vec::new();
+        assert_eq!(openai_content(&msg), json!("what is this?"));
+    }
+
+    #[test]
+    fn test_served_model_from_json_verbatim() {
+        let body: Value = serde_json::json!({
+            "model": "openai/gpt-oss-20b",
+            "choices": [],
+        });
+        assert_eq!(
+            served_model_from_json(&body).as_deref(),
+            Some("openai/gpt-oss-20b")
+        );
+        // Substitution: the echo differs from what was requested.
+        let body: Value = serde_json::json!({ "model": "openai/gpt-oss-20b" });
+        assert_ne!(
+            served_model_from_json(&body).as_deref(),
+            Some("liquid/lfm-3-1.7b:free")
+        );
+        assert_eq!(served_model_from_json(&serde_json::json!({})), None);
+        assert_eq!(
+            served_model_from_json(&serde_json::json!({ "model": "" })),
+            None
+        );
+    }
+
+    #[test]
+    fn test_openai_rate_limits_parse() {
+        let snap = extract_openai_rate_limits(&headers(&[
+            ("x-ratelimit-remaining-requests", "99"),
+            ("x-ratelimit-limit-requests", "100"),
+            ("x-ratelimit-remaining-tokens", "5000"),
+            ("x-ratelimit-limit-tokens", "10000"),
+            ("x-ratelimit-reset-requests", "1m0s"),
+        ]))
+        .unwrap();
+        assert_eq!(snap.remaining_requests, Some(99));
+        assert_eq!(snap.limit_requests, Some(100));
+        assert_eq!(snap.remaining_tokens, Some(5000));
+        assert_eq!(snap.limit_tokens, Some(10000));
+        assert_eq!(snap.reset_requests.as_deref(), Some("1m0s"));
+        assert_eq!(snap.mechanism, "response_headers:x-ratelimit");
+        assert!(extract_openai_rate_limits(&headers(&[])).is_none());
     }
 }
