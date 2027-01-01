@@ -1,12 +1,109 @@
-use super::{CompletionResponse, ProviderAdapter, RateLimitSnapshot, ToolDefinition};
+use super::{CompletionResponse, ProviderAdapter, ProviderRequest, RateLimitSnapshot};
 use crate::config::PoolEntry;
 use crate::error::ProviderError;
-use agy_session::models::{CanonicalMessage, CanonicalSession, ContentPart, Role, ToolCall};
+use agy_session::models::{CanonicalMessage, ContentPart, Role, ToolCall};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tracing::{debug, warn};
 
 pub struct GeminiAdapter;
+
+/// Gemini function-declaration parameters are an OpenAPI-subset
+/// Schema proto, not full JSON Schema: unknown fields are a hard
+/// 400 ("Unknown name additionalProperties"), and `type` is a
+/// single enum, never a list. Tool schemas in this codebase are
+/// authored as JSON Schema (additionalProperties:false, nullable
+/// type arrays), so sanitize recursively at the adapter boundary:
+/// keep only Schema-proto fields, fold `["x","null"]` into
+/// `type:"x", nullable:true`. Found live 2026-12-20: slice-2
+/// child tools 400'd every gemini-routed run before first token.
+pub(crate) fn sanitize_gemini_schema(schema: &Value) -> Value {
+    const ALLOWED: &[&str] = &[
+        "type",
+        "format",
+        "title",
+        "description",
+        "nullable",
+        "default",
+        "items",
+        "minItems",
+        "maxItems",
+        "enum",
+        "properties",
+        "required",
+        "minProperties",
+        "maxProperties",
+        "minimum",
+        "maximum",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "example",
+        "anyOf",
+        "propertyOrdering",
+    ];
+    match schema {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, value) in map {
+                if !ALLOWED.contains(&key.as_str()) {
+                    continue;
+                }
+                match key.as_str() {
+                    "type" => match value {
+                        Value::Array(types) => {
+                            let mut nullable = false;
+                            let mut chosen = None;
+                            for t in types {
+                                match t.as_str() {
+                                    Some("null") => nullable = true,
+                                    Some(other) if chosen.is_none() => {
+                                        chosen = Some(other.to_string())
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if let Some(chosen) = chosen {
+                                out.insert("type".into(), Value::String(chosen));
+                            }
+                            if nullable {
+                                out.insert("nullable".into(), Value::Bool(true));
+                            }
+                        }
+                        _ => {
+                            out.insert(key.clone(), value.clone());
+                        }
+                    },
+                    "properties" => {
+                        if let Value::Object(props) = value {
+                            let sanitized: serde_json::Map<String, Value> = props
+                                .iter()
+                                .map(|(k, v)| (k.clone(), sanitize_gemini_schema(v)))
+                                .collect();
+                            out.insert(key.clone(), Value::Object(sanitized));
+                        }
+                    }
+                    "items" | "anyOf" => match value {
+                        Value::Array(items) => {
+                            out.insert(
+                                key.clone(),
+                                Value::Array(items.iter().map(sanitize_gemini_schema).collect()),
+                            );
+                        }
+                        _ => {
+                            out.insert(key.clone(), sanitize_gemini_schema(value));
+                        }
+                    },
+                    _ => {
+                        out.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
 
 /// Split a `data:<mime>;base64,<payload>` url into (mime, base64 payload).
 /// Returns None for anything else — a remote http(s) url has no Gemini
@@ -47,22 +144,87 @@ fn gemini_parts(msg: &CanonicalMessage) -> Vec<Value> {
     parts
 }
 
+/// One assistant `functionCall` part. Gemini 3.x issues a part-level
+/// `thoughtSignature` alongside each function call and rejects a
+/// rebuilt history that omits it (400 "Function call is missing a
+/// thought_signature in functionCall parts"), so a captured signature
+/// is echoed as the sibling field it arrived as. Absent signature
+/// (other providers, older checkpoints) emits exactly the old shape.
+fn function_call_part(tc: &ToolCall) -> Value {
+    let mut part = json!({
+        "functionCall": {
+            "name": tc.name,
+            "args": tc.arguments_json
+        }
+    });
+    if let Some(signature) = &tc.thought_signature {
+        part["thoughtSignature"] = json!(signature);
+    }
+    part
+}
+
+/// Assistant message -> Gemini `parts`: content parts, then one
+/// functionCall part per tool call.
+pub(crate) fn assistant_parts(msg: &CanonicalMessage) -> Vec<Value> {
+    let mut parts = gemini_parts(msg);
+    for tc in &msg.tool_calls {
+        parts.push(function_call_part(tc));
+    }
+    parts
+}
+
+/// Candidate content parts -> (joined text, tool calls). The
+/// part-level `thoughtSignature` is captured onto the call so the
+/// next request can echo it (see `function_call_part`).
+pub(crate) fn parse_candidate_parts(parts: &[Value]) -> (String, Vec<ToolCall>) {
+    let mut text_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if let Some(txt) = part.get("text").and_then(|t| t.as_str()) {
+            text_parts.push(txt);
+        }
+        if let Some(fc) = part.get("functionCall") {
+            let name = fc
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let args = fc.get("args").cloned().unwrap_or(Value::Null);
+            let thought_signature = part
+                .get("thoughtSignature")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            tool_calls.push(ToolCall {
+                id: format!("call_gem_{}", idx),
+                name,
+                arguments_json: args,
+                thought_signature,
+            });
+        }
+    }
+    (text_parts.join("\n"), tool_calls)
+}
+
 #[async_trait]
 impl ProviderAdapter for GeminiAdapter {
+    fn protocol(&self) -> &str {
+        "gemini"
+    }
+
     async fn complete(
         &self,
         client: &reqwest::Client,
         entry: &PoolEntry,
         api_key: Option<&str>,
-        session: &CanonicalSession,
-        tools: &[ToolDefinition],
+        request: &ProviderRequest<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
         let base = entry.base_url.trim_end_matches('/');
-        let url = format!("{}/models/{}:generateContent", base, entry.model);
+        let url = format!("{}/models/{}:generateContent", base, request.model);
 
         let mut contents = Vec::new();
 
-        for msg in &session.messages {
+        for msg in request.messages {
             match msg.role {
                 Role::System => {}
                 Role::User => {
@@ -72,18 +234,9 @@ impl ProviderAdapter for GeminiAdapter {
                     }));
                 }
                 Role::Assistant => {
-                    let mut parts = gemini_parts(msg);
-                    for tc in &msg.tool_calls {
-                        parts.push(json!({
-                            "functionCall": {
-                                "name": tc.name,
-                                "args": tc.arguments_json
-                            }
-                        }));
-                    }
                     contents.push(json!({
                         "role": "model",
-                        "parts": parts
+                        "parts": assistant_parts(msg)
                     }));
                 }
                 Role::Tool => {
@@ -115,20 +268,21 @@ impl ProviderAdapter for GeminiAdapter {
             "contents": contents,
         });
 
-        if !session.system_prompt.is_empty() {
+        if !request.system_prompt.is_empty() {
             body["systemInstruction"] = json!({
-                "parts": [{ "text": session.system_prompt }]
+                "parts": [{ "text": request.system_prompt }]
             });
         }
 
-        if entry.supports_tools && !tools.is_empty() {
-            let decls: Vec<Value> = tools
+        if entry.supports_tools && !request.tools.is_empty() {
+            let decls: Vec<Value> = request
+                .tools
                 .iter()
                 .map(|t| {
                     json!({
                         "name": t.name,
                         "description": t.description,
-                        "parameters": t.parameters
+                        "parameters": sanitize_gemini_schema(&t.parameters)
                     })
                 })
                 .collect();
@@ -158,7 +312,10 @@ impl ProviderAdapter for GeminiAdapter {
                 .and_then(|h| h.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
 
-            if status == 429 || text.contains("RESOURCE_EXHAUSTED") || text.to_lowercase().contains("quota") {
+            if status == 429
+                || text.contains("RESOURCE_EXHAUSTED")
+                || text.to_lowercase().contains("quota")
+            {
                 return Err(ProviderError::RateLimitOrQuota {
                     status,
                     retry_after,
@@ -180,15 +337,15 @@ impl ProviderAdapter for GeminiAdapter {
                     message: text,
                 });
             } else {
-                return Err(ProviderError::Other(format!(
-                    "HTTP {}: {}",
-                    status, text
-                )));
+                return Err(ProviderError::Other(format!("HTTP {}: {}", status, text)));
             }
         }
 
         let rate_limit = extract_gemini_rate_limits(&headers);
-        let res_json: Value = res.json().await.map_err(|e| ProviderError::Other(e.to_string()))?;
+        let res_json: Value = res
+            .json()
+            .await
+            .map_err(|e| ProviderError::Other(e.to_string()))?;
 
         let served_model = res_json
             .get("modelVersion")
@@ -202,29 +359,14 @@ impl ProviderAdapter for GeminiAdapter {
             .and_then(|arr| arr.first())
             .ok_or_else(|| ProviderError::Other("Empty candidates from Gemini".to_string()))?;
 
-        let mut text_parts = Vec::new();
-        let mut tool_calls = Vec::new();
-
-        if let Some(parts) = candidate
+        let (content, tool_calls) = match candidate
             .get("content")
             .and_then(|c| c.get("parts"))
             .and_then(|p| p.as_array())
         {
-            for (idx, part) in parts.iter().enumerate() {
-                if let Some(txt) = part.get("text").and_then(|t| t.as_str()) {
-                    text_parts.push(txt);
-                }
-                if let Some(fc) = part.get("functionCall") {
-                    let name = fc.get("name").and_then(|n| n.as_str()).unwrap_or("unknown").to_string();
-                    let args = fc.get("args").cloned().unwrap_or(Value::Null);
-                    tool_calls.push(ToolCall {
-                        id: format!("call_gem_{}", idx),
-                        name,
-                        arguments_json: args,
-                    });
-                }
-            }
-        }
+            Some(parts) => parse_candidate_parts(parts),
+            None => (String::new(), Vec::new()),
+        };
 
         let input_tokens = res_json
             .get("usageMetadata")
@@ -239,7 +381,7 @@ impl ProviderAdapter for GeminiAdapter {
             .map(|v| v as usize);
 
         Ok(CompletionResponse {
-            content: text_parts.join("\n"),
+            content,
             tool_calls,
             input_tokens,
             output_tokens,
@@ -317,6 +459,43 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_schema_strips_json_schema_only_fields() {
+        // Live 2026-12-20: child-tool schemas 400'd on gemini —
+        // additionalProperties unknown, type list not repeating.
+        let schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "budget": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "max_estimated_cost_usd": {"type": ["number", "null"], "minimum": 0},
+                        "name": {"type": "string", "description": "n"}
+                    },
+                    "required": ["name"]
+                },
+                "tags": {"type": "array", "items": {"type": ["string", "null"], "additionalProperties": false}}
+            },
+            "required": ["budget"]
+        });
+        let out = sanitize_gemini_schema(&schema);
+        let text = out.to_string();
+        assert!(!text.contains("additionalProperties"), "{text}");
+        assert_eq!(
+            out["properties"]["budget"]["properties"]["max_estimated_cost_usd"]["type"],
+            "number"
+        );
+        assert_eq!(
+            out["properties"]["budget"]["properties"]["max_estimated_cost_usd"]["nullable"],
+            true
+        );
+        assert_eq!(out["properties"]["tags"]["items"]["type"], "string");
+        assert_eq!(out["properties"]["tags"]["items"]["nullable"], true);
+        assert_eq!(out["required"], json!(["budget"]));
+    }
+
+    #[test]
     fn test_parse_data_url() {
         assert_eq!(
             parse_data_url("data:image/png;base64,abcd"),
@@ -334,7 +513,9 @@ mod tests {
             role: Role::User,
             content: "what is this?".to_string(),
             parts: vec![
-                ContentPart::Text { text: "what is this?".to_string() },
+                ContentPart::Text {
+                    text: "what is this?".to_string(),
+                },
                 ContentPart::ImageUrl {
                     url: "data:image/png;base64,abcd".to_string(),
                 },
@@ -365,6 +546,105 @@ mod tests {
             provider_entry: None,
         };
         assert_eq!(gemini_parts(&msg), vec![json!({ "text": "hello" })]);
+    }
+
+    fn assistant_msg(tool_calls: Vec<ToolCall>) -> CanonicalMessage {
+        CanonicalMessage {
+            id: "m1".to_string(),
+            role: Role::Assistant,
+            content: String::new(),
+            parts: Vec::new(),
+            tool_calls,
+            tool_call_id: None,
+            timestamp: "2026-12-20T00:00:00Z".to_string(),
+            provider_entry: None,
+        }
+    }
+
+    #[test]
+    fn test_thought_signature_roundtrip_parse_and_rebuild() {
+        // Live 2026-12-20: gemini-3.5-flash-lite issued functionCalls
+        // with part-level thoughtSignature; dropping it made the next
+        // request 400 ("missing a thought_signature ... position 2").
+        let parts = vec![
+            json!({ "text": "updating focus" }),
+            json!({
+                "functionCall": {
+                    "name": "update_focus",
+                    "args": { "focus": "ship it" }
+                },
+                "thoughtSignature": "sig-abc123"
+            }),
+            json!({
+                "functionCall": { "name": "read_file", "args": { "path": "README.md" } },
+                "thoughtSignature": "sig-def456"
+            }),
+        ];
+        let (content, tool_calls) = parse_candidate_parts(&parts);
+        assert_eq!(content, "updating focus");
+        assert_eq!(tool_calls.len(), 2);
+        assert_eq!(
+            tool_calls[0].thought_signature.as_deref(),
+            Some("sig-abc123")
+        );
+        assert_eq!(
+            tool_calls[1].thought_signature.as_deref(),
+            Some("sig-def456")
+        );
+
+        // Rebuild: signature echoes as the part-level sibling field.
+        let rebuilt = assistant_parts(&assistant_msg(tool_calls));
+        assert_eq!(rebuilt.len(), 2);
+        assert_eq!(rebuilt[0]["functionCall"]["name"], "update_focus");
+        assert_eq!(rebuilt[0]["thoughtSignature"], "sig-abc123");
+        assert_eq!(rebuilt[1]["functionCall"]["name"], "read_file");
+        assert_eq!(rebuilt[1]["thoughtSignature"], "sig-def456");
+    }
+
+    #[test]
+    fn test_absent_thought_signature_unchanged() {
+        // No signature on the wire: None captured, and the rebuilt
+        // part is exactly the pre-fix shape (no thoughtSignature key).
+        let parts = vec![json!({
+            "functionCall": { "name": "read_file", "args": { "path": "README.md" } }
+        })];
+        let (_, tool_calls) = parse_candidate_parts(&parts);
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(tool_calls[0].thought_signature, None);
+
+        let rebuilt = assistant_parts(&assistant_msg(tool_calls));
+        assert_eq!(
+            rebuilt,
+            vec![json!({
+                "functionCall": {
+                    "name": "read_file",
+                    "args": { "path": "README.md" }
+                }
+            })]
+        );
+    }
+
+    #[test]
+    fn test_thought_signature_checkpoint_serde_compat() {
+        // Old checkpoints (no field) deserialize as None; a captured
+        // signature survives serialization; None is not written.
+        let old: ToolCall = serde_json::from_value(json!({
+            "id": "call_gem_0",
+            "name": "update_focus",
+            "arguments_json": {}
+        }))
+        .unwrap();
+        assert_eq!(old.thought_signature, None);
+        let old_json = serde_json::to_value(&old).unwrap();
+        assert!(old_json.get("thought_signature").is_none());
+
+        let signed = ToolCall {
+            thought_signature: Some("sig-abc123".to_string()),
+            ..old
+        };
+        let roundtripped: ToolCall =
+            serde_json::from_value(serde_json::to_value(&signed).unwrap()).unwrap();
+        assert_eq!(roundtripped, signed);
     }
 
     #[test]

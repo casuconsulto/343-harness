@@ -88,3 +88,67 @@ base_url = "http://<lenovo-magicdns>:11434"
 model = ""
 purpose = "intent_routing"
 ```
+
+## concurrent router (slice 0, dec 19 2026)
+
+routing is a cloneable `RouterService`; there is no global router lock
+across turns or provider calls. provider calls run concurrently under
+global priority admission (interactive > dev > background, with aging),
+per-entry and per-key limits, and quota reservations that include
+active reservations. a busy or quota-reserved candidate never blocks a
+request that another candidate can serve.
+
+config additions (all optional, backwards-compatible defaults):
+
+```toml
+[routing.concurrency]
+global = 16
+per_entry = 4
+per_key = 2
+queue_timeout_secs = 120
+
+[[pool]]
+name = "example"
+protocol = "openai" # openai | anthropic | gemini | ollama
+capability_tier = "standard" # weak | standard | strong
+max_concurrent = 4
+max_concurrent_per_key = 2
+
+[[pool.model_tiers]]
+prefix = "big-"
+tier = "strong"
+```
+
+- ollama entries default to `capability_tier = "weak"` and
+  `max_concurrent = 1`; cloud entries default to standard tier.
+- legacy openai-compatible protocol aliases (`groq`, `openrouter`,
+  `mistral`, `cerebras`, `cohere`, `nvidia`, `cloudflare`, any case)
+  are normalized to `openai` at startup with a warning, matching the
+  parent router's dispatch. true unknown protocols still fail at
+  startup naming the entry and protocol; there is no silent fallthrough
+  for anything else. new configs should set `protocol = "openai"`.
+- provider/key health lives in the sqlite ledger db
+  (`provider_health` / `key_health`). a legacy `state.json` is imported
+  exactly once at startup — marker and import land in one transaction —
+  and renamed to `state.json.migrated-<timestamp>` as cleanup. if the
+  rename fails, the marker still prevents re-import from clobbering
+  newer sqlite health. `harness status` is read-only and never imports.
+- provider pins are per request/session. `POST /api/provider` now sets
+  only the stateless `/v1/chat/completions` default and says so in its
+  response (`scope: "stateless_chat"`); agent turns take an optional
+  per-turn `provider`, and cli/tui `/provider` is local to that session.
+
+## pricing population + error redaction (slice-1 review M3/M8)
+
+- pinned-model pricing: a caller-pinned or config-pinned model
+  with unknown pricing populates the negotiator model cache
+  once when the request carries a cost cap, so capped requests
+  price the model instead of rejecting every candidate. without
+  a cap there is no pricing-only fetch. cached pricing/context/
+  tool metadata honor the stale TTL (60m): older entries are
+  treated as absent, never frozen forever.
+- provider error text is redacted (known secrets + secret-shaped
+  patterns) and capped at record time in the ledger error
+  column and provider/key health `last_error`, on snapshot
+  replay, in logs, and in 502 bodies. an auth error echoing the
+  presented key does not persist or replay.

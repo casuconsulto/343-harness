@@ -63,6 +63,101 @@ pub struct RouterConfig {
     pub quotas_from_file: HashSet<String>,
 }
 
+impl RouterConfig {
+    /// Provider families in pool-priority order: a family ranks by
+    /// its best (lowest) entry priority, ties break by family name.
+    /// This is the section order for the model selector and the
+    /// infra report.
+    pub fn provider_families(&self) -> Vec<String> {
+        let mut best: HashMap<String, u32> = HashMap::new();
+        for entry in &self.pool {
+            let family = entry.provider_family();
+            let slot = best.entry(family).or_insert(entry.priority);
+            *slot = (*slot).min(entry.priority);
+        }
+        let mut families: Vec<(u32, String)> =
+            best.into_iter().map(|(family, prio)| (prio, family)).collect();
+        families.sort();
+        families.into_iter().map(|(_, family)| family).collect()
+    }
+
+    /// Entries of one family, priority-ordered (name breaks ties).
+    pub fn family_entries<'a>(&'a self, family: &str) -> Vec<&'a PoolEntry> {
+        let mut entries: Vec<&PoolEntry> = self
+            .pool
+            .iter()
+            .filter(|entry| entry.provider_family().eq_ignore_ascii_case(family.trim()))
+            .collect();
+        entries.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        entries
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CapabilityTier {
+    Weak,
+    #[default]
+    Standard,
+    Strong,
+}
+
+impl CapabilityTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CapabilityTier::Weak => "weak",
+            CapabilityTier::Standard => "standard",
+            CapabilityTier::Strong => "strong",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelTierRule {
+    pub prefix: String,
+    pub tier: CapabilityTier,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConcurrencyConfig {
+    #[serde(default = "default_global_concurrency")]
+    pub global: usize,
+    #[serde(default = "default_per_entry_concurrency")]
+    pub per_entry: usize,
+    #[serde(default = "default_per_key_concurrency")]
+    pub per_key: usize,
+    #[serde(default = "default_queue_timeout_secs")]
+    pub queue_timeout_secs: u64,
+}
+
+impl Default for ConcurrencyConfig {
+    fn default() -> Self {
+        Self {
+            global: default_global_concurrency(),
+            per_entry: default_per_entry_concurrency(),
+            per_key: default_per_key_concurrency(),
+            queue_timeout_secs: default_queue_timeout_secs(),
+        }
+    }
+}
+
+fn default_global_concurrency() -> usize {
+    16
+}
+fn default_per_entry_concurrency() -> usize {
+    4
+}
+fn default_per_key_concurrency() -> usize {
+    2
+}
+fn default_queue_timeout_secs() -> u64 {
+    120
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutingConfig {
     #[serde(default = "default_cooldown_secs")]
@@ -95,6 +190,8 @@ pub struct RoutingConfig {
     /// public | internal | private (unknown errs private).
     #[serde(default = "default_archive_tier")]
     pub archive_tier: String,
+    #[serde(default)]
+    pub concurrency: ConcurrencyConfig,
 }
 
 fn default_archive_tier() -> String {
@@ -126,6 +223,7 @@ impl Default for RoutingConfig {
             archive_enabled: true,
             archive_path: String::new(),
             archive_tier: default_archive_tier(),
+            concurrency: ConcurrencyConfig::default(),
         }
     }
 }
@@ -163,7 +261,16 @@ pub struct KeyConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolEntry {
     pub name: String,
-    pub protocol: String, // "openai" | "anthropic" | "gemini" | "ollama" | "cloudflare"
+    /// Optional provider family naming the group this entry belongs
+    /// to for presentation + pinning scope (oz 2026-12-22): the
+    /// gemini accounts (`gemini`, `gemini-2` …) present and pin as
+    /// one `gemini` section and round-robin behind it. Entries keep
+    /// their own keys, cooldowns, quotas, priorities, lanes, and
+    /// capabilities; ledger rows still record the serving entry.
+    /// Absent = derived by [`PoolEntry::provider_family`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub protocol: String, // "openai" | "anthropic" | "gemini" | "ollama" (OpenAI-compatible endpoints, incl. Cloudflare, use "openai")
     pub base_url: String,
     #[serde(default)]
     pub api_key: Option<String>,
@@ -226,29 +333,119 @@ pub struct PoolEntry {
     #[serde(default = "default_priority")]
     pub priority: u32,
     /// Capability opt-ins beyond chat: "embed", "rerank" (oz
-    /// 2026-12-21). Empty = chat only (back-compat). A capability
-    /// absent here is never routed to this entry — that is the
-    /// nvidia embed activation gate: model pinned, flag off until
-    /// the endpoint is verified answering.
+    /// 2026-12-21). Empty = chat only. Absent capability is never
+    /// routed here — the nvidia embed activation gate.
     #[serde(default)]
     pub capabilities: Vec<String>,
-    /// Embed model pin for this entry. Empty = adapter default.
     #[serde(default)]
     pub embed_model: String,
-    /// Rerank model pin for this entry. Empty = adapter default.
     #[serde(default)]
     pub rerank_model: String,
+    /// Capability tier for models on this entry. Defaults to weak for
+    /// ollama and standard for cloud entries when omitted.
+    #[serde(default)]
+    pub capability_tier: Option<CapabilityTier>,
+    /// Per-entry provider-call concurrency override.
+    #[serde(default)]
+    pub max_concurrent: Option<usize>,
+    /// Per-key provider-call concurrency override.
+    #[serde(default)]
+    pub max_concurrent_per_key: Option<usize>,
+    /// Model-prefix tier overrides, first match wins.
+    #[serde(default)]
+    pub model_tiers: Vec<ModelTierRule>,
+    /// Routing lanes ("root", "child"). Empty = all lanes.
+    /// Child-only entries lead child, excluded from root
+    /// (oz 2026-12-21: nim child/routine, gemini root).
+    #[serde(default)]
+    pub lanes: Vec<String>,
+}
+
+/// Family derived from an entry name alone: up to the first `-`,
+/// trimmed lowercase. The fallback for ledger rows whose entry is
+/// no longer in the pool (protocol/config no longer knowable).
+pub fn family_from_entry_name(name: &str) -> String {
+    let name = name.trim();
+    let family = name.split('-').next().unwrap_or(name);
+    let family = if family.is_empty() { name } else { family };
+    family.to_ascii_lowercase()
 }
 
 impl PoolEntry {
-    /// Capability gate: chat always; embed/rerank only when opted
-    /// in via `capabilities` in providers.toml.
+    /// Provider family for presentation + pinning scope. Explicit
+    /// `provider` config wins; derivation when absent: protocol
+    /// `gemini` → `gemini`, protocol `ollama` → `ollama`, otherwise
+    /// the entry name up to the first `-` (`nvidia-qwen` → `nvidia`,
+    /// `cohere` → `cohere`). Canonical form is trimmed lowercase, so
+    /// pin matching is case-insensitive like entry names.
+    pub fn provider_family(&self) -> String {
+        if let Some(provider) = self
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            return provider.to_ascii_lowercase();
+        }
+        match self.protocol.trim().to_ascii_lowercase().as_str() {
+            "gemini" => "gemini".to_string(),
+            "ollama" => "ollama".to_string(),
+            _ => family_from_entry_name(&self.name),
+        }
+    }
+
+    /// Does a caller pin name this entry — by entry name or by
+    /// provider family? A family pin (`"gemini"`) matches every
+    /// entry in the family; an entry pin (`"gemini-2"`) matches
+    /// only that entry (its family is `gemini`, not `gemini-2`).
+    pub fn matches_pin(&self, pin: &str) -> bool {
+        let pin = pin.trim();
+        !pin.is_empty()
+            && (self.name.eq_ignore_ascii_case(pin)
+                || self.provider_family().eq_ignore_ascii_case(pin))
+    }
+
     pub fn supports_capability(&self, cap: &str) -> bool {
-        cap == "chat"
-            || self
-                .capabilities
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(cap))
+        cap == "chat" || self.capabilities.iter().any(|c| c.eq_ignore_ascii_case(cap))
+    }
+
+    pub fn capability_tier_for_model(&self, model: &str) -> CapabilityTier {
+        let model_lc = model.to_lowercase();
+        for rule in &self.model_tiers {
+            if model_lc.starts_with(&rule.prefix.to_lowercase()) {
+                return rule.tier;
+            }
+        }
+        self.capability_tier
+            .unwrap_or(if self.protocol == "ollama" {
+                CapabilityTier::Weak
+            } else {
+                CapabilityTier::Standard
+            })
+    }
+
+    pub fn effective_max_concurrent(&self, routing: &RoutingConfig) -> usize {
+        self.max_concurrent
+            .unwrap_or(if self.protocol == "ollama" {
+                1
+            } else {
+                routing.concurrency.per_entry
+            })
+            .max(1)
+    }
+
+    pub fn effective_max_concurrent_per_key(&self, routing: &RoutingConfig) -> usize {
+        self.max_concurrent_per_key
+            .unwrap_or(routing.concurrency.per_key)
+            .max(1)
+    }
+
+    pub fn serves_lane(&self, lane: &str) -> bool {
+        self.lanes.is_empty()
+            || self.lanes.iter().any(|l| l.eq_ignore_ascii_case(lane))
+    }
+    pub fn lane_explicit(&self, lane: &str) -> bool {
+        self.lanes.iter().any(|l| l.eq_ignore_ascii_case(lane))
     }
 
     /// Is `model` on this entry known tool-call capable?
@@ -469,6 +666,7 @@ pub fn generate_sample_config() -> RouterConfig {
         pool: vec![
             PoolEntry {
                 name: "local-ollama".to_string(),
+                provider: None,
                 api_key: None,
                 api_keys: Vec::new(),
                 api_key_envs: Vec::new(),
@@ -492,9 +690,14 @@ pub fn generate_sample_config() -> RouterConfig {
                 capabilities: Vec::new(),
                 embed_model: String::new(),
                 rerank_model: String::new(),
+                capability_tier: None,
+                max_concurrent: None,
+                max_concurrent_per_key: None,
+                model_tiers: Vec::new(), lanes: Vec::new(),
             },
             PoolEntry {
                 name: "gemini".to_string(),
+                provider: None,
                 api_key: None,
                 api_keys: Vec::new(),
                 api_key_envs: Vec::new(),
@@ -518,9 +721,14 @@ pub fn generate_sample_config() -> RouterConfig {
                 capabilities: Vec::new(),
                 embed_model: String::new(),
                 rerank_model: String::new(),
+                capability_tier: None,
+                max_concurrent: None,
+                max_concurrent_per_key: None,
+                model_tiers: Vec::new(), lanes: Vec::new(),
             },
             PoolEntry {
                 name: "openrouter".to_string(),
+                provider: None,
                 api_key: None,
                 api_keys: Vec::new(),
                 api_key_envs: Vec::new(),
@@ -544,9 +752,14 @@ pub fn generate_sample_config() -> RouterConfig {
                 capabilities: Vec::new(),
                 embed_model: String::new(),
                 rerank_model: String::new(),
+                capability_tier: None,
+                max_concurrent: None,
+                max_concurrent_per_key: None,
+                model_tiers: Vec::new(), lanes: Vec::new(),
             },
             PoolEntry {
                 name: "groq".to_string(),
+                provider: None,
                 api_key: None,
                 api_keys: Vec::new(),
                 api_key_envs: Vec::new(),
@@ -570,6 +783,10 @@ pub fn generate_sample_config() -> RouterConfig {
                 capabilities: Vec::new(),
                 embed_model: String::new(),
                 rerank_model: String::new(),
+                capability_tier: None,
+                max_concurrent: None,
+                max_concurrent_per_key: None,
+                model_tiers: Vec::new(), lanes: Vec::new(),
             },
         ],
     }
@@ -629,6 +846,67 @@ explicit_timeout_secs = 120
     }
 
     #[test]
+    fn test_slice0_config_defaults_and_overrides() {
+        let cfg: RouterConfig = toml::from_str(
+            r#"
+[routing.concurrency]
+global = 3
+per_entry = 2
+per_key = 1
+queue_timeout_secs = 9
+
+[[pool]]
+name = "cloud"
+protocol = "openai"
+base_url = "https://example.invalid/v1"
+capability_tier = "standard"
+max_concurrent = 7
+max_concurrent_per_key = 3
+
+[[pool.model_tiers]]
+prefix = "example-strong-"
+tier = "strong"
+
+[[pool]]
+name = "local-ollama"
+protocol = "ollama"
+base_url = "http://127.0.0.1:11434"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.routing.concurrency.global, 3);
+        assert_eq!(
+            cfg.pool[0].capability_tier_for_model("example-strong-1"),
+            CapabilityTier::Strong
+        );
+        assert_eq!(
+            cfg.pool[0].capability_tier_for_model("other"),
+            CapabilityTier::Standard
+        );
+        assert_eq!(cfg.pool[0].effective_max_concurrent(&cfg.routing), 7);
+        assert_eq!(
+            cfg.pool[0].effective_max_concurrent_per_key(&cfg.routing),
+            3
+        );
+        assert_eq!(
+            cfg.pool[1].capability_tier_for_model("llama3.1:8b"),
+            CapabilityTier::Weak
+        );
+        assert_eq!(cfg.pool[1].effective_max_concurrent(&cfg.routing), 1);
+
+        let defaults: RouterConfig = toml::from_str("").unwrap();
+        assert_eq!(defaults.routing.concurrency.global, 16);
+        assert_eq!(defaults.routing.concurrency.per_entry, 4);
+        assert_eq!(defaults.routing.concurrency.per_key, 2);
+        assert_eq!(defaults.routing.concurrency.queue_timeout_secs, 120);
+    }
+
+    /// The shipped sample config must pin no model name anywhere: every pool
+    /// entry and the local classifier negotiate live from the provider's
+    /// current model list (empty model), so a provider retiring a model can
+    /// never strand a fresh install on a dead name.
+
+    #[test]
     fn test_request_timeout_defaults() {
         let mut e = generate_sample_config().pool.remove(0); // ollama
                                                              // Autopick local: 25s default so a slow pick cascades to cloud.
@@ -642,5 +920,92 @@ explicit_timeout_secs = 120
         assert_eq!(e.request_timeout(), std::time::Duration::from_secs(300));
         e.explicit_model = false;
         assert_eq!(e.request_timeout(), std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn provider_family_derivation_and_explicit_override() {
+        let mut e = generate_sample_config().pool.remove(0); // local-ollama / ollama
+        assert_eq!(e.provider_family(), "ollama");
+        e.name = "gemini-7".to_string();
+        e.protocol = "gemini".to_string();
+        assert_eq!(e.provider_family(), "gemini");
+        e.name = "nvidia-qwen".to_string();
+        e.protocol = "openai".to_string();
+        assert_eq!(e.provider_family(), "nvidia");
+        e.name = "cohere".to_string();
+        assert_eq!(e.provider_family(), "cohere");
+        e.name = "cloudflare-workers".to_string();
+        assert_eq!(e.provider_family(), "cloudflare");
+        // Explicit provider wins over every derivation, canonicalized.
+        e.provider = Some("  Acme-AI ".to_string());
+        assert_eq!(e.provider_family(), "acme-ai");
+        // Blank explicit provider derives as if absent.
+        e.provider = Some("   ".to_string());
+        assert_eq!(e.provider_family(), "cloudflare");
+    }
+
+    #[test]
+    fn matches_pin_by_entry_name_or_family() {
+        let mut e = generate_sample_config().pool.remove(1); // gemini
+        e.name = "gemini-2".to_string();
+        assert!(e.matches_pin("gemini-2"));
+        assert!(e.matches_pin("GEMINI-2"));
+        assert!(e.matches_pin("gemini"));
+        assert!(e.matches_pin(" Gemini "));
+        assert!(!e.matches_pin("gemini-3"));
+        assert!(!e.matches_pin("groq"));
+        assert!(!e.matches_pin(""));
+    }
+
+    #[test]
+    fn provider_config_field_parses_and_families_order_by_priority() {
+        let cfg: RouterConfig = toml::from_str(
+            r#"
+[[pool]]
+name = "gemini-2"
+protocol = "gemini"
+base_url = "https://example.invalid"
+priority = 12
+
+[[pool]]
+name = "nvidia-qwen"
+protocol = "openai"
+base_url = "https://example.invalid"
+priority = 5
+
+[[pool]]
+name = "gemini"
+protocol = "gemini"
+base_url = "https://example.invalid"
+priority = 10
+
+[[pool]]
+name = "acme-one"
+provider = "acme"
+protocol = "openai"
+base_url = "https://example.invalid"
+priority = 5
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.pool[3].provider.as_deref(), Some("acme"));
+        // nvidia/acme tie at priority 5 -> name order; gemini best is 10.
+        assert_eq!(cfg.provider_families(), vec!["acme", "nvidia", "gemini"]);
+        let gemini: Vec<&str> = cfg
+            .family_entries("gemini")
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(gemini, vec!["gemini", "gemini-2"]);
+    }
+
+    #[test]
+    fn test_lane_serving() {
+        let mut e = generate_sample_config().pool.remove(0);
+        assert!(e.serves_lane("root") && e.serves_lane("child"));
+        assert!(!e.lane_explicit("child"));
+        e.lanes = vec!["child".to_string()];
+        assert!(e.serves_lane("child") && e.lane_explicit("child"));
+        assert!(!e.serves_lane("root"));
     }
 }

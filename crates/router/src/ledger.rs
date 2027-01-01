@@ -1,8 +1,9 @@
 use crate::adapters::RateLimitSnapshot;
-use crate::config::{default_quota_caps, QuotaCapConfig};
+use crate::config::{default_quota_caps, family_from_entry_name, QuotaCapConfig};
+use crate::health::{EntryHealth, RouterState};
 use anyhow::{Context, Result};
 use chrono::{Datelike, TimeZone, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,326 @@ use tracing::{debug, info};
 /// The ledger stores ids verbatim (see `record_full`); only the aggregation
 /// keys canonicalise, so `~x -> y` and `x -> y` do not split into two entries
 /// and a `~x` requested / `x` served pair is not counted as a substitution.
+
+/// Pattern layer for error redaction (M3), regex-free: bearer /
+/// basic authorization, URL userinfo, well-known key shapes, and
+/// secret-like assignments (including quoted JSON keys like
+/// `{"api_key":"…"}`). Best-effort by design; known-secret
+/// verbatim replacement in `redact_error_text` is the primary
+/// layer.
+pub fn redact_secret_patterns(text: &str) -> String {
+    let mut out = redact_url_userinfo(text);
+    out = redact_authorization(&out);
+    // key=value / key: value / "key":"value" assignments with
+    // secret-like names (camelCase forms match the lowercased
+    // text: apiKey -> apikey, accessToken -> accesstoken).
+    for name in [
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_token",
+        "accesstoken",
+        "auth_token",
+        "authtoken",
+        "refresh_token",
+        "refreshtoken",
+        "client_secret",
+        "clientsecret",
+        "password",
+        "passwd",
+        "private_key",
+        "privatekey",
+        "secret",
+        "token",
+        // Bare query params: ?key=… / &key=… / ?auth=…
+        "?key",
+        "&key",
+        "?auth",
+        "&auth",
+    ] {
+        out = redact_assignment(&out, name);
+    }
+    // Bearer <token> outside an Authorization header.
+    out = redact_after_prefix_ci(&out, "bearer ", 8);
+    // Well-known key shapes: prefix + long token run.
+    for prefix in [
+        "sk-ant-",
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "AIza",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+    ] {
+        out = redact_prefixed_token(&out, prefix, 12);
+    }
+    out
+}
+
+fn is_token_char(c: char) -> bool {
+    // '%' so percent-encoded values redact whole, not just the
+    // prefix before the first escape.
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/' | '=' | '%')
+}
+
+/// Lowercased copy for case-insensitive search, or None when
+/// lowercasing changes byte lengths (rare unicode) and index
+/// math would misalign.
+fn aligned_lower(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    if lower.len() == text.len() {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
+/// `https://user:pass@host/…` — redact the password (or a long
+/// bare userinfo, the token-in-url shape). The authority ends at
+/// the first `/ ? #`, so an `@` in the path/query is untouched.
+fn redact_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("://") {
+        let authority_start = idx + 3;
+        let authority_len = rest[authority_start..]
+            .find(|c: char| {
+                matches!(
+                    c,
+                    '/' | '?' | '#' | '"' | '\'' | '<' | '>' | ')' | ']' | '}'
+                ) || c.is_whitespace()
+            })
+            .unwrap_or(rest.len() - authority_start);
+        let authority = &rest[authority_start..authority_start + authority_len];
+        match authority.rfind('@') {
+            Some(at) if at > 0 => {
+                let userinfo = &authority[..at];
+                out.push_str(&rest[..authority_start]);
+                match userinfo.find(':') {
+                    Some(colon) if colon + 1 < userinfo.len() => {
+                        out.push_str(&userinfo[..=colon]);
+                        out.push_str("[redacted]");
+                    }
+                    Some(_) => out.push_str(userinfo),
+                    None if userinfo.len() >= 8 => out.push_str("[redacted]"),
+                    None => out.push_str(userinfo),
+                }
+                out.push_str(&authority[at..]);
+                rest = &rest[authority_start + authority_len..];
+            }
+            _ => {
+                out.push_str(&rest[..authority_start + authority_len]);
+                rest = &rest[authority_start + authority_len..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `Authorization: Basic <base64>` / `Authorization: Bearer <t>` /
+/// `Authorization: <t>` — redact the credential, keep the scheme.
+/// Scoped to the header name so prose like "basic authentication
+/// is enabled" is untouched.
+fn redact_authorization(text: &str) -> String {
+    let Some(lower) = aligned_lower(text) else {
+        return text.to_string();
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut rest_lower = lower.as_str();
+    while let Some(idx) = rest_lower.find("authorization") {
+        let after_name = idx + "authorization".len();
+        let tail = &rest[after_name..];
+        // Optional closing quote (JSON key), whitespace, separator.
+        let mut pos = 0;
+        if tail.starts_with(['"', '\'']) {
+            pos += 1;
+        }
+        pos += tail[pos..].len() - tail[pos..].trim_start().len();
+        if !matches!(tail[pos..].chars().next(), Some(':' | '=')) {
+            out.push_str(&rest[..after_name]);
+            rest = &rest[after_name..];
+            rest_lower = &rest_lower[after_name..];
+            continue;
+        }
+        pos += 1;
+        pos += tail[pos..].len() - tail[pos..].trim_start().len();
+        let value_tail = &tail[pos..];
+        // Optional scheme word (Basic/Bearer/…) followed by the
+        // credential; without a scheme the first token is it.
+        let scheme_len = value_tail
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+        let after_scheme = &value_tail[scheme_len..];
+        let credential_offset = if scheme_len > 0
+            && after_scheme.starts_with([' ', '\t'])
+            && !after_scheme.trim_start().is_empty()
+        {
+            scheme_len + (after_scheme.len() - after_scheme.trim_start().len())
+        } else {
+            0
+        };
+        let credential = &value_tail[credential_offset..];
+        let (value_len, quote_len) = quoted_or_token_len(credential);
+        if value_len >= 4 {
+            let keep = after_name + pos + credential_offset + quote_len;
+            out.push_str(&rest[..keep]);
+            out.push_str("[redacted]");
+            let consumed = keep + value_len;
+            rest = &rest[consumed..];
+            rest_lower = &rest_lower[consumed..];
+        } else {
+            out.push_str(&rest[..after_name]);
+            rest = &rest[after_name..];
+            rest_lower = &rest_lower[after_name..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Length of a value at the start of `text`: a quoted string's
+/// inner length (plus the opening quote length), or a bare token
+/// run. Returns (value_len, opening_quote_len).
+fn quoted_or_token_len(text: &str) -> (usize, usize) {
+    if let Some(quote) = text.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        let inner = &text[quote.len_utf8()..];
+        let len = inner
+            .find(|c: char| c == quote || c == '\n')
+            .unwrap_or(inner.len());
+        (len, quote.len_utf8())
+    } else {
+        (
+            text.chars()
+                .take_while(|c| is_token_char(*c))
+                .map(|c| c.len_utf8())
+                .sum(),
+            0,
+        )
+    }
+}
+
+fn redact_assignment(text: &str, name: &str) -> String {
+    let Some(lower) = aligned_lower(text) else {
+        // Lowercasing changed byte lengths (rare unicode); index
+        // math below assumes alignment, so skip this layer rather
+        // than risk slicing mid-char. Known-secret and prefix
+        // layers still ran.
+        return text.to_string();
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut rest_lower = lower.as_str();
+    while let Some(idx) = rest_lower.find(name) {
+        let after_name = idx + name.len();
+        // `notatoken: x` is not a token assignment; a name glued
+        // to a preceding alphanumeric is a different word. Names
+        // starting with punctuation (?key) are exempt: the `?`
+        // itself is the boundary.
+        let glued = name
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
+            && rest[..idx]
+                .chars()
+                .next_back()
+                .map(|c| c.is_ascii_alphanumeric())
+                .unwrap_or(false);
+        let tail = &rest[after_name..];
+        // Optional closing quote of a JSON key: {"api_key":"…"}
+        let mut pos = 0;
+        if tail.starts_with(['"', '\'']) {
+            pos += 1;
+        }
+        pos += tail[pos..].len() - tail[pos..].trim_start().len();
+        let mut redacted = false;
+        if !glued && matches!(tail[pos..].chars().next(), Some('=' | ':')) {
+            pos += 1;
+            pos += tail[pos..].len() - tail[pos..].trim_start().len();
+            let (value_len, quote_len) = quoted_or_token_len(&tail[pos..]);
+            if value_len >= 4 {
+                let keep = after_name + pos + quote_len;
+                out.push_str(&rest[..keep]);
+                out.push_str("[redacted]");
+                let consumed = keep + value_len;
+                rest = &rest[consumed..];
+                rest_lower = &rest_lower[consumed..];
+                redacted = true;
+            }
+        }
+        if !redacted {
+            out.push_str(&rest[..after_name]);
+            rest = &rest[after_name..];
+            rest_lower = &rest_lower[after_name..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_after_prefix_ci(text: &str, prefix: &str, min_len: usize) -> String {
+    let Some(lower) = aligned_lower(text) else {
+        return text.to_string();
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut rest_lower = lower.as_str();
+    while let Some(idx) = rest_lower.find(prefix) {
+        let value_start = idx + prefix.len();
+        let value_len = rest[value_start..]
+            .chars()
+            .take_while(|c| is_token_char(*c))
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+        if value_len >= min_len {
+            out.push_str(&rest[..value_start]);
+            out.push_str("[redacted]");
+            rest = &rest[value_start + value_len..];
+            rest_lower = &rest_lower[value_start + value_len..];
+        } else {
+            out.push_str(&rest[..value_start]);
+            rest = &rest[value_start..];
+            rest_lower = &rest_lower[value_start..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_prefixed_token(text: &str, prefix: &str, min_tail: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(prefix) {
+        let tail_start = idx + prefix.len();
+        let tail_len = rest[tail_start..]
+            .chars()
+            .take_while(|c| is_token_char(*c))
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+        if tail_len >= min_tail {
+            out.push_str(&rest[..tail_start]);
+            out.push_str("[redacted]");
+            rest = &rest[tail_start + tail_len..];
+        } else {
+            out.push_str(&rest[..tail_start]);
+            rest = &rest[tail_start..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn canonical_model_id(id: &str) -> &str {
     id.trim_start_matches('~')
 }
@@ -86,6 +407,81 @@ pub struct LedgerRecord {
     pub pricing_source: String,
     pub status: String,
     pub turn_type: String,
+}
+
+/// Row-level ledger query (infra reporting, oz 2026-12-22).
+/// Filters compose (AND). `family_entries` is the caller's
+/// resolution of a provider family to its pool entry names —
+/// `Some(vec![])` matches nothing (unknown family), `None` is no
+/// family filter. `since`/`until` are unix seconds, inclusive.
+/// `q` substring-matches model/client/user/entry. Newest first.
+#[derive(Debug, Clone)]
+pub struct LedgerQuery {
+    pub limit: usize,
+    pub offset: usize,
+    pub provider: Option<String>,
+    pub family_entries: Option<Vec<String>>,
+    pub model: Option<String>,
+    pub status: Option<String>,
+    pub turn_type: Option<String>,
+    pub client: Option<String>,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+    pub q: Option<String>,
+}
+
+impl Default for LedgerQuery {
+    fn default() -> Self {
+        Self {
+            limit: 100,
+            offset: 0,
+            provider: None,
+            family_entries: None,
+            model: None,
+            status: None,
+            turn_type: None,
+            client: None,
+            since: None,
+            until: None,
+            q: None,
+        }
+    }
+}
+
+/// One ledger row for reporting. `family` defaults to the
+/// name-derived family; callers with pool config overwrite it
+/// with the configured family. `error` is redacted on read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LedgerRow {
+    pub id: i64,
+    pub timestamp: i64,
+    pub client: String,
+    pub user: String,
+    pub provider_entry: String,
+    pub family: String,
+    pub key_alias: String,
+    pub model: String,
+    pub requested_model: Option<String>,
+    pub served_model: Option<String>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub pricing_source: String,
+    pub status: String,
+    pub turn_type: String,
+    pub duration_ms: Option<i64>,
+    pub error: Option<String>,
+    pub request_id: Option<String>,
+    pub task_id: Option<String>,
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LedgerPage {
+    /// Rows matching the filters, before limit/offset.
+    pub total: u64,
+    pub rows: Vec<LedgerRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -274,6 +670,27 @@ pub struct QuotaStatus {
     pub provider_reported: Option<ProviderReportedQuota>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaSnapshot {
+    pub provider: String,
+    pub daily_token_cap: u64,
+    pub daily_request_cap: u64,
+    pub monthly_token_cap: u64,
+    pub daily_tokens_used: u64,
+    pub daily_requests_used: u64,
+    pub monthly_tokens_used: u64,
+    pub paused: bool,
+    pub cooldown_until_unix: Option<u64>,
+}
+
+impl QuotaSnapshot {
+    pub fn is_cooling_down(&self, now_unix: u64) -> bool {
+        self.cooldown_until_unix
+            .map(|until| until > now_unix)
+            .unwrap_or(false)
+    }
+}
+
 /// SQLite-backed usage ledger & quota tracker ported from tcpbot's `TokenLedger.rb`
 /// and extended for multi-client, multi-key, per-model, and per-caller tracking.
 #[derive(Clone)]
@@ -289,6 +706,10 @@ pub struct Ledger {
     /// In-memory only: a restart re-seeds from config, so a stale label cannot
     /// outlive the process that set it.
     runtime_quota_overrides: Arc<Mutex<HashSet<String>>>,
+    /// Known secret values (provider keys, harness token) registered
+    /// by the host so error text can be redacted before it persists
+    /// or replays (M3). Values are never logged or returned.
+    known_secrets: Arc<Mutex<Vec<String>>>,
 }
 
 pub fn default_ledger_path(workspace: Option<&Path>) -> PathBuf {
@@ -343,7 +764,10 @@ const CREATE_SCHEMA_SQL: &str = "
         status TEXT NOT NULL DEFAULT 'success',
         turn_type TEXT NOT NULL DEFAULT 'agent_step',
         duration_ms INTEGER,
-        error TEXT
+        error TEXT,
+        request_id TEXT,
+        task_id TEXT,
+        run_id TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_ledger_ts_prov
@@ -356,6 +780,31 @@ const CREATE_SCHEMA_SQL: &str = "
         monthly_tokens INTEGER NOT NULL DEFAULT 0,
         paused INTEGER NOT NULL DEFAULT 0,
         cooldown_until INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS provider_health (
+        provider_entry TEXT PRIMARY KEY,
+        cooldown_until_unix INTEGER,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        last_status INTEGER,
+        updated_at_ms INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS router_state_imports (
+        marker TEXT PRIMARY KEY,
+        imported_at_ms INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS key_health (
+        provider_entry TEXT NOT NULL,
+        key_alias TEXT NOT NULL,
+        cooldown_until_unix INTEGER,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        last_status INTEGER,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (provider_entry, key_alias)
     );
 ";
 
@@ -371,11 +820,17 @@ fn migrate_and_backfill(conn: &Connection) -> Result<()> {
 
     let mut migrated_now = false;
     if !existing_cols.iter().any(|c| c == "requested_model") {
-        conn.execute("ALTER TABLE ai_usage_ledger ADD COLUMN requested_model TEXT", [])?;
+        conn.execute(
+            "ALTER TABLE ai_usage_ledger ADD COLUMN requested_model TEXT",
+            [],
+        )?;
         migrated_now = true;
     }
     if !existing_cols.iter().any(|c| c == "served_model") {
-        conn.execute("ALTER TABLE ai_usage_ledger ADD COLUMN served_model TEXT", [])?;
+        conn.execute(
+            "ALTER TABLE ai_usage_ledger ADD COLUMN served_model TEXT",
+            [],
+        )?;
         migrated_now = true;
     }
     if !existing_cols.iter().any(|c| c == "pricing_source") {
@@ -398,8 +853,21 @@ fn migrate_and_backfill(conn: &Connection) -> Result<()> {
         conn.execute("ALTER TABLE ai_usage_ledger ADD COLUMN error TEXT", [])?;
     }
 
+    for col in ["request_id", "task_id", "run_id"] {
+        if !existing_cols.iter().any(|c| c == col) {
+            conn.execute(
+                &format!("ALTER TABLE ai_usage_ledger ADD COLUMN {col} TEXT"),
+                [],
+            )?;
+        }
+    }
+
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_ledger_model_pair
+        "CREATE INDEX IF NOT EXISTS idx_ledger_request
+            ON ai_usage_ledger (request_id);
+         CREATE INDEX IF NOT EXISTS idx_ledger_run
+            ON ai_usage_ledger (run_id);
+         CREATE INDEX IF NOT EXISTS idx_ledger_model_pair
             ON ai_usage_ledger (requested_model, served_model);
          CREATE INDEX IF NOT EXISTS idx_ledger_user
             ON ai_usage_ledger (user);",
@@ -430,8 +898,9 @@ impl Ledger {
 
         if let Some(parent) = target.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("Failed to create ledger directory at {:?}", parent))?;
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("Failed to create ledger directory at {:?}", parent)
+                })?;
             }
         }
 
@@ -452,9 +921,29 @@ impl Ledger {
             db_path: target,
             quotas_from_file: Arc::new(Mutex::new(HashSet::new())),
             runtime_quota_overrides: Arc::new(Mutex::new(HashSet::new())),
+            known_secrets: Arc::new(Mutex::new(Vec::new())),
         };
         ledger.seed_quotas_from_config(&default_quota_caps(), &HashSet::new());
         Ok(ledger)
+    }
+
+    /// Open an existing ledger without creating, migrating, or seeding.
+    /// For read-only inspection (`harness status`): a missing database is
+    /// an error here; callers that want an empty view use in-memory.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("Failed to open SQLite ledger read-only at {:?}", path))?;
+        let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            db_path: path.to_path_buf(),
+            quotas_from_file: Arc::new(Mutex::new(HashSet::new())),
+            runtime_quota_overrides: Arc::new(Mutex::new(HashSet::new())),
+            known_secrets: Arc::new(Mutex::new(Vec::new())),
+        })
     }
 
     /// Backwards-compatible loader (falls back to in-memory SQLite only if disk open fails).
@@ -462,7 +951,10 @@ impl Ledger {
         match Self::open(path) {
             Ok(l) => l,
             Err(e) => {
-                debug!("Failed to open SQLite ledger ({}), using in-memory fallback", e);
+                debug!(
+                    "Failed to open SQLite ledger ({}), using in-memory fallback",
+                    e
+                );
                 let conn = Connection::open_in_memory().expect("in-memory sqlite");
                 let _ = conn.execute_batch(CREATE_SCHEMA_SQL);
                 let _ = migrate_and_backfill(&conn);
@@ -471,6 +963,7 @@ impl Ledger {
                     db_path: PathBuf::from(":memory:"),
                     quotas_from_file: Arc::new(Mutex::new(HashSet::new())),
                     runtime_quota_overrides: Arc::new(Mutex::new(HashSet::new())),
+                    known_secrets: Arc::new(Mutex::new(Vec::new())),
                 };
                 l.seed_quotas_from_config(&default_quota_caps(), &HashSet::new());
                 l
@@ -535,6 +1028,47 @@ impl Ledger {
         }
     }
 
+    /// Register known secret values for error redaction (M3). The
+    /// host assembles the same set it gives the kernel redactor
+    /// (provider keys + harness token).
+    pub fn set_known_secrets(&self, secrets: Vec<String>) {
+        let mut secrets: Vec<String> = secrets
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() >= 6)
+            .collect();
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        secrets.dedup();
+        if let Ok(mut guard) = self.known_secrets.lock() {
+            *guard = secrets;
+        }
+    }
+
+    /// Redact + truncate error text for persistence, health
+    /// snapshots, logs, and 502 bodies (M3): known secrets verbatim,
+    /// then secret-shaped patterns, capped at 500 chars.
+    /// Non-truncating redaction for persisted text (session
+    /// saves): known secrets verbatim + pattern layer.
+    pub fn redact_text(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        if let Ok(secrets) = self.known_secrets.lock() {
+            for secret in secrets.iter() {
+                if out.contains(secret.as_str()) {
+                    out = out.replace(secret.as_str(), "[redacted]");
+                }
+            }
+        }
+        redact_secret_patterns(&out)
+    }
+
+    pub fn redact_error_text(&self, text: &str) -> String {
+        self.redact_text(text).chars().take(500).collect()
+    }
+
+    fn redact_opt(&self, text: Option<String>) -> Option<String> {
+        text.map(|t| self.redact_error_text(&t))
+    }
+
     /// Record an inference call with full client/user, requested/served model, and pricing_source attribution.
     #[allow(clippy::too_many_arguments)]
     pub fn record_full(
@@ -554,6 +1088,50 @@ impl Ledger {
         turn_type: &str,
         duration_ms: Option<i64>,
         error: Option<&str>,
+    ) {
+        self.record_full_with_ids(
+            client,
+            user,
+            provider_entry,
+            model,
+            requested_model,
+            served_model,
+            key_alias,
+            prompt_tokens,
+            completion_tokens,
+            cost_override_usd,
+            pricing_source,
+            status,
+            turn_type,
+            duration_ms,
+            error,
+            None,
+            None,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_full_with_ids(
+        &self,
+        client: &str,
+        user: &str,
+        provider_entry: &str,
+        model: &str,
+        requested_model: Option<&str>,
+        served_model: Option<&str>,
+        key_alias: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cost_override_usd: Option<f64>,
+        pricing_source: &str,
+        status: &str,
+        turn_type: &str,
+        duration_ms: Option<i64>,
+        error: Option<&str>,
+        request_id: Option<&str>,
+        task_id: Option<&str>,
+        run_id: Option<&str>,
     ) {
         let prov = provider_entry.to_lowercase();
         let now = Utc::now().timestamp();
@@ -594,8 +1172,8 @@ impl Ledger {
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute(
                 "INSERT INTO ai_usage_ledger
-                 (timestamp, client, user, provider, key_alias, model, requested_model, served_model, prompt_tokens, completion_tokens, total_tokens, cost_usd, pricing_source, status, turn_type, duration_ms, error)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                 (timestamp, client, user, provider, key_alias, model, requested_model, served_model, prompt_tokens, completion_tokens, total_tokens, cost_usd, pricing_source, status, turn_type, duration_ms, error, request_id, task_id, run_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                 params![
                     now,
                     client,
@@ -613,7 +1191,10 @@ impl Ledger {
                     status,
                     turn_type,
                     duration_ms,
-                    error.map(|e| e.chars().take(500).collect::<String>())
+                    error.map(|e| self.redact_error_text(e)),
+                    request_id,
+                    task_id,
+                    run_id
                 ],
             );
         }
@@ -649,80 +1230,601 @@ impl Ledger {
         );
     }
 
+    pub fn router_state_snapshot(&self) -> RouterState {
+        let mut state = RouterState::default();
+        let Ok(conn) = self.conn.lock() else {
+            return state;
+        };
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT provider_entry, cooldown_until_unix, consecutive_failures, last_error, last_status FROM provider_health",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    EntryHealth {
+                        cooldown_until_unix: r.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as u64),
+                        consecutive_failures: r.get::<_, i64>(2)?.max(0) as u32,
+                        last_error: r.get(3)?,
+                        last_status: r.get::<_, Option<i64>>(4)?.map(|v| v.clamp(0, u16::MAX as i64) as u16),
+                    },
+                ))
+            }) {
+                for (entry, mut health) in rows.flatten() {
+                    health.last_error = self.redact_opt(health.last_error);
+                    state.entries.insert(entry, health);
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT provider_entry, key_alias, cooldown_until_unix, consecutive_failures, last_error, last_status FROM key_health",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    format!("{}:{}", r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                    EntryHealth {
+                        cooldown_until_unix: r.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as u64),
+                        consecutive_failures: r.get::<_, i64>(3)?.max(0) as u32,
+                        last_error: r.get(4)?,
+                        last_status: r.get::<_, Option<i64>>(5)?.map(|v| v.clamp(0, u16::MAX as i64) as u16),
+                    },
+                ))
+            }) {
+                for (key, mut health) in rows.flatten() {
+                    health.last_error = self.redact_opt(health.last_error);
+                    state.keys.insert(key, health);
+                }
+            }
+        }
+        state
+    }
+
+    /// Whether the legacy state.json import already landed in this
+    /// ledger. The marker, not the rename, is the once-only record: a
+    /// failed rename must not cause a re-import that clobbers newer
+    /// sqlite health on the next boot.
+    pub fn legacy_state_imported(&self) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT COUNT(*) FROM router_state_imports WHERE marker = ?1",
+            params![crate::health::LEGACY_STATE_IMPORT_MARKER],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|count| count > 0)
+        .unwrap_or(false)
+    }
+
+    pub fn import_router_state(&self, state: &RouterState) -> Result<()> {
+        self.import_router_state_once(state).map(|_| ())
+    }
+
+    /// Import legacy health and record the marker in the same
+    /// transaction. Returns `false` without touching health rows when
+    /// the marker already exists.
+    pub fn import_router_state_once(&self, state: &RouterState) -> Result<bool> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger lock poisoned"))?;
+        let tx = conn.transaction()?;
+        let now_ms = Utc::now().timestamp_millis();
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO router_state_imports (marker, imported_at_ms) VALUES (?1, ?2)",
+            params![crate::health::LEGACY_STATE_IMPORT_MARKER, now_ms],
+        )?;
+        if inserted == 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+        for (entry, health) in &state.entries {
+            tx.execute(
+                "INSERT INTO provider_health
+                 (provider_entry, cooldown_until_unix, consecutive_failures, last_error, last_status, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(provider_entry) DO UPDATE SET
+                   cooldown_until_unix = excluded.cooldown_until_unix,
+                   consecutive_failures = excluded.consecutive_failures,
+                   last_error = excluded.last_error,
+                   last_status = excluded.last_status,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    entry,
+                    health.cooldown_until_unix.map(|v| v as i64),
+                    health.consecutive_failures as i64,
+                    self.redact_opt(health.last_error.clone()),
+                    health.last_status.map(|v| v as i64),
+                    now_ms
+                ],
+            )?;
+        }
+        for (key_id, health) in &state.keys {
+            let Some((entry, alias)) = key_id.split_once(':') else {
+                return Err(anyhow::anyhow!(
+                    "invalid key health id '{}': expected entry:alias",
+                    key_id
+                ));
+            };
+            tx.execute(
+                "INSERT INTO key_health
+                 (provider_entry, key_alias, cooldown_until_unix, consecutive_failures, last_error, last_status, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(provider_entry, key_alias) DO UPDATE SET
+                   cooldown_until_unix = excluded.cooldown_until_unix,
+                   consecutive_failures = excluded.consecutive_failures,
+                   last_error = excluded.last_error,
+                   last_status = excluded.last_status,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    entry,
+                    alias,
+                    health.cooldown_until_unix.map(|v| v as i64),
+                    health.consecutive_failures as i64,
+                    self.redact_opt(health.last_error.clone()),
+                    health.last_status.map(|v| v as i64),
+                    now_ms
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn provider_health(&self, provider_entry: &str) -> Option<EntryHealth> {
+        let conn = self.conn.lock().ok()?;
+        let health = conn.query_row(
+            "SELECT cooldown_until_unix, consecutive_failures, last_error, last_status FROM provider_health WHERE provider_entry = ?1",
+            params![provider_entry],
+            |r| {
+                Ok(EntryHealth {
+                    cooldown_until_unix: r.get::<_, Option<i64>>(0)?.map(|v| v.max(0) as u64),
+                    consecutive_failures: r.get::<_, i64>(1)?.max(0) as u32,
+                    last_error: r.get(2)?,
+                    last_status: r.get::<_, Option<i64>>(3)?.map(|v| v.clamp(0, u16::MAX as i64) as u16),
+                })
+            },
+        )
+        .ok();
+        health.map(|mut h| {
+            h.last_error = self.redact_opt(h.last_error);
+            h
+        })
+    }
+
+    pub fn is_provider_available(&self, provider_entry: &str, now_unix: u64) -> bool {
+        self.provider_health(provider_entry)
+            .and_then(|h| h.cooldown_until_unix)
+            .map(|until| now_unix >= until)
+            .unwrap_or(true)
+    }
+
+    pub fn remaining_provider_cooldown_secs(&self, provider_entry: &str, now_unix: u64) -> u64 {
+        self.provider_health(provider_entry)
+            .and_then(|h| h.cooldown_until_unix)
+            .filter(|until| *until > now_unix)
+            .map(|until| until - now_unix)
+            .unwrap_or(0)
+    }
+
+    pub fn is_key_cooling_down(&self, provider_entry: &str, key_alias: &str) -> bool {
+        let now = Utc::now().timestamp().max(0) as u64;
+        self.key_cooldown_until(provider_entry, key_alias)
+            .map(|until| now < until)
+            .unwrap_or(false)
+    }
+
+    pub fn key_cooldown_until(&self, provider_entry: &str, key_alias: &str) -> Option<u64> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT cooldown_until_unix FROM key_health WHERE provider_entry = ?1 AND key_alias = ?2",
+            params![provider_entry, key_alias],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
+        .map(|v| v.max(0) as u64)
+    }
+
+    pub fn record_provider_success(&self, provider_entry: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO provider_health
+                 (provider_entry, cooldown_until_unix, consecutive_failures, last_error, last_status, updated_at_ms)
+                 VALUES (?1, NULL, 0, NULL, 200, ?2)
+                 ON CONFLICT(provider_entry) DO UPDATE SET
+                   cooldown_until_unix = NULL,
+                   consecutive_failures = 0,
+                   last_error = NULL,
+                   last_status = 200,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![provider_entry, Utc::now().timestamp_millis()],
+            );
+        }
+    }
+
+    pub fn record_provider_failure(
+        &self,
+        provider_entry: &str,
+        status: Option<u16>,
+        error: &str,
+        cooldown_secs: u64,
+        now_unix: u64,
+    ) {
+        if let Ok(conn) = self.conn.lock() {
+            let failures: i64 = conn
+                .query_row(
+                    "SELECT consecutive_failures FROM provider_health WHERE provider_entry = ?1",
+                    params![provider_entry],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+                + 1;
+            let multiplier = 2u64.pow((failures.max(1) as u32).min(5));
+            let total_cooldown = cooldown_secs.saturating_mul(multiplier);
+            let until = now_unix.saturating_add(total_cooldown);
+            let _ = conn.execute(
+                "INSERT INTO provider_health
+                 (provider_entry, cooldown_until_unix, consecutive_failures, last_error, last_status, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(provider_entry) DO UPDATE SET
+                   cooldown_until_unix = excluded.cooldown_until_unix,
+                   consecutive_failures = excluded.consecutive_failures,
+                   last_error = excluded.last_error,
+                   last_status = excluded.last_status,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    provider_entry,
+                    until as i64,
+                    failures,
+                    self.redact_error_text(error),
+                    status.map(|v| v as i64),
+                    Utc::now().timestamp_millis()
+                ],
+            );
+            info!(
+                "[health] Entry '{}' cooled down for {}s (failures: {}, status: {:?})",
+                provider_entry, total_cooldown, failures, status
+            );
+        }
+    }
+
+    pub fn record_key_success(&self, provider_entry: &str, key_alias: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO key_health
+                 (provider_entry, key_alias, cooldown_until_unix, consecutive_failures, last_error, last_status, updated_at_ms)
+                 VALUES (?1, ?2, NULL, 0, NULL, 200, ?3)
+                 ON CONFLICT(provider_entry, key_alias) DO UPDATE SET
+                   cooldown_until_unix = NULL,
+                   consecutive_failures = 0,
+                   last_error = NULL,
+                   last_status = 200,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![provider_entry, key_alias, Utc::now().timestamp_millis()],
+            );
+        }
+    }
+
+    pub fn record_key_failure(
+        &self,
+        provider_entry: &str,
+        key_alias: &str,
+        cooldown_secs: u64,
+        error: &str,
+        status: Option<u16>,
+    ) {
+        if let Ok(conn) = self.conn.lock() {
+            let failures: i64 = conn
+                .query_row(
+                    "SELECT consecutive_failures FROM key_health WHERE provider_entry = ?1 AND key_alias = ?2",
+                    params![provider_entry, key_alias],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+                + 1;
+            let exponent = ((failures.max(1) as u32).min(5)).saturating_sub(1);
+            let effective_cooldown = cooldown_secs.saturating_mul(1u64 << exponent);
+            let until = (Utc::now().timestamp().max(0) as u64).saturating_add(effective_cooldown);
+            let _ = conn.execute(
+                "INSERT INTO key_health
+                 (provider_entry, key_alias, cooldown_until_unix, consecutive_failures, last_error, last_status, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(provider_entry, key_alias) DO UPDATE SET
+                   cooldown_until_unix = excluded.cooldown_until_unix,
+                   consecutive_failures = excluded.consecutive_failures,
+                   last_error = excluded.last_error,
+                   last_status = excluded.last_status,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    provider_entry,
+                    key_alias,
+                    until as i64,
+                    failures,
+                    self.redact_error_text(error),
+                    status.map(|v| v as i64),
+                    Utc::now().timestamp_millis()
+                ],
+            );
+            info!(
+                "[health] Key '{}' ({}) cooled down for {}s (failures: {})",
+                key_alias, provider_entry, effective_cooldown, failures
+            );
+        }
+    }
+
+    /// Recorded attempt duration for one inference request, if a
+    /// ledger row exists for it. `None` also when the row predates
+    /// duration recording.
+    pub fn recorded_duration_ms(&self, request_id: &str) -> Option<i64> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT duration_ms FROM ai_usage_ledger WHERE request_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![request_id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
+    }
+
+    /// Row-level ledger query for infra reporting: composed
+    /// filters, newest first, limit capped at 500. Error text is
+    /// redacted through the ledger redactor on read, so rows
+    /// written before a secret was registered still report clean.
+    pub fn query_rows(&self, query: &LedgerQuery) -> LedgerPage {
+        use rusqlite::types::Value;
+        let empty = LedgerPage {
+            total: 0,
+            rows: Vec::new(),
+        };
+        let mut conditions: Vec<String> = Vec::new();
+        let mut params: Vec<Value> = Vec::new();
+        let push_text = |conditions: &mut Vec<String>,
+                             params: &mut Vec<Value>,
+                             clause: &str,
+                             value: &str| {
+            conditions.push(clause.to_string());
+            params.push(Value::Text(value.to_string()));
+        };
+        if let Some(provider) = query.provider.as_deref().filter(|s| !s.trim().is_empty()) {
+            push_text(
+                &mut conditions,
+                &mut params,
+                "provider = ? COLLATE NOCASE",
+                provider.trim(),
+            );
+        }
+        if let Some(entries) = &query.family_entries {
+            if entries.is_empty() {
+                conditions.push("1 = 0".to_string());
+            } else {
+                let marks = vec!["?"; entries.len()].join(", ");
+                conditions.push(format!("provider COLLATE NOCASE IN ({marks})"));
+                for entry in entries {
+                    params.push(Value::Text(entry.clone()));
+                }
+            }
+        }
+        if let Some(model) = query.model.as_deref().filter(|s| !s.trim().is_empty()) {
+            conditions.push(
+                "(model = ? OR requested_model = ? OR served_model = ?)".to_string(),
+            );
+            for _ in 0..3 {
+                params.push(Value::Text(model.trim().to_string()));
+            }
+        }
+        if let Some(status) = query.status.as_deref().filter(|s| !s.trim().is_empty()) {
+            push_text(
+                &mut conditions,
+                &mut params,
+                "status = ? COLLATE NOCASE",
+                status.trim(),
+            );
+        }
+        if let Some(turn_type) = query
+            .turn_type
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            push_text(
+                &mut conditions,
+                &mut params,
+                "turn_type = ? COLLATE NOCASE",
+                turn_type.trim(),
+            );
+        }
+        if let Some(client) = query.client.as_deref().filter(|s| !s.trim().is_empty()) {
+            push_text(
+                &mut conditions,
+                &mut params,
+                "client = ? COLLATE NOCASE",
+                client.trim(),
+            );
+        }
+        if let Some(since) = query.since {
+            conditions.push("timestamp >= ?".to_string());
+            params.push(Value::Integer(since));
+        }
+        if let Some(until) = query.until {
+            conditions.push("timestamp <= ?".to_string());
+            params.push(Value::Integer(until));
+        }
+        if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let escaped = q
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("%{escaped}%");
+            conditions.push(
+                "(model COLLATE NOCASE LIKE ? ESCAPE '\\' \
+                  OR requested_model COLLATE NOCASE LIKE ? ESCAPE '\\' \
+                  OR served_model COLLATE NOCASE LIKE ? ESCAPE '\\' \
+                  OR client COLLATE NOCASE LIKE ? ESCAPE '\\' \
+                  OR user COLLATE NOCASE LIKE ? ESCAPE '\\' \
+                  OR provider COLLATE NOCASE LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+            for _ in 0..6 {
+                params.push(Value::Text(pattern.clone()));
+            }
+        }
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conditions.join(" AND "))
+        };
+        let Ok(conn) = self.conn.lock() else {
+            return empty;
+        };
+        let total: u64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM ai_usage_ledger{where_clause}"),
+                rusqlite::params_from_iter(params.iter()),
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n.max(0) as u64)
+            .unwrap_or(0);
+        let limit = query.limit.clamp(1, 500) as i64;
+        let offset = query.offset.min(i64::MAX as usize) as i64;
+        let mut page_params = params.clone();
+        page_params.push(Value::Integer(limit));
+        page_params.push(Value::Integer(offset));
+        let sql = format!(
+            "SELECT id, timestamp, client, user, provider, key_alias, model, \
+                    requested_model, served_model, prompt_tokens, completion_tokens, \
+                    total_tokens, cost_usd, pricing_source, status, turn_type, \
+                    duration_ms, error, request_id, task_id, run_id \
+             FROM ai_usage_ledger{where_clause} \
+             ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?"
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return LedgerPage {
+                total,
+                rows: Vec::new(),
+            };
+        };
+        let rows = stmt.query_map(rusqlite::params_from_iter(page_params.iter()), |r| {
+            let provider_entry: String = r.get(4)?;
+            Ok(LedgerRow {
+                id: r.get(0)?,
+                timestamp: r.get(1)?,
+                client: r.get(2)?,
+                user: r.get(3)?,
+                family: family_from_entry_name(&provider_entry),
+                provider_entry,
+                key_alias: r.get(5)?,
+                model: r.get(6)?,
+                requested_model: r.get(7)?,
+                served_model: r.get(8)?,
+                prompt_tokens: r.get::<_, i64>(9)?.max(0) as u64,
+                completion_tokens: r.get::<_, i64>(10)?.max(0) as u64,
+                total_tokens: r.get::<_, i64>(11)?.max(0) as u64,
+                cost_usd: r.get(12)?,
+                pricing_source: r.get(13)?,
+                status: r.get(14)?,
+                turn_type: r.get(15)?,
+                duration_ms: r.get(16)?,
+                error: r.get(17)?,
+                request_id: r.get(18)?,
+                task_id: r.get(19)?,
+                run_id: r.get(20)?,
+            })
+        });
+        let mut out: Vec<LedgerRow> = match rows {
+            Ok(iter) => iter.flatten().collect(),
+            Err(_) => Vec::new(),
+        };
+        for row in &mut out {
+            row.error = self.redact_opt(row.error.take());
+        }
+        LedgerPage { total, rows: out }
+    }
+
+    pub fn quota_snapshot(&self, provider: &str) -> QuotaSnapshot {
+        let prov = provider.to_lowercase();
+        let mut snapshot = QuotaSnapshot {
+            provider: prov.clone(),
+            daily_token_cap: 0,
+            daily_request_cap: 0,
+            monthly_token_cap: 0,
+            daily_tokens_used: 0,
+            daily_requests_used: 0,
+            monthly_tokens_used: 0,
+            paused: false,
+            cooldown_until_unix: None,
+        };
+        let Ok(conn) = self.conn.lock() else {
+            return snapshot;
+        };
+        if let Ok((daily_tokens, daily_requests, monthly_tokens, paused, cooldown_until)) = conn.query_row(
+            "SELECT daily_tokens, daily_requests, monthly_tokens, paused, cooldown_until FROM ai_quotas WHERE provider = ?1",
+            params![prov],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)),
+        ) {
+            snapshot.daily_token_cap = daily_tokens.max(0) as u64;
+            snapshot.daily_request_cap = daily_requests.max(0) as u64;
+            snapshot.monthly_token_cap = monthly_tokens.max(0) as u64;
+            snapshot.paused = paused == 1;
+            if cooldown_until > 0 {
+                snapshot.cooldown_until_unix = Some(cooldown_until as u64);
+            }
+        }
+        if let Ok(health_until) = conn.query_row(
+            "SELECT cooldown_until_unix FROM provider_health WHERE provider_entry = ?1",
+            params![provider],
+            |r| r.get::<_, Option<i64>>(0),
+        ) {
+            if let Some(until) = health_until.filter(|v| *v > 0).map(|v| v as u64) {
+                snapshot.cooldown_until_unix = Some(
+                    snapshot
+                        .cooldown_until_unix
+                        .map(|existing| existing.max(until))
+                        .unwrap_or(until),
+                );
+            }
+        }
+        let day_start = start_of_utc_day();
+        let month_start = start_of_utc_month();
+        if let Ok((requests, tokens)) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(total_tokens), 0) FROM ai_usage_ledger WHERE provider = ?1 AND timestamp >= ?2",
+            params![prov, day_start],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        ) {
+            snapshot.daily_requests_used = requests.max(0) as u64;
+            snapshot.daily_tokens_used = tokens.max(0) as u64;
+        }
+        if let Ok(tokens) = conn.query_row(
+            "SELECT COALESCE(SUM(total_tokens), 0) FROM ai_usage_ledger WHERE provider = ?1 AND timestamp >= ?2",
+            params![prov, month_start],
+            |r| r.get::<_, i64>(0),
+        ) {
+            snapshot.monthly_tokens_used = tokens.max(0) as u64;
+        }
+        snapshot
+    }
+
     /// Check whether a provider is eligible for rotation based on pause, cooldown, daily/monthly quotas.
     pub fn available_for_rotation(&self, provider: &str) -> bool {
         let prov = provider.to_lowercase();
         if prov == "ollama" || prov.starts_with("local-ollama") {
             return true;
         }
-
-        let conn = match self.conn.lock() {
-            Ok(c) => c,
-            Err(_) => return true,
-        };
-
-        let quota_row: Option<(i64, i64, i64, i64, i64)> = conn
-            .query_row(
-                "SELECT daily_tokens, daily_requests, monthly_tokens, paused, cooldown_until FROM ai_quotas WHERE provider = ?1",
-                params![prov],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .ok();
-
-        let Some((daily_tok_limit, daily_req_limit, monthly_tok_limit, paused, cooldown_until)) = quota_row else {
-            return true;
-        };
-
-        if paused == 1 {
+        let snapshot = self.quota_snapshot(provider);
+        if snapshot.paused || snapshot.is_cooling_down(Utc::now().timestamp().max(0) as u64) {
             return false;
         }
-
-        let now = Utc::now().timestamp();
-        if cooldown_until > now {
+        if snapshot.daily_token_cap > 0 && snapshot.daily_tokens_used >= snapshot.daily_token_cap {
             return false;
         }
-
-        let day_start = start_of_utc_day();
-        if daily_tok_limit > 0 {
-            let used: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(SUM(total_tokens), 0) FROM ai_usage_ledger WHERE provider = ?1 AND timestamp >= ?2",
-                    params![prov, day_start],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            if used >= daily_tok_limit {
-                return false;
-            }
+        if snapshot.daily_request_cap > 0
+            && snapshot.daily_requests_used >= snapshot.daily_request_cap
+        {
+            return false;
         }
-
-        if daily_req_limit > 0 {
-            let reqs: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM ai_usage_ledger WHERE provider = ?1 AND timestamp >= ?2",
-                    params![prov, day_start],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            if reqs >= daily_req_limit {
-                return false;
-            }
+        if snapshot.monthly_token_cap > 0
+            && snapshot.monthly_tokens_used >= snapshot.monthly_token_cap
+        {
+            return false;
         }
-
-        if monthly_tok_limit > 0 {
-            let month_start = start_of_utc_month();
-            let used: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(SUM(total_tokens), 0) FROM ai_usage_ledger WHERE provider = ?1 AND timestamp >= ?2",
-                    params![prov, month_start],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            if used >= monthly_tok_limit {
-                return false;
-            }
-        }
-
         true
     }
 
@@ -749,6 +1851,10 @@ impl Ledger {
                 "UPDATE ai_quotas SET cooldown_until = 0 WHERE provider = ?1",
                 params![prov],
             );
+            let _ = conn.execute(
+                "UPDATE provider_health SET cooldown_until_unix = NULL, updated_at_ms = ?2 WHERE provider_entry = ?1",
+                params![provider, Utc::now().timestamp_millis()],
+            );
         }
     }
 
@@ -769,6 +1875,10 @@ impl Ledger {
             let _ = conn.execute(
                 "UPDATE ai_quotas SET paused = 0, cooldown_until = 0 WHERE provider = ?1",
                 params![prov],
+            );
+            let _ = conn.execute(
+                "UPDATE provider_health SET cooldown_until_unix = NULL, updated_at_ms = ?2 WHERE provider_entry = ?1",
+                params![provider, Utc::now().timestamp_millis()],
             );
         }
     }
@@ -827,14 +1937,30 @@ impl Ledger {
 
         let rows: Vec<(String, i64, i64, i64, i64, f64, i64)> = if let Some(p) = provider_filter {
             stmt.query_map(params![day_start, p.to_lowercase()], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
             })
             .ok()
             .map(|it| it.flatten().collect())
             .unwrap_or_default()
         } else {
             stmt.query_map(params![day_start], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
             })
             .ok()
             .map(|it| it.flatten().collect())
@@ -851,6 +1977,16 @@ impl Ledger {
                     )
                     .unwrap_or((0, 0, 0, 0));
 
+                let health_cd_until: i64 = conn
+                    .query_row(
+                        "SELECT cooldown_until_unix FROM provider_health WHERE provider_entry = ?1",
+                        params![prov],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                let cd_until = cd_until.max(health_cd_until);
                 let pct_tokens = if tok_q > 0 {
                     Some(((t_tok as f64 / tok_q as f64) * 1000.0).round() / 10.0)
                 } else {
@@ -950,7 +2086,18 @@ impl Ledger {
                     )
                     .ok();
                 let has_db_row = q_row.is_some();
-                let (tok_q, req_q, month_q, paused, cd_until) = q_row.unwrap_or((0, 0, 0, 0, 0));
+                let (tok_q, req_q, month_q, paused, quota_cd_until) =
+                    q_row.unwrap_or((0, 0, 0, 0, 0));
+                let health_cd_until: i64 = conn
+                    .query_row(
+                        "SELECT cooldown_until_unix FROM provider_health WHERE provider_entry = ?1",
+                        params![prov_name],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                let cd_until = quota_cd_until.max(health_cd_until);
 
                 let (daily_reqs, daily_toks): (i64, i64) = conn
                     .query_row(
@@ -1173,13 +2320,16 @@ impl Ledger {
                     && served_model_opt.is_some()
                     && req_label != srv_label;
 
-                let pair = stats.by_model.entry(pair_key).or_insert_with(|| ModelPairSummary {
-                    requested_model: req_label.clone(),
-                    served_model: srv_label.clone(),
-                    provider: provider.clone(),
-                    pricing_source: pricing_source.clone(),
-                    ..Default::default()
-                });
+                let pair = stats
+                    .by_model
+                    .entry(pair_key)
+                    .or_insert_with(|| ModelPairSummary {
+                        requested_model: req_label.clone(),
+                        served_model: srv_label.clone(),
+                        provider: provider.clone(),
+                        pricing_source: pricing_source.clone(),
+                        ..Default::default()
+                    });
                 pair.provider = provider;
                 pair.total_calls += 1;
                 if is_success {
@@ -1421,9 +2571,19 @@ mod tests {
 
         let caller = stats.by_caller.get("discord:729398719027478638").unwrap();
         assert_eq!(caller.total_calls, 2);
-        assert_eq!(caller.by_turn_type.get("agent_step").unwrap().total_calls, 1);
+        assert_eq!(
+            caller.by_turn_type.get("agent_step").unwrap().total_calls,
+            1
+        );
         assert_eq!(caller.by_turn_type.get("http_chat").unwrap().total_calls, 1);
-        assert_eq!(caller.by_model.get("vendor/acme-paid-x").unwrap().total_calls, 2);
+        assert_eq!(
+            caller
+                .by_model
+                .get("vendor/acme-paid-x")
+                .unwrap()
+                .total_calls,
+            2
+        );
 
         // Sum of by_model costs == sum of by_caller costs == totals
         let sum_model: f64 = stats.by_model.values().map(|v| v.estimated_cost_usd).sum();
@@ -1637,9 +2797,9 @@ mod tests {
             )
             .unwrap();
             for (i, (model, toks, cost)) in [
-                ("liquid/lfm-3-1.7b:free", 150i64, 0.0f64),
-                ("openai/gpt-oss-20b", 5720, 0.0006107),
-                ("gemini-2.5-flash", 300, 0.0002),
+                ("vendor/acme-free-x:free", 150i64, 0.0f64),
+                ("vendor/acme-paid-x", 5720, 0.0006107),
+                ("acme-chat-x", 300, 0.0002),
             ]
             .iter()
             .enumerate()
@@ -1690,9 +2850,9 @@ mod tests {
             .collect();
         assert_eq!(rows.len(), 3);
         for (model, (req, srv, psrc)) in [
-            "liquid/lfm-3-1.7b:free",
-            "openai/gpt-oss-20b",
-            "gemini-2.5-flash",
+            "vendor/acme-free-x:free",
+            "vendor/acme-paid-x",
+            "acme-chat-x",
         ]
         .iter()
         .zip(rows.iter())
@@ -1791,5 +2951,305 @@ mod tests {
             "harness_default (config.rs::default_quota_caps)"
         );
         assert_eq!(statuses[1].request_quota, 200);
+    }
+    #[test]
+    fn test_health_persistence_import_and_concurrent_updates() {
+        let dir = std::env::temp_dir().join(format!(
+            "harness-ledger-health-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ledger.sqlite3");
+        let state_path = dir.join("state.json");
+        std::fs::write(
+            &state_path,
+            r#"{"entries":{"groq":{"cooldown_until_unix":9999999999,"consecutive_failures":2,"last_error":"old","last_status":429}},"keys":{"groq:key-a":{"cooldown_until_unix":9999999999,"consecutive_failures":1,"last_error":"old","last_status":429}}}"#,
+        )
+        .unwrap();
+
+        {
+            let ledger = Ledger::open(Some(&db)).unwrap();
+            let migrated =
+                crate::health::import_state_json_if_present(&ledger, &state_path).unwrap();
+            assert!(migrated.is_some());
+            assert!(!state_path.exists());
+            assert!(migrated.unwrap().exists());
+            assert_eq!(
+                ledger.provider_health("groq").unwrap().consecutive_failures,
+                2
+            );
+            assert!(ledger.is_key_cooling_down("groq", "key-a"));
+
+            // Concurrent failure updates must not lose increments.
+            let mut handles = Vec::new();
+            for _ in 0..16 {
+                let clone = ledger.clone();
+                handles.push(std::thread::spawn(move || {
+                    clone.record_key_failure("groq", "key-b", 1, "boom", Some(500));
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            let snapshot = ledger.router_state_snapshot();
+            assert_eq!(snapshot.keys["groq:key-b"].consecutive_failures, 16);
+
+            ledger.record_full_with_ids(
+                "test",
+                "local",
+                "groq",
+                "model",
+                Some("model"),
+                Some("model"),
+                "key-a",
+                10,
+                5,
+                Some(0.0),
+                "unknown",
+                "success",
+                "http_chat",
+                Some(1),
+                None,
+                Some("req-1"),
+                Some("task-1"),
+                Some("run-1"),
+            );
+        }
+
+        let reopened = Ledger::open(Some(&db)).unwrap();
+        assert_eq!(
+            reopened
+                .provider_health("groq")
+                .unwrap()
+                .consecutive_failures,
+            2
+        );
+        let conn = reopened.conn.lock().unwrap();
+        let ids: (Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT request_id, task_id, run_id FROM ai_usage_ledger WHERE request_id = 'req-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            ids,
+            (
+                Some("req-1".to_string()),
+                Some("task-1".to_string()),
+                Some("run-1".to_string())
+            )
+        );
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn secret_shaped_errors_do_not_persist_or_replay() {
+        // M3: known secret + pattern shapes redacted at record time
+        // in the ledger error column and health last_error, and on
+        // snapshot/provider_health replay.
+        let ledger = Ledger::open(Some(std::path::Path::new(":memory:"))).unwrap();
+        let known = "known-secret-value-12345";
+        ledger.set_known_secrets(vec![known.to_string()]);
+        let raw = format!(
+            "401 unauthorized: key {known} rejected; Authorization: Bearer abcdefgh12345678; api_key=zzz999888777"
+        );
+        ledger.record_full(
+            "cli",
+            "local",
+            "groq",
+            "m",
+            Some("m"),
+            None,
+            "key-a",
+            0,
+            0,
+            Some(0.0),
+            "unknown",
+            "error",
+            "chat",
+            Some(1),
+            Some(&raw),
+        );
+        ledger.record_provider_failure("groq", Some(401), &raw, 60, 1_700_000_000);
+        ledger.record_key_failure("groq", "key-a", 60, &raw, Some(401));
+
+        let conn = ledger.conn.lock().unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT error FROM ai_usage_ledger ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(conn);
+        for secret in [known, "abcdefgh12345678", "zzz999888777"] {
+            assert!(
+                !stored.contains(secret),
+                "ledger error leaked {secret}: {stored}"
+            );
+        }
+        assert!(stored.contains("[redacted]"));
+
+        let health = ledger.provider_health("groq").unwrap();
+        let last_error = health.last_error.unwrap();
+        assert!(!last_error.contains(known), "{last_error}");
+
+        let snapshot = ledger.router_state_snapshot();
+        let snap_error = snapshot.entries["groq"].last_error.clone().unwrap();
+        assert!(!snap_error.contains(known), "{snap_error}");
+        let key_error = snapshot.keys["groq:key-a"].last_error.clone().unwrap();
+        assert!(!key_error.contains(known), "{key_error}");
+
+        // 502/warn path uses the same funnel, capped.
+        let long = format!("{} {}", known, "x".repeat(2000));
+        let redacted = ledger.redact_error_text(&long);
+        assert!(!redacted.contains(known));
+        assert!(redacted.chars().count() <= 500);
+    }
+
+    #[test]
+    fn redact_secret_patterns_json_basic_userinfo_query() {
+        // Re-review M3 gaps, dummy secrets only.
+        let dummy = "dummy-secret-value-123456";
+        for raw in [
+            format!(r#"{{"api_key":"{dummy}"}}"#),
+            format!(r#"{{"apiKey": "{dummy}"}}"#),
+            format!(r#"{{"accessToken":"{dummy}","other":"visible"}}"#),
+            format!(r#"{{"token":"{dummy}"}}"#),
+            format!(r#"{{"password":"{dummy}"}}"#),
+            format!("Authorization: Basic {dummy}"),
+            format!("authorization:basic {dummy}"),
+            format!(r#"{{"Authorization":"Basic {dummy}"}}"#),
+            format!("GET https://user:{dummy}@example.test/path failed"),
+            format!("https://{dummy}@example.test/repo.git"),
+            format!("https://example.test/v1?key={dummy}&page=2"),
+            format!("https://example.test/v1?page=2&key={dummy}"),
+            format!("https://example.test/v1?auth={dummy}"),
+        ] {
+            let out = redact_secret_patterns(&raw);
+            assert!(!out.contains(dummy), "{raw} -> {out}");
+            assert!(out.contains("[redacted]"), "{raw} -> {out}");
+        }
+        // Structure survives: keys, scheme, host, other params.
+        let out = redact_secret_patterns(&format!(
+            r#"{{"api_key":"{dummy}","model":"visible-model"}} Authorization: Basic {dummy} https://user:{dummy}@example.test/p?key={dummy}&page=2"#
+        ));
+        assert!(out.contains(r#""api_key":"[redacted]""#), "{out}");
+        assert!(out.contains("visible-model"), "{out}");
+        assert!(out.contains("Authorization: Basic [redacted]"), "{out}");
+        assert!(
+            out.contains("https://user:[redacted]@example.test/p"),
+            "{out}"
+        );
+        assert!(out.contains("page=2"), "{out}");
+    }
+
+    #[test]
+    fn redact_secret_patterns_benign_controls_stay() {
+        for raw in [
+            r#"{"name":"visible-value","model":"some-model"}"#,
+            "basic authentication is enabled for this endpoint",
+            "https://example.test/path?query=visible&page=2",
+            "https://example.test/users/someone@example.test",
+            "monkey=banana tokenizer: enabled secretary: visible",
+            "the token count is 12345 tokens",
+        ] {
+            let out = redact_secret_patterns(raw);
+            assert_eq!(out, raw, "benign text changed");
+        }
+    }
+
+    #[test]
+    fn redact_secret_patterns_shapes() {
+        let out = redact_secret_patterns(
+            "sk-abcdefgh12345678 ghp_abcdefgh1234567890 token: abcdefgh1234 normal words stay",
+        );
+        assert!(!out.contains("abcdefgh12345678"), "{out}");
+        assert!(!out.contains("abcdefgh1234567890"), "{out}");
+        assert!(!out.contains("abcdefgh1234"), "{out}");
+        assert!(out.contains("normal words stay"), "{out}");
+    }
+
+
+
+    #[test]
+    fn query_rows_filters_paging_and_redaction() {
+        let ledger = Ledger::open(Some(Path::new(":memory:"))).unwrap();
+        ledger.set_known_secrets(vec!["supersecretvalue123".to_string()]);
+        {
+            let conn = ledger.conn.lock().unwrap();
+            let rows = [
+                (1000, "web", "oz", "gemini", "gemini_key", "flash-x", "success", "agent_step", None),
+                (2000, "http", "anon", "gemini-2", "gemini-2_key", "flash-x", "error_failover", "http_chat",
+                 Some("boom supersecretvalue123 Bearer abcdefghijklmnop")),
+                (3000, "web", "oz", "nvidia-qwen", "nvidia_key", "qwen-x", "success", "agent_step", None),
+                (4000, "cli", "oz", "groq", "groq_key", "llama-x", "success", "http_chat", None),
+            ];
+            for (ts, client, user, provider, key, model, status, turn, error) in rows {
+                conn.execute(
+                    "INSERT INTO ai_usage_ledger (timestamp, client, user, provider, key_alias, model, requested_model, served_model, prompt_tokens, completion_tokens, total_tokens, cost_usd, pricing_source, status, turn_type, duration_ms, error, request_id, task_id, run_id) VALUES (?1,?2,?3,?4,?5,?6,?6,?6,10,5,15,0.01,'advertised',?7,?8,100,?9,'req-1','task-1','run-1')",
+                    params![ts, client, user, provider, key, model, status, turn, error],
+                )
+                .unwrap();
+            }
+        }
+        // Newest first, total before paging.
+        let page = ledger.query_rows(&LedgerQuery::default());
+        assert_eq!(page.total, 4);
+        assert_eq!(
+            page.rows.iter().map(|r| r.timestamp).collect::<Vec<_>>(),
+            vec![4000, 3000, 2000, 1000]
+        );
+        assert_eq!(page.rows[2].family, "gemini");
+        assert_eq!(page.rows[2].provider_entry, "gemini-2");
+        assert_eq!(page.rows[2].key_alias, "gemini-2_key");
+        assert_eq!(page.rows[2].request_id.as_deref(), Some("req-1"));
+        // Error redacted on read (row was inserted raw).
+        let error = page.rows[2].error.clone().unwrap();
+        assert!(!error.contains("supersecretvalue123"), "{error}");
+        assert!(!error.contains("abcdefghijklmnop"), "{error}");
+        assert!(error.contains("[redacted]"), "{error}");
+        // Paging.
+        let page = ledger.query_rows(&LedgerQuery {
+            limit: 2,
+            offset: 2,
+            ..LedgerQuery::default()
+        });
+        assert_eq!(page.total, 4);
+        assert_eq!(
+            page.rows.iter().map(|r| r.timestamp).collect::<Vec<_>>(),
+            vec![2000, 1000]
+        );
+        // Provider / family entries / empty family.
+        let q = |query: LedgerQuery| ledger.query_rows(&query).total;
+        assert_eq!(q(LedgerQuery { provider: Some("gemini-2".into()), ..Default::default() }), 1);
+        assert_eq!(q(LedgerQuery {
+            family_entries: Some(vec!["gemini".into(), "gemini-2".into()]),
+            ..Default::default()
+        }), 2);
+        assert_eq!(q(LedgerQuery { family_entries: Some(vec![]), ..Default::default() }), 0);
+        // Model / status / turn_type / client.
+        assert_eq!(q(LedgerQuery { model: Some("flash-x".into()), ..Default::default() }), 2);
+        assert_eq!(q(LedgerQuery { status: Some("error_failover".into()), ..Default::default() }), 1);
+        assert_eq!(q(LedgerQuery { turn_type: Some("http_chat".into()), ..Default::default() }), 2);
+        assert_eq!(q(LedgerQuery { client: Some("web".into()), ..Default::default() }), 2);
+        // Since/until inclusive.
+        assert_eq!(q(LedgerQuery { since: Some(2000), until: Some(3000), ..Default::default() }), 2);
+        assert_eq!(q(LedgerQuery { since: Some(4001), ..Default::default() }), 0);
+        // q substring across model/client/user/entry, case-insensitive,
+        // LIKE wildcards escaped.
+        assert_eq!(q(LedgerQuery { q: Some("QWEN".into()), ..Default::default() }), 1);
+        assert_eq!(q(LedgerQuery { q: Some("oz".into()), ..Default::default() }), 3);
+        assert_eq!(q(LedgerQuery { q: Some("gemini".into()), ..Default::default() }), 2);
+        assert_eq!(q(LedgerQuery { q: Some("%".into()), ..Default::default() }), 0);
+        // Filters compose.
+        assert_eq!(q(LedgerQuery {
+            family_entries: Some(vec!["gemini".into(), "gemini-2".into()]),
+            status: Some("success".into()),
+            ..Default::default()
+        }), 1);
     }
 }

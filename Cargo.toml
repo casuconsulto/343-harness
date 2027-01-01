@@ -3,6 +3,7 @@ members = [
     "crates/agy-session",
     "crates/router",
     "crates/tools",
+    "crates/kernel",
     "crates/harness-cli",
 ]
 resolver = "2"

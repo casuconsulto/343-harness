@@ -122,6 +122,7 @@ pub fn import_agy_session(
                         id: call_id,
                         name: name.to_string(),
                         arguments_json: args,
+                        thought_signature: None,
                     });
                 }
             }

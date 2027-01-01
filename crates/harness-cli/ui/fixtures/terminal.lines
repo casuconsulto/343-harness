@@ -1,0 +1,17 @@
+# terminal — GENERATED PROOF INSTANCE, not a shipped view (spec §9.1).
+# this file is the description output a view-author task would emit
+# when oz says "build me a terminal view": component lines in the
+# generation format (views/shared/vocabulary.js), registered like
+# any view, patchable like any view. it is never embedded in the
+# binary and never pre-registered. keys in the generated bundle:
+# j/k navigate, enter inspect, a approve, d deny, m message,
+# c cancel, / filter, t tree toggle — approval keys still require
+# the deliberate confirm step (§10); a/d only choose the option.
+view terminal title="terminal / log" capabilities=read,command,approve
+surface queue component=approval-queue title="approval queue" bind=approvals
+surface runs component=run-list title="runs" bind=runs
+surface tree component=task-tree title="task tree" bind=tasks
+surface log component=event-log title="event log" bind=events
+surface pane component=terminal-pane title="run terminal" bind=events
+input compose component=message-box title="message" bind=runs
+layout main=log rail=queue,runs,tree

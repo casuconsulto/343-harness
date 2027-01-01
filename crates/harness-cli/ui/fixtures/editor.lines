@@ -1,0 +1,16 @@
+# editor — GENERATED PROOF INSTANCE, not a shipped view (spec §9,
+# §13 step 6). vscode/codex-shaped: layout and affordances, not a
+# full editor — edits go through tasks like everything else (§2).
+# code:file-tree is the sandboxed escape hatch (§6.3): the catalog
+# has no file-tree, so generation proposes one as a code component
+# that must re-earn honesty/accessibility, or as a vocabulary
+# accretion patch (§16.8). everything else composes the catalog.
+view editor title="editor-shaped view" capabilities=read,command,approve
+surface files component=code:file-tree title="files" bind=artifacts
+surface diff component=diff-viewer title="diff" bind=artifacts
+surface artifact component=artifact-viewer title="artifact" bind=artifacts
+surface pane component=terminal-pane title="terminal" bind=events
+surface queue component=approval-queue title="approval queue" bind=approvals
+surface thread component=chat-thread title="conversation" bind=messages
+input compose component=message-box title="message" bind=runs
+layout main=diff rail=files,queue,thread

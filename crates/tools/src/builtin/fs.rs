@@ -1,4 +1,8 @@
 use crate::definition::{Tool, ToolExecutionResult};
+use crate::path_safety::{
+    canonical_workspace, is_secret_like_path, resolve_tool_path, resolved_path_is_secret_like,
+    HardlinkSecretFilter,
+};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::fs;
@@ -11,6 +15,10 @@ pub struct ReadFileTool;
 impl Tool for ReadFileTool {
     fn name(&self) -> &str {
         "read_file"
+    }
+
+    fn risk_class(&self) -> Option<&'static str> {
+        Some("read")
     }
 
     fn description(&self) -> &str {
@@ -47,10 +55,18 @@ impl Tool for ReadFileTool {
 
         let lines: Vec<&str> = content.lines().collect();
         let start = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-        let end = args.get("end_line").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(lines.len());
+        let end = args
+            .get("end_line")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(lines.len());
 
         if start > lines.len() {
-            return ToolExecutionResult::success(format!("File has {} lines. Line {} is beyond EOF.", lines.len(), start));
+            return ToolExecutionResult::success(format!(
+                "File has {} lines. Line {} is beyond EOF.",
+                lines.len(),
+                start
+            ));
         }
 
         let slice_start = start.saturating_sub(1);
@@ -71,6 +87,10 @@ pub struct WriteFileTool;
 impl Tool for WriteFileTool {
     fn name(&self) -> &str {
         "write_file"
+    }
+
+    fn risk_class(&self) -> Option<&'static str> {
+        Some("workspace_write")
     }
 
     fn description(&self) -> &str {
@@ -109,7 +129,11 @@ impl Tool for WriteFileTool {
             return ToolExecutionResult::error(format!("Failed to write file: {}", e));
         }
 
-        ToolExecutionResult::success(format!("Successfully wrote {} bytes to {:?}", content.len(), resolved))
+        ToolExecutionResult::success(format!(
+            "Successfully wrote {} bytes to {:?}",
+            content.len(),
+            resolved
+        ))
     }
 }
 
@@ -119,6 +143,10 @@ pub struct PatchFileTool;
 impl Tool for PatchFileTool {
     fn name(&self) -> &str {
         "patch_file"
+    }
+
+    fn risk_class(&self) -> Option<&'static str> {
+        Some("workspace_write")
     }
 
     fn description(&self) -> &str {
@@ -166,9 +194,13 @@ impl Tool for PatchFileTool {
         let normalized_search = search.replace("\r\n", "\n");
         let normalized_replace = replace.replace("\r\n", "\n");
 
-        let matches: Vec<_> = normalized_content.match_indices(&normalized_search).collect();
+        let matches: Vec<_> = normalized_content
+            .match_indices(&normalized_search)
+            .collect();
         if matches.is_empty() {
-            return ToolExecutionResult::error("Search target not found in file. Ensure exact whitespace and line match.");
+            return ToolExecutionResult::error(
+                "Search target not found in file. Ensure exact whitespace and line match.",
+            );
         }
         if matches.len() > 1 {
             return ToolExecutionResult::error(format!(
@@ -194,6 +226,10 @@ impl Tool for ListDirTool {
         "list_dir"
     }
 
+    fn risk_class(&self) -> Option<&'static str> {
+        Some("read")
+    }
+
     fn description(&self) -> &str {
         "List files and folders in a directory up to max_depth (default: 2)."
     }
@@ -216,19 +252,59 @@ impl Tool for ListDirTool {
         if !resolved.is_dir() {
             return ToolExecutionResult::error(format!("Directory does not exist: {:?}", resolved));
         }
+        // A secret-like root (`.docker`, a symlink into `.ssh`, …)
+        // lists nothing: even secret filenames stay hidden
+        // (re-review H3 list_dir note).
+        let canonical = resolve_tool_path(workspace_root, path_str);
+        if resolved_path_is_secret_like(workspace_root, path_str, &canonical) {
+            return ToolExecutionResult::success("(secret-like paths are skipped)".to_string());
+        }
 
+        let ws_canonical = canonical_workspace(workspace_root);
+        let mut hardlinks = HardlinkSecretFilter::new(workspace_root, &resolved);
         let mut entries = Vec::new();
         for entry in WalkDir::new(&resolved)
             .max_depth(max_depth)
             .into_iter()
             .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
                 let name = e.file_name().to_string_lossy();
-                !name.starts_with(".git") && name != "target" && name != "node_modules"
+                if name.eq_ignore_ascii_case(".git") || name == "target" || name == "node_modules" {
+                    return false;
+                }
+                // Filter secret-like entries by workspace-relative
+                // and full path, not listed-dir-relative, so a
+                // listing rooted above a secret dir cannot reveal
+                // its contents' names.
+                if is_secret_like_path(&e.path().to_string_lossy()) {
+                    return false;
+                }
+                if let Ok(rel) = e.path().strip_prefix(workspace_root) {
+                    if is_secret_like_path(&rel.to_string_lossy()) {
+                        return false;
+                    }
+                }
+                if let Ok(rel) = e.path().strip_prefix(&ws_canonical) {
+                    if is_secret_like_path(&rel.to_string_lossy()) {
+                        return false;
+                    }
+                }
+                // Hardlink aliases of secret files stay unlisted.
+                if hardlinks.is_alias(e.path()) {
+                    return false;
+                }
+                true
             })
             .flatten()
         {
             let rel = entry.path().strip_prefix(&resolved).unwrap_or(entry.path());
-            let kind = if entry.file_type().is_dir() { "dir" } else { "file" };
+            let kind = if entry.file_type().is_dir() {
+                "dir"
+            } else {
+                "file"
+            };
             entries.push(format!("[{}] {}", kind, rel.display()));
         }
 
@@ -242,5 +318,74 @@ fn resolve_path(root: &Path, p: &str) -> PathBuf {
         raw.to_path_buf()
     } else {
         root.join(raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_workspace(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fs-test-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn list_dir_hides_secret_entries_and_roots() {
+        let ws = temp_workspace("list-secrets");
+        std::fs::write(ws.join("visible.txt"), "x").unwrap();
+        std::fs::write(ws.join(".env"), "x").unwrap();
+        std::fs::write(ws.join("prod.pem"), "x").unwrap();
+        std::fs::create_dir_all(ws.join(".docker")).unwrap();
+        std::fs::write(ws.join(".docker/config.json"), "x").unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/main.rs"), "x").unwrap();
+
+        let result = ListDirTool
+            .execute(json!({"path": ".", "max_depth": 3}), &ws)
+            .await;
+        assert!(result.output.contains("visible.txt"), "{}", result.output);
+        assert!(result.output.contains("main.rs"), "{}", result.output);
+        for hidden in [".env", "prod.pem", ".docker", "config.json"] {
+            assert!(
+                !result.output.contains(hidden),
+                "{hidden} leaked: {}",
+                result.output
+            );
+        }
+
+        // Rooted at the secret dir itself: nothing listed.
+        let result = ListDirTool.execute(json!({"path": ".docker"}), &ws).await;
+        assert!(!result.output.contains("config.json"), "{}", result.output);
+        assert!(result.output.contains("skipped"), "{}", result.output);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_dir_hides_hardlink_to_secret() {
+        let ws = temp_workspace("list-hardlink");
+        std::fs::write(ws.join(".env"), "dummy=1\n").unwrap();
+        std::fs::hard_link(ws.join(".env"), ws.join("notes.txt")).unwrap();
+        std::fs::write(ws.join("visible.txt"), "x").unwrap();
+        let result = ListDirTool
+            .execute(json!({"path": ".", "max_depth": 3}), &ws)
+            .await;
+        assert!(result.output.contains("visible.txt"), "{}", result.output);
+        assert!(!result.output.contains("notes.txt"), "{}", result.output);
+        assert!(!result.output.contains(".env"), "{}", result.output);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_dir_symlink_into_secret_dir_lists_nothing() {
+        let ws = temp_workspace("list-symlink");
+        std::fs::create_dir_all(ws.join(".ssh")).unwrap();
+        std::fs::write(ws.join(".ssh/id_ed25519"), "x").unwrap();
+        std::os::unix::fs::symlink(ws.join(".ssh"), ws.join("innocent")).unwrap();
+        let result = ListDirTool.execute(json!({"path": "innocent"}), &ws).await;
+        assert!(!result.output.contains("id_ed25519"), "{}", result.output);
     }
 }

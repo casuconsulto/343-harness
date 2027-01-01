@@ -665,7 +665,9 @@ dependencies = [
  "crossterm",
  "dirs",
  "futures-util",
+ "kernel",
  "ratatui",
+ "reqwest",
  "router",
  "serde",
  "serde_json",
@@ -1043,6 +1045,27 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "kernel"
+version = "0.1.0"
+dependencies = [
+ "agy-session",
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "dirs",
+ "libc",
+ "router",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tools",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
