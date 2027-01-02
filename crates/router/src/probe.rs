@@ -173,7 +173,7 @@ impl ProbeStore {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, started_at, finished_at, catalog_hash, catalog_count, prompt_set_version, config_json, status, checkpoint_json
-             FROM probe_runs ORDER BY started_at DESC LIMIT 1")?;
+             FROM probe_runs ORDER BY (status='running') DESC, started_at DESC LIMIT 1")?;
         let mut rows = stmt.query([])?;
         match rows.next()? {
             Some(r) => Ok(Some(json!({
