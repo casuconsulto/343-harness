@@ -544,19 +544,84 @@
       if (/removed|closed/.test(kind)) delete s.surfaces[String(surface.surface_id)];
       else upsert(s.surfaces, surface.surface_id, surface);
     }
-    if (/message|tool\.|agent\./.test(kind) && !/^approval\./.test(kind)) {
+    /* Floor (2027-01-02): kernel message events carry text in
+     * payload.content (message.user / message.assistant) and
+     * task/run on the event row, not the payload. Reading only
+     * text/message/summary rendered every real message as an
+     * empty agent bubble. message.delivered is bookkeeping,
+     * never a bubble. inference.started is a pending entry so
+     * a working agent is visible before content lands;
+     * message.assistant.delta appends incrementally when a
+     * streaming adapter exists. */
+    if (kind === 'inference.started') {
+      pushMessage(s, {
+        id: 'pending:' + (p.request_id || ev.seq), seq: ev.seq,
+        ts_ms: ev.ts_ms, kind: 'message', role: 'agent',
+        text: '', status: 'pending', event_kind: kind,
+        task_id: p.task_id || rawTaskId, run_id: p.run_id || rawRunId,
+        provider_alias: null, model_alias: null
+      });
+    } else if (kind === 'message.assistant.delta') {
+      var deltaId = p.message_id || ('stream:' + (p.request_id || rawRunId || ev.seq));
+      var existing = null;
+      s.messages.forEach(function (m) {
+        if (String(m.id) === String(deltaId)) existing = m;
+      });
+      if (existing) {
+        existing.text = (existing.text || '') +
+          (p.delta || p.content || p.text || '');
+        existing.status = 'streaming';
+      } else {
+        pushMessage(s, {
+          id: deltaId, seq: ev.seq, ts_ms: ev.ts_ms, kind: 'message',
+          role: 'agent', text: p.delta || p.content || p.text || '',
+          status: 'streaming', event_kind: kind,
+          task_id: p.task_id || rawTaskId, run_id: p.run_id || rawRunId,
+          provider_alias: p.provider_alias || p.provider_entry || null,
+          model_alias: p.model_alias || p.model || null
+        });
+      }
+    } else if (kind !== 'message.delivered' &&
+        /message|tool\.|agent\./.test(kind) && !/^approval\./.test(kind)) {
       var isTool = /tool\./.test(kind);
+      var text = p.content != null ? p.content
+        : (p.text != null ? p.text
+          : (p.message != null ? p.message : (p.summary || '')));
+      /* A finished assistant message settles its pending entry. */
+      if (kind === 'message.assistant') {
+        s.messages = s.messages.filter(function (m) {
+          return !(m.status === 'pending' &&
+            String(m.run_id) === String(p.run_id || rawRunId));
+        });
+      }
       pushMessage(s, {
         id: p.message_id || p.entry_id || ('seq:' + ev.seq),
         seq: ev.seq, ts_ms: ev.ts_ms,
         kind: isTool ? 'tool' : 'message',
-        role: p.role || (isTool ? 'tool' : 'agent'),
-        text: p.text || p.message || p.summary || '',
+        role: p.role || (isTool ? 'tool'
+          : kind === 'message.user' ? 'user' : 'agent'),
+        text: text,
         tool_name: p.tool_name || p.tool || null,
-        status: p.status || (/result|completed/.test(kind) ? 'completed' : null),
-        task_id: p.task_id || null, run_id: p.run_id || null,
-        provider_alias: p.provider_alias || null,
-        model_alias: p.model_alias || null
+        status: p.status || (text === '' && !isTool ? 'empty'
+          : (/result|completed/.test(kind) ? 'completed' : null)),
+        event_kind: kind,
+        task_id: p.task_id || rawTaskId, run_id: p.run_id || rawRunId,
+        provider_alias: p.provider_alias || p.provider_entry || null,
+        model_alias: p.model_alias || p.model || null
+      });
+    }
+    if (kind === 'inference.failed') {
+      s.messages = s.messages.filter(function (m) {
+        return !(m.status === 'pending' &&
+          String(m.run_id) === String(p.run_id || rawRunId));
+      });
+      pushMessage(s, {
+        id: 'seq:' + ev.seq, seq: ev.seq, ts_ms: ev.ts_ms,
+        kind: 'message', role: 'agent',
+        text: 'inference failed: ' + (p.message || 'no detail in event'),
+        status: 'error', event_kind: kind,
+        task_id: p.task_id || rawTaskId, run_id: p.run_id || rawRunId,
+        provider_alias: null, model_alias: null
       });
     }
     if (/budget/.test(kind) && task) {

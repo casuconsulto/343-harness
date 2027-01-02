@@ -1762,9 +1762,57 @@ fn payload_tree_position(
 /// fold(events S+1..T) ≡ snapshot(T) for the contract fields
 /// (tested on seeded store events; `taken_at_ms` is the
 /// snapshot's own clock and does not fold).
+/// Thread entry for a message event, or None for non-message
+/// kinds. Floor slice (2027-01-02): snapshot carried no
+/// messages section, so reload lost the thread; kernel
+/// payloads carry text in `content`.
+pub fn message_entry(event: &EventRow) -> Option<Value> {
+    let role = match event.kind.as_str() {
+        "message.user" => "user",
+        "message.assistant" => "agent",
+        _ => return None,
+    };
+    let text = event
+        .payload
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    Some(json!({
+        "id": format!("seq:{}", event.seq),
+        "seq": event.seq,
+        "ts_ms": event.created_at_ms,
+        "kind": "message",
+        "role": role,
+        "text": text,
+        "status": if text.is_empty() { json!("empty") } else { Value::Null },
+        "event_kind": event.kind,
+        "task_id": event.task_id,
+        "run_id": event.run_id,
+        "provider_alias": event.payload.get("provider_entry").cloned().unwrap_or(Value::Null),
+        "model_alias": event.payload.get("model").cloned().unwrap_or(Value::Null),
+    }))
+}
+
 pub fn fold_snapshot_event(snapshot: &mut Value, event: &EventRow) {
     let payload = &event.payload;
     snapshot["seq"] = json!(event.seq);
+    if let Some(entry) = message_entry(event) {
+        if !snapshot["messages"].is_array() {
+            snapshot["messages"] = json!([]);
+        }
+        if let Some(messages) = snapshot["messages"].as_array_mut() {
+            if !messages
+                .iter()
+                .any(|m| m["seq"].as_i64() == Some(event.seq))
+            {
+                messages.push(entry);
+            }
+            if messages.len() > 200 {
+                let excess = messages.len() - 200;
+                messages.drain(0..excess);
+            }
+        }
+    }
     // last_event_kind tracks the latest event naming the run,
     // whatever its kind — same rule as the snapshot builder.
     if let Some(run_id) = &event.run_id {
@@ -2437,6 +2485,7 @@ pub fn empty_snapshot() -> Value {
         "grants": [],
         "processes": [],
         "views": [],
+        "messages": [],
     })
 }
 
@@ -4132,6 +4181,54 @@ impl KernelStore {
             }
         }
 
+        // Thread messages (floor slice): most recent 200
+        // message events for included tasks, seq order, so a
+        // reload replays the same thread the live fold showed.
+        let mut messages: Vec<Value> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT seq, id, task_id, run_id, kind, schema_version,
+                        actor_kind, actor_id, payload_json, created_at_ms
+                 FROM events
+                 WHERE kind IN ('message.user', 'message.assistant')
+                 ORDER BY seq DESC LIMIT 1000",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(EventRow {
+                    seq: row.get(0)?,
+                    id: row.get(1)?,
+                    task_id: row.get(2)?,
+                    run_id: row.get(3)?,
+                    kind: row.get(4)?,
+                    schema_version: row.get(5)?,
+                    actor_kind: row.get(6)?,
+                    actor_id: row.get(7)?,
+                    payload: serde_json::from_str(
+                        &row.get::<_, String>(8)?,
+                    )
+                    .unwrap_or(json!({})),
+                    created_at_ms: row.get(9)?,
+                })
+            })?;
+            let mut collected: Vec<Value> = Vec::new();
+            for row in rows {
+                let event = row?;
+                if let Some(task_id) = &event.task_id {
+                    if !task_ids.contains(task_id.as_str()) {
+                        continue;
+                    }
+                }
+                if let Some(entry) = message_entry(&event) {
+                    collected.push(entry);
+                }
+                if collected.len() >= 200 {
+                    break;
+                }
+            }
+            collected.reverse();
+            messages = collected;
+        }
+
         let snapshot = json!({
             "contract_version": VIEW_CONTRACT_VERSION,
             "seq": seq,
@@ -4143,6 +4240,7 @@ impl KernelStore {
             "grants": grants,
             "processes": processes,
             "views": views,
+            "messages": messages,
         });
         tx.commit()?;
         Ok(self.redactor().redact_value(&snapshot))
@@ -5091,6 +5189,7 @@ mod snapshot_tests {
             "grants",
             "processes",
             "views",
+            "messages",
         ] {
             assert_eq!(
                 folded[section],
@@ -5117,6 +5216,24 @@ mod snapshot_tests {
         let task_id = created.task.id.clone();
         let run_id = created.run.id.clone();
 
+        store
+            .append_event(
+                Some(&task_id),
+                Some(&run_id),
+                "message.user",
+                "human",
+                json!({"content": "hello harness", "queued": true}),
+            )
+            .unwrap();
+        store
+            .append_event(
+                Some(&task_id),
+                Some(&run_id),
+                "message.assistant",
+                "agent",
+                json!({"content": "hello oz", "provider_entry": "nim", "model": "m1"}),
+            )
+            .unwrap();
         store
             .transition_run(&run_id, "preparing", "kernel", "claimed", json!({}))
             .unwrap();

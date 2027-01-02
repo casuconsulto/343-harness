@@ -42,6 +42,7 @@
     officeZoom: 1, filters: {}, orphans: [] };
   var approvalUi = {};   // approval_id -> {choice, stage} — survives patches
   var notices = [];
+  var localEcho = []; // optimistic sent messages, cleared on real event
   var selectedCubicle = {}; // surface id -> run_id/task_id
   var gotState = false;
   /* Model selector (oz 2026-12-22): sections arrive from the
@@ -241,9 +242,16 @@
   }
 
   registerComponent('approval-card', function (instance) {
+    /* Unbound card (persisted local surface, no approval_id):
+     * that is the queue, not a fold miss. A bound id missing
+     * from the fold is a named error with evidence. */
+    if (instance.props.approval_id == null) {
+      return registry['approval-queue'](instance);
+    }
     var a = state.approvals[String(instance.props.approval_id)];
     return a ? renderApprovalCard(a)
-      : el('p', 'muted', '? approval ' + instance.props.approval_id + ' not in fold');
+      : el('p', 'muted', '✕ approval ' + instance.props.approval_id +
+          ' unavailable — not in fold at seq ' + state.seq);
   });
 
   registerComponent('approval-queue', function () {
@@ -513,85 +521,13 @@
     return wrap;
   });
 
-  registerComponent('office-floor', function (instance) {
-    var wrap = el('div');
-    var zoomRow = el('div', 'command-row');
-    zoomRow.appendChild(el('span', 'muted', 'camera (view state):'));
-    zoomRow.appendChild(btn('zoom −', function () {
-      viewState.officeZoom = Math.max(0.6, (viewState.officeZoom || 1) - 0.2);
-      sendViewState(); render();
-    }));
-    zoomRow.appendChild(btn('zoom +', function () {
-      viewState.officeZoom = Math.min(2, (viewState.officeZoom || 1) + 0.2);
-      sendViewState(); render();
-    }));
-    wrap.appendChild(zoomRow);
-
-    var floor = el('div', 'office-floor');
-    floor.style.fontSize = ((viewState.officeZoom || 1) * 100) + '%';
-    var neighborhoods = Fold.deriveOffice(state, Date.now());
-    if (!neighborhoods.length) {
-      floor.appendChild(el('p', 'muted', '▢ empty floor — no tasks or runs'));
-    }
-    neighborhoods.forEach(function (hood) {
-      var section = el('section', 'neighborhood');
-      section.appendChild(el('h3', null,
-        '⌂ ' + (hood.tree_id ? 'tree ' + hood.tree_id : 'solo tasks')));
-      var grid = el('div', 'cubicles');
-      hood.cubicles.forEach(function (row) {
-        var cubicle = btn('', function () {
-          selectedCubicle[instance.id] = row.run_id || row.task_id;
-          render();
-        }, { 'class': 'cubicle pattern-' + row.pattern +
-          (row.empty ? ' empty' : ''),
-          'aria-label': row.title + ': ' + row.label });
-        cubicle.appendChild(el('div', 'worker',
-          row.empty ? '▢' : row.presence === 'terminal' ? '■ nameplate' : '🐈'));
-        if (row.raised_hand) {
-          cubicle.appendChild(el('div', 'hand', '✋ raised hand'));
-        }
-        cubicle.appendChild(el('div', 'nameplate', row.title));
-        cubicle.appendChild(el('div', 'sub',
-          row.icon + ' ' + row.label));
-        cubicle.appendChild(el('div', 'sub',
-          (row.provider_alias || 'provider unknown') +
-          (row.depth ? ' · depth ' + row.depth : '')));
-        grid.appendChild(cubicle);
-      });
-      section.appendChild(grid);
-      floor.appendChild(section);
-    });
-    var scroll = el('div', 'contained-scroll');
-    scroll.appendChild(floor);
-    wrap.appendChild(el('div', 'contained-scroll-label',
-      'contained pan: office floor only; page does not sideways-scroll'));
-    wrap.appendChild(scroll);
-
-    var selectedId = selectedCubicle[instance.id];
-    if (selectedId) {
-      var detail = el('div', 'card');
-      var row = Fold.derivePresence(state, Date.now()).filter(function (r) {
-        return String(r.run_id) === String(selectedId) ||
-          String(r.task_id) === String(selectedId);
-      })[0];
-      if (row) {
-        detail.appendChild(el('strong', null, row.title));
-        detail.appendChild(el('div', null, row.icon + ' ' + row.label));
-        detail.appendChild(el('div', 'meta',
-          'run ' + (row.run_id || 'none') + ' · provider ' +
-          (row.provider_alias || 'unknown') + ' · elapsed ' +
-          fmtElapsed(row.elapsed_ms)));
-        row.pending_approval_ids.forEach(function (id) {
-          var a = state.approvals[String(id)];
-          if (a) detail.appendChild(renderApprovalCard(a));
-        });
-      } else {
-        detail.appendChild(el('p', 'muted',
-          '▢ empty cubicle — no live run assigned'));
-      }
-      wrap.appendChild(detail);
-    }
-    return wrap;
+  registerComponent('office-floor', function () {
+    /* Floor slice (spec decision 4/6): trees are a component
+     * that waits until real. Demo/idle cubicles presented as
+     * live state were the 2027-01-02 screenshot failure. */
+    return el('p', 'muted',
+      '○ office floor unavailable — tree component not built yet; ' +
+      'chat is the floor surface');
   });
 
   registerComponent('chat-thread', function () { return renderThreadEntries(); });
@@ -673,9 +609,25 @@
       } else {
         entry.appendChild(el('div', 'meta',
           (m.role || 'agent') + ' · ' + fmtTime(m.ts_ms) +
-          (m.provider_alias ? ' · ' + m.provider_alias : '')));
-        entry.appendChild(el('p', null, m.text || ''));
+          (m.provider_alias ? ' · ' + m.provider_alias : '') +
+          (m.model_alias ? '/' + m.model_alias : '')));
+        /* Never an empty bubble: pending, empty, and error are
+         * distinct named states with event evidence. */
+        var body = m.text ? m.text
+          : m.status === 'pending' ? '◐ agent working — waiting for reply…'
+          : m.status === 'streaming' ? '◐ streaming…'
+          : '○ empty message (event ' + (m.event_kind || m.kind) +
+            ' seq ' + (m.seq == null ? 'unknown' : m.seq) +
+            ' carried no text)';
+        entry.appendChild(el('p', m.text ? null : 'muted', body));
       }
+      wrap.appendChild(entry);
+    });
+    localEcho.forEach(function (echo) {
+      var entry = el('article', 'entry');
+      entry.appendChild(el('div', 'meta',
+        'user · ' + fmtTime(echo.ts_ms) + ' · sending…'));
+      entry.appendChild(el('p', null, echo.text));
       wrap.appendChild(entry);
     });
     /* pending approvals with no thread entry still surface inline */
@@ -1163,6 +1115,10 @@
           kind: a.kind };
       });
     }
+    if ((intent.kind === 'message.send' || intent.kind === 'task.create') &&
+        intent.text) {
+      localEcho.push({ text: intent.text, ts_ms: Date.now() });
+    }
     sendIntent(intent);
     input.text.value = '';
     input.attachments = [];
@@ -1380,6 +1336,14 @@
           post({ type: 'harness.request_state', protocol: 1 });
         } else if (verdict !== 'duplicate') {
           state = Fold.applyEvent(state, msg.event);
+          var ev = Fold.normalizeEvent(msg.event);
+          if (ev && ev.kind === 'message.user') {
+            var content = ev.payload.content || ev.payload.text;
+            var idx = localEcho.findIndex(function (e) {
+              return e.text === content;
+            });
+            if (idx !== -1) localEcho.splice(idx, 1);
+          }
           render();
         }
         break;

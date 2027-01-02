@@ -274,3 +274,50 @@ test('tree fold: grant.inherited lands task-bound, void revokes', () => {
       payload: { grant_id: 'grant-1', inherited_from_grant_id: 'grant-0' } });
   assert.equal(state.grants['grant-1'].status, 'revoked');
 });
+
+test('floor: message.user content renders as user text, not empty agent bubble', () => {
+  let s = Fold.emptyState();
+  s = Fold.applyEvent(s, { seq: 13200, kind: 'message.user', task_id: 't1', run_id: 'r1',
+    created_at_ms: 1000, payload: { content: 'hello harness', queued: true } });
+  assert.equal(s.messages.length, 1);
+  assert.equal(s.messages[0].role, 'user');
+  assert.equal(s.messages[0].text, 'hello harness');
+  assert.equal(s.messages[0].task_id, 't1');
+  s = Fold.applyEvent(s, { seq: 13201, kind: 'message.delivered', task_id: 't1', run_id: 'r1',
+    payload: { source_seq: 13200 } });
+  assert.equal(s.messages.length, 1, 'delivered is bookkeeping, no bubble');
+});
+
+test('floor: pending then assistant content settles; empty named; delta appends', () => {
+  let s = Fold.emptyState();
+  s = Fold.applyEvent(s, { seq: 1, kind: 'inference.started', task_id: 't1', run_id: 'r1',
+    payload: { request_id: 'q1', step: 1 } });
+  assert.equal(s.messages[0].status, 'pending');
+  s = Fold.applyEvent(s, { seq: 2, kind: 'message.assistant.delta', task_id: 't1', run_id: 'r1',
+    payload: { request_id: 'q1', delta: 'po' } });
+  s = Fold.applyEvent(s, { seq: 3, kind: 'message.assistant.delta', task_id: 't1', run_id: 'r1',
+    payload: { request_id: 'q1', delta: 'ng' } });
+  const streaming = s.messages.find((m) => m.status === 'streaming');
+  assert.equal(streaming.text, 'pong');
+  s = Fold.applyEvent(s, { seq: 4, kind: 'message.assistant', task_id: 't1', run_id: 'r1',
+    payload: { content: 'pong', provider_entry: 'nim', model: 'm1' } });
+  assert.ok(!s.messages.some((m) => m.status === 'pending'));
+  const done = s.messages[s.messages.length - 1];
+  assert.equal(done.text, 'pong');
+  assert.equal(done.provider_alias, 'nim');
+  s = Fold.applyEvent(s, { seq: 5, kind: 'message.assistant', task_id: 't1', run_id: 'r1',
+    payload: { content: '' } });
+  assert.equal(s.messages[s.messages.length - 1].status, 'empty');
+});
+
+test('floor: replay from events equals live fold messages', () => {
+  const evs = [
+    { seq: 1, kind: 'message.user', task_id: 't1', run_id: 'r1', payload: { content: 'hi', queued: true } },
+    { seq: 2, kind: 'message.assistant', task_id: 't1', run_id: 'r1', payload: { content: 'hello' } },
+  ];
+  const live = Fold.foldEvents(Fold.emptyState(), evs);
+  const replay = Fold.foldToSeq(null, evs, 2);
+  assert.deepEqual(replay.messages, live.messages);
+  const snap = Fold.toSnapshot(live);
+  assert.equal(Fold.applySnapshot(snap).messages.length, 2);
+});
