@@ -76,8 +76,8 @@ impl ProviderAdapter for OllamaAdapter {
             &request.model,
             &req_messages,
             tools_json.as_deref(),
-            None,
-            None,
+            request.temperature,
+            request.max_tokens.map(|m| m as u64),
             entry.request_timeout(),
         )
         .await

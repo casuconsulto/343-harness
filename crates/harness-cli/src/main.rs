@@ -18,10 +18,12 @@ mod accretion;
 mod accretion_api;
 mod cli_accretion;
 mod cli_kernel;
+mod cli_probe;
 mod engine;
 mod infra_report;
 mod kernel_api;
 mod loop_runner;
+mod probe_api;
 mod server;
 mod tui;
 mod ui;
@@ -160,6 +162,11 @@ enum Commands {
     Promote {
         #[command(subcommand)]
         command: cli_accretion::PromoteCommands,
+    },
+    /// Catalog probe: tiered profiling, profiles, model tags
+    Probe {
+        #[command(subcommand)]
+        command: cli_probe::ProbeCommands,
     },
     /// Prod deploy rollback to the recorded target
     Deploy {
@@ -526,6 +533,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Promote { command } => {
             cli_accretion::run_promote_command(command).await?;
+        }
+        Commands::Probe { command } => {
+            cli_probe::run_probe(command, router_config).await?;
         }
         Commands::Deploy { command } => {
             cli_accretion::run_deploy_command(command).await?;

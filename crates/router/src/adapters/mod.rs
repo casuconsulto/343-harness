@@ -50,6 +50,11 @@ pub struct ProviderRequest<'a> {
     pub messages: &'a [CanonicalMessage],
     pub tools: &'a [ToolDefinition],
     pub model: &'a str,
+    /// Sampling temperature when the caller pins it (catalog probe
+    /// temp 0); None keeps each adapter's existing default.
+    pub temperature: Option<f64>,
+    /// Output token cap when the caller pins it; None keeps defaults.
+    pub max_tokens: Option<usize>,
 }
 
 #[async_trait]

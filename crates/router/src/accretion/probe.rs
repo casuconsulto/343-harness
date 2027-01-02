@@ -373,6 +373,8 @@ impl ProbeBackend for AdapterProbeBackend {
             messages: &request.messages,
             tools: &request.tools,
             model: &request.model,
+            temperature: None,
+            max_tokens: None,
         };
         self.adapter
             .complete(&self.client, &entry, api_key, &provider_request)

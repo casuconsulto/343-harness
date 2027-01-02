@@ -105,6 +105,28 @@ impl CancelToken {
     }
 }
 
+
+/// Probe tiebreak scores, cached by ledger db mtime (probe store
+/// lives beside/in the ledger db). Empty when no probe data.
+fn probe_tiebreak_scores() -> std::collections::HashMap<String, f64> {
+    use std::sync::Mutex as StdMutex;
+    static CACHE: StdMutex<Option<(std::time::SystemTime, std::collections::HashMap<String, f64>)>> =
+        StdMutex::new(None);
+    let path = crate::ledger::default_ledger_path(None);
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let mut cache = CACHE.lock().unwrap();
+    if let (Some(m), Some((cached_m, scores))) = (mtime, cache.as_ref()) {
+        if m == *cached_m {
+            return scores.clone();
+        }
+    }
+    let scores = crate::probe::tiebreak_scores(&path);
+    if let Some(m) = mtime {
+        *cache = Some((m, scores.clone()));
+    }
+    scores
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RoutingConstraints {
     pub requested_model: Option<String>,
@@ -197,6 +219,8 @@ pub struct InferenceRequest {
     pub messages: Vec<CanonicalMessage>,
     pub tools: Vec<ToolDefinition>,
     pub constraints: RoutingConstraints,
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<usize>,
     pub deadline: Option<Instant>,
     pub cancel: CancelToken,
 }
@@ -218,6 +242,8 @@ impl InferenceRequest {
             messages,
             tools: Vec::new(),
             constraints: RoutingConstraints::default(),
+            temperature: None,
+            max_tokens: None,
             deadline: None,
             cancel: CancelToken::new(),
         }
@@ -2694,6 +2720,18 @@ impl RouterService {
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .then_with(|| {
+                    // Catalog-probe profile tiebreak (spec decision 7):
+                    // reliability x staleness decay, bucketed to 0.1 so
+                    // it only breaks near-ties after pin/local/requested/
+                    // avoid/lane/tier/priority/cost. Never full authority.
+                    let bucket = |c: &Candidate| {
+                        let score = probe_tiebreak_scores()
+                            .get(&c.resolved.id).copied().unwrap_or(0.0);
+                        (score * 10.0) as i64
+                    };
+                    bucket(b).cmp(&bucket(a))
+                })
+                .then_with(|| {
                     concurrency
                         .entry_in_flight(&a.entry.name)
                         .cmp(&concurrency.entry_in_flight(&b.entry.name))
@@ -3635,6 +3673,8 @@ impl RouterService {
             messages: &candidate.messages,
             tools: &request.tools,
             model: &candidate.resolved.id,
+            temperature: request.temperature,
+            max_tokens: request.max_tokens,
         };
         let call = adapter.complete(
             &self.inner.client,

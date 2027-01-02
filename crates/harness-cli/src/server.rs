@@ -1750,6 +1750,10 @@ pub async fn run_server(
         .route("/api/files", get(handle_list_files))
         .route("/api/provider", post(handle_pin_provider))
         .route("/api/models/grouped", get(handle_models_grouped))
+        .route("/probe", get(crate::probe_api::handle_probe_page))
+        .route("/api/probe/status", get(crate::probe_api::handle_probe_status))
+        .route("/api/probe/report", get(crate::probe_api::handle_probe_report))
+        .route("/api/probe/answer", get(crate::probe_api::handle_probe_answer))
         .route("/api/infra/report", get(infra_report::handle_infra_report))
         .route("/api/infra/ledger", get(infra_report::handle_infra_ledger))
         .route(

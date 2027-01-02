@@ -107,9 +107,10 @@ impl ProviderAdapter for AnthropicAdapter {
 
         let mut body = json!({
             "model": request.model,
-            "max_tokens": 8192,
+            "max_tokens": request.max_tokens.unwrap_or(8192),
             "messages": req_messages,
         });
+        if let Some(t) = request.temperature { body["temperature"] = json!(t); }
 
         if !request.system_prompt.is_empty() {
             body["system"] = json!(request.system_prompt);

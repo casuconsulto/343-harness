@@ -101,6 +101,8 @@ impl ProviderAdapter for OpenAIAdapter {
             "model": request.model,
             "messages": req_messages,
         });
+        if let Some(t) = request.temperature { body["temperature"] = json!(t); }
+        if let Some(mt) = request.max_tokens { body["max_tokens"] = json!(mt); }
 
         if entry.supports_tools && !request.tools.is_empty() {
             let tools_json: Vec<Value> = request

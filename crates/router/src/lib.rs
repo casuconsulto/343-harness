@@ -13,6 +13,7 @@ pub mod ledger;
 pub mod negotiator;
 pub mod ollama;
 pub mod pool;
+pub mod probe;
 pub mod service;
 
 pub use adapters::{

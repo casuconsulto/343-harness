@@ -267,6 +267,12 @@ impl ProviderAdapter for GeminiAdapter {
         let mut body = json!({
             "contents": contents,
         });
+        if request.temperature.is_some() || request.max_tokens.is_some() {
+            let mut gen = json!({});
+            if let Some(t) = request.temperature { gen["temperature"] = json!(t); }
+            if let Some(mt) = request.max_tokens { gen["maxOutputTokens"] = json!(mt); }
+            body["generationConfig"] = gen;
+        }
 
         if !request.system_prompt.is_empty() {
             body["systemInstruction"] = json!({
